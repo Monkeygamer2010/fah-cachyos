@@ -1,0 +1,31 @@
+# Messages only. The fah-client user and its directories are created by the
+# sysusers.d and tmpfiles.d files through pacman's systemd hooks, and the
+# service is never enabled or started from here.
+
+post_install() {
+  cat <<'EOF'
+==> The Folding@home client is installed but NOT enabled or started.
+    Start it now and at every boot with:
+      sudo systemctl enable --now fah-client
+    Then open https://v8-5.foldingathome.org/ in a browser on this machine.
+
+    Config: /etc/fah-client/config.xml
+    Data:   /var/lib/fah-client
+    Logs:   /var/log/fah-client/log.txt
+EOF
+}
+
+post_upgrade() {
+  cat <<'EOF'
+==> If fah-client is running, it keeps using the old binary until restarted:
+      sudo systemctl try-restart fah-client
+EOF
+}
+
+post_remove() {
+  cat <<'EOF'
+==> /var/lib/fah-client (client.db holds your settings and the client's
+    private key), /var/log/fah-client and the fah-client user are left in
+    place. Delete them yourself if you no longer need them.
+EOF
+}

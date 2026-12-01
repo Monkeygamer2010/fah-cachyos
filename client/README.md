@@ -1,0 +1,277 @@
+# fah-cachyos-client
+
+An Arch Linux / CachyOS package for the [Folding@home](https://foldingathome.org/)
+v8 client, `fah-client`. It builds from Folding@home's official source and
+replaces the AUR `foldingathome` package (`provides`/`conflicts`).
+
+Current release: **8.5.6**.
+
+## Sources
+
+The PKGBUILD downloads only two things, both pinned to a commit and checked
+against a checksum:
+
+| Source | Commit | Release tag |
+| --- | --- | --- |
+| [cauldrondevelopmentllc/cbang](https://github.com/cauldrondevelopmentllc/cbang) (C++ library the client is built on) | `20224041bbf5e5f1ed6a3e4cd1a9e10dd08b1f1d` | `bastet-v8.5.6` |
+| [foldingathome/fah-client-bastet](https://github.com/foldingathome/fah-client-bastet) (the client) | `93b96817a82ade9769fba3571ac697788f13357a` | `v8.5.6` |
+
+The other three files (`fah-client.sysusers`, `fah-client.tmpfiles` and
+`fah-client.install`) are in this directory.
+
+For a `#commit=` git source, makepkg's checksum is the sha256 of
+`git archive` of that commit. You can reproduce the two values from any clone:
+
+```bash
+git -C cbang -c core.abbrev=no archive --format tar 20224041bbf5e5f1ed6a3e4cd1a9e10dd08b1f1d | sha256sum
+```
+
+```bash
+git -C fah-client-bastet -c core.abbrev=no archive --format tar 93b96817a82ade9769fba3571ac697788f13357a | sha256sum
+```
+
+They match the AUR `foldingathome` 8.5.6 PKGBUILD, which was computed
+independently.
+
+### What is not built from source
+
+`fah-client` is only the manager. The science itself runs in **FahCore**
+binaries that the client downloads at run time from Folding@home's servers
+into `/var/lib/fah-client/cores/`. They are prebuilt and closed-source.
+Before unpacking a core, the client checks its SHA-256 and Folding@home's
+certificate signature (`Core::downloadResponse` in `src/fah/client/Core.cpp`).
+This package cannot change that. It only makes the client itself
+auditable.
+
+## What gets installed where
+
+| Path | What |
+| --- | --- |
+| `/usr/bin/fah-client` | The client, built from `fah-client-bastet` with `cbang` linked statically |
+| `/usr/bin/fahctl` | Upstream's `scripts/fahctl`, a command-line remote (`fahctl fold`, `pause`, `finish`, `state`, `groups`) |
+| `/usr/lib/systemd/system/fah-client.service` | Upstream's `install/lin/fah-client.service`, unchanged. Runs as `fah-client`. |
+| `/usr/share/polkit-1/rules.d/10-fah-client.rules` | Upstream's `install/lin/10-fah-client.rules`. Lets `fah-client` block sleep while folding. |
+| `/usr/lib/sysusers.d/fah-client.conf` | Creates the `fah-client` system user and group, and adds the user to `video` and `render` |
+| `/usr/lib/tmpfiles.d/fah-client.conf` | Makes `fah-client` the owner of `/var/lib/fah-client` and `/var/log/fah-client` |
+| `/etc/fah-client/config.xml` | `<config/>`. A pacman `backup` file, so your edits survive upgrades. |
+| `/var/lib/fah-client/` | Working directory: `client.db` (settings and the client's private key), work units, cores |
+| `/var/log/fah-client/` | `log.txt` and rotated logs |
+| `/usr/share/doc/fah-cachyos-client/` | Upstream `README.md` and `CHANGELOG.md` |
+| `/usr/share/licenses/fah-cachyos-client/` | License texts of fah-client, cbang, and the libraries cbang compiles into the binary (boost, libevent, re2, readerwriterqueue) |
+
+Ownership:
+
+- The user and group come from **sysusers.d**, and directory ownership from
+  **tmpfiles.d**. pacman's systemd hooks apply both on install and upgrade.
+  There is no `useradd` or `chown` in an install script.
+- `/var/lib/fah-client` and `/var/log/fah-client` are in the package as
+  `root:root 0755`. tmpfiles.d then hands them to `fah-client`, and pacman
+  leaves that owner alone on upgrades. `pacman -Qkk fah-cachyos-client` will
+  report a UID/GID mismatch on those two directories. That is expected.
+- `/etc/fah-client` and `config.xml` stay `root:root`, `0644`. Upstream's
+  Debian package hands them to `fah-client`, but the client only reads
+  `config.xml` and never writes it. Settings changed in the web UI go to
+  `client.db`. The service's `ProtectSystem=full` makes `/etc` read-only to
+  it anyway.
+
+`fah-client.install` only prints messages. It does **not** enable or start the
+service.
+
+## Build and install
+
+You need `base-devel` and `git`. makepkg installs everything else that is
+missing.
+
+```bash
+cd client
+```
+
+```bash
+makepkg -si
+```
+
+`-s` installs the dependencies (`scons` to build, `python` and
+`python-websocket-client` for `fahctl`). `-i` installs the built package.
+
+Then start the client:
+
+```bash
+sudo systemctl enable --now fah-client
+```
+
+Open <https://v8-5.foldingathome.org/> in a browser on the same machine to
+sign in and configure folding. `fahctl` works too:
+
+```bash
+fahctl state
+```
+
+### GPU folding
+
+GPU folding needs an OpenCL driver (the `opencl-driver` optional dependency)
+plus the OpenCL loader `ocl-icd`. The client `dlopen`s `libOpenCL.so.1`, and
+`opencl-nvidia` does not pull the loader in. On NVIDIA:
+
+```bash
+sudo pacman -S --needed opencl-nvidia ocl-icd
+```
+
+The `fah-client` user is already in the `video` and `render` groups, so it
+can open the GPU device nodes. Restart the client after installing the driver.
+
+### Notes on the build
+
+- `build()` runs the same scons build as the AUR package:
+  `scons -C cbang`, then `scons -C fah-client-bastet` with
+  `CBANG_HOME` pointing at cbang.
+- cbang's SConstruct uses its own release flags (`-O3`, PIE,
+  `-fstack-protector-strong`, `_FORTIFY_SOURCE=2`, full RELRO, `--as-needed`,
+  stripped at link time). Your `makepkg.conf` `CFLAGS`/`LDFLAGS` (including
+  CachyOS's `-march`) are not used. The client is not where the compute
+  happens (the FahCores are), so this only affects the manager process.
+- **OpenSSL 3, not 4.** Arch's `openssl` package is now OpenSSL 4, and cbang
+  does not compile against it: OpenSSL 4's X509 getters return `const`
+  pointers. cbang's master branch has the same problem as of December 2026.
+  `build()` therefore points cbang at Arch's `openssl-3` package (3.5 LTS)
+  through `OPENSSL_INCLUDE`/`OPENSSL_LIBPATH`, and the package depends on
+  `openssl-3`. When a future cbang release builds against OpenSSL 4, drop
+  those two lines and switch the dependency back to `openssl`.
+- **Bundled libevent and re2.** cbang picks up some optional libraries from
+  whatever is installed on the build machine. With system `libevent` and `re2`
+  both present (common on desktops), it links the system `libre2.so`
+  dynamically, which is probably why the AUR package depends on `re2`.
+  `build()` passes `force_local="libevent re2"` so cbang always uses its
+  bundled copies, linked statically. Everything else (zlib, bzip2, lz4, expat,
+  sqlite, OpenSSL, libsystemd) comes from the system libraries in `depends`.
+- **`check()`** fails the build if:
+  - `fah-client --version` does not print `pkgver`,
+  - `fahctl --help` cannot import `websocket`, or
+  - the binary needs a shared library that `depends` does not cover. This
+    guards against libraries that cbang finds on your machine.
+
+  Don't skip it with `--nocheck`.
+
+### Migrating from the AUR `foldingathome` package
+
+`makepkg -si` offers to remove `foldingathome`. Then:
+
+- The existing `fah-client` user is kept with the same UID. sysusers only
+  adds it to `render`.
+- `/var/lib/fah-client` (your identity, settings and work units) is not
+  touched.
+- If you had edited `/etc/fah-client/config.xml`, pacman saves your copy as
+  `/etc/fah-client/config.xml.pacsave` and installs a fresh `<config/>`.
+  Move your copy back:
+
+  ```bash
+  sudo mv /etc/fah-client/config.xml.pacsave /etc/fah-client/config.xml
+  ```
+
+- The AUR package `chown`ed `/etc/fah-client` to `fah-client`, and pacman
+  does not re-own an existing directory. Give it back to root to match a
+  fresh install. This is optional: the service cannot write to `/etc` anyway.
+
+  ```bash
+  sudo chown -R root:root /etc/fah-client
+  ```
+
+- The AUR package owned `/var/log/fah-client/log.txt`, so removing it deletes
+  the current log file. Rotated logs in the same directory are kept.
+- Restart the client:
+
+  ```bash
+  sudo systemctl restart fah-client
+  ```
+
+## Uninstall
+
+```bash
+sudo systemctl disable --now fah-client
+```
+
+```bash
+sudo pacman -R fah-cachyos-client
+```
+
+pacman removes `/var/lib/fah-client` and `/var/log/fah-client` only if they
+are empty, which they won't be once the client has run. Those directories and
+the `fah-client` user are left in place, as is usual on Arch. Delete them by
+hand if you want them gone.
+
+## Bumping to a new Folding@home release
+
+1. **Find the release.** In `fah-client-bastet`, a release is a tag `vX.Y.Z`,
+   with a matching `## vX.Y.Z` section at the top of `CHANGELOG.md` and
+   `"version": "X.Y.Z"` in `package.json`. The cbang commit it was built with
+   is tagged `bastet-vX.Y.Z`. Both are lightweight tags pointing straight at
+   commits:
+
+   ```bash
+   git ls-remote https://github.com/foldingathome/fah-client-bastet refs/tags/vX.Y.Z
+   ```
+
+   ```bash
+   git ls-remote https://github.com/cauldrondevelopmentllc/cbang refs/tags/bastet-vX.Y.Z
+   ```
+
+   If either tag is missing, stop. An untagged `master`, even one whose
+   `package.json` says the new version, is not a release. If a future tag is
+   annotated, `git ls-remote` prints a second line ending in `^{}`. That
+   line's hash is the commit to pin.
+
+2. **Review what changed.** This is the audit step. In clones of both repos:
+
+   ```bash
+   git -C fah-client-bastet log --stat OLD_COMMIT..NEW_COMMIT
+   ```
+
+   ```bash
+   git -C cbang log --stat OLD_COMMIT..NEW_COMMIT
+   ```
+
+   Read the diffs. Look closely at `install/lin/` (the service and polkit
+   rule this package installs), `install/debian/preinst` and `postinst.in`
+   (users, groups and directories that sysusers.d and tmpfiles.d copy),
+   `scripts/fahctl` (its Python dependencies), the SConstruct files, and
+   cbang's `config/` (which libraries are linked).
+
+3. **Edit `PKGBUILD`:** set `pkgver`, reset `pkgrel=1`, set
+   `_cbang_commit` and `_client_commit`, and update the tag names in the
+   comment above them. Update the release table at the top of this README.
+
+4. **Update the checksums.** Either use `updpkgsums` from `pacman-contrib`,
+   which downloads the sources and rewrites `sha256sums`, or compute the
+   two git values with the `git archive | sha256sum` commands above. The
+   other entries only change if you edit those files.
+
+5. **Build and test:**
+
+   ```bash
+   makepkg -sCf
+   ```
+
+   ```bash
+   namcap PKGBUILD fah-cachyos-client-*.pkg.tar.zst
+   ```
+
+   `check()` fails the build if the binary does not report the new version,
+   or if it links a library missing from `depends`. If the new release links
+   a new library on purpose, add it to both `depends` and the list in
+   `check()`. namcap shows the same thing from the package side. Expect four
+   harmless namcap warnings:
+   - "Missing Maintainer tag"
+   - `var/lib/fah-client` is empty (it is shipped empty on purpose)
+   - `var/log/fah-client` is empty (likewise)
+   - `python3` is an "uninstalled dependency" (`/usr/bin/python3` belongs to
+     `python`)
+
+   Then install, restart the service and check
+   `/var/log/fah-client/log.txt`.
+
+   To try a new cbang against OpenSSL 4, do three things. Remove the two
+   `OPENSSL_*` exports in `build()`, change `openssl-3` to `openssl` in
+   `depends`, and update the `libssl`/`libcrypto` sonames in `check()`. If
+   the build then fails in `src/cbang/openssl/`, put them back.
+
+For a packaging-only change, with no new upstream release, bump `pkgrel`
+instead and leave the commits alone.
