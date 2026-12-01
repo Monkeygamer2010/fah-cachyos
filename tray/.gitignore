@@ -1,0 +1,8 @@
+# cargo
+/fah-tray/target/
+# makepkg output: git mirror of this repository, build and package dirs
+/fah-cachyos/
+/src/
+/pkg/
+*.pkg.tar*
+*.log

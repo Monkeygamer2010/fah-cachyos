@@ -1,0 +1,345 @@
+# Learning Rust with fah-tray
+
+This walks through the tray's code in the order that makes it easiest to
+follow, and explains each Rust idea the first time it appears. Every idea
+links to the matching chapter of *The Rust Programming Language* ("the Rust
+Book", free at https://doc.rust-lang.org/book/).
+
+Keep the source file open next to this page while you read.
+
+## Before you start
+
+The Rust project is the `fah-tray/` folder next to this file, and every
+path below (`src/main.rs`, …) is inside it. Run cargo there:
+
+```bash
+cd fah-tray
+```
+
+```bash
+cargo build      # compile (the result is target/debug/fah-tray)
+cargo test       # compile and run the tests
+cargo run        # compile and start the tray
+```
+
+Cargo is Rust's build tool and package manager: [Hello,
+Cargo!](https://doc.rust-lang.org/book/ch01-03-hello-cargo.html).
+`Cargo.toml` lists the libraries ("crates") the program uses. Each has a
+comment saying why. `Cargo.lock` records their exact versions, so every build
+uses the same code.
+
+The design in one picture (also at the top of `main.rs`):
+
+```text
+  client.rs  (WebSocket) --+
+  gpu.rs     (GPU monitor) +--> Event channel --> main loop (app.rs) --> tray (tray.rs)
+  tray.rs    (menu clicks) +                           |
+  desktop.rs (systemctl)  -+                           +--> Command channel --> client.rs
+```
+
+Several parts run at the same time on their own **threads**. They never
+share data; they send messages through **channels** to one main loop. That
+loop owns all the state and is the only place that changes it. Keep this
+picture in mind; every file is one box in it.
+
+## 1. `src/main.rs`: wiring it together
+
+**Modules.** `mod app;` and the lines after it tell Rust that the program is
+made of the files `app.rs`, `autopause.rs` and so on. Inside a file, items
+marked `pub` can be used from other files, e.g. `crate::state::Status`.
+[Modules](https://doc.rust-lang.org/book/ch07-02-defining-modules-to-control-scope-and-privacy.html)
+
+**Variables.** `let config = config::load();` creates a variable. Variables
+cannot change unless declared `let mut`, as `app` is further down.
+[Variables and
+Mutability](https://doc.rust-lang.org/book/ch03-01-variables-and-mutability.html)
+
+**Channels.** `mpsc::channel::<Event>()` returns a pair: a `Sender` and a
+`Receiver`. Whatever is sent into the sender comes out of the receiver, in
+order, even across threads. "mpsc" means *multiple producer, single
+consumer*: `event_sender.clone()` makes more senders for the other threads,
+but there is only one receiver, the main loop.
+[Message passing](https://doc.rust-lang.org/book/ch16-02-message-passing.html),
+especially [multiple
+producers](https://doc.rust-lang.org/book/ch16-02-message-passing.html#creating-multiple-producers-by-cloning-the-transmitter).
+
+**Threads and `move`.** `thread::spawn(move || client::run(sender,
+command_receiver))` starts a new thread running that function. `|| ...` is a
+closure (a small unnamed function), and `move` makes the closure take
+**ownership** of `sender` and `command_receiver`. After this line, `main`
+can no longer use them. They belong to the new thread.
+[Threads](https://doc.rust-lang.org/book/ch16-01-threads.html),
+[Closures](https://doc.rust-lang.org/book/ch13-01-closures.html)
+
+**Ownership** is Rust's central idea: every value has exactly one owner, and
+the value is cleaned up when its owner goes away. Passing a value to a
+function or closure *moves* it there unless you pass a reference (`&value`).
+That rule is what makes sharing data between threads safe: a thread either
+owns its data or receives it through a channel.
+[What is Ownership?](https://doc.rust-lang.org/book/ch04-01-what-is-ownership.html)
+
+**`let ... else`.** `let Some(_lock) = single_instance_lock() else { ...;
+return; };` means: if the function returned `Some(value)`, call the value
+`_lock` and go on; otherwise run the `else` block, which must leave the
+function. [if let and
+let...else](https://doc.rust-lang.org/book/ch06-03-if-let.html)
+
+**`match` on a `Result`.** `tray.assume_sni_available(true).spawn()` returns
+`Ok(handle)` or `Err(error)`. The `match` handles both cases, and Rust refuses
+to compile if one is forgotten. [match](https://doc.rust-lang.org/book/ch06-02-match.html)
+
+**The main loop.** `while let Ok(event) = event_receiver.recv()` waits for
+the next event and stops if the channel closes (it never does here, because
+`app` keeps a sender). Each event goes to `app.handle(event)`, and the new
+`view` goes to the tray with `handle.update(|tray| tray.view = view)`.
+
+`single_instance_lock` shows **`Option`**: a function that may have nothing
+to return gives `Option<T>`, either `Some(value)` or `None`. `.ok()?` turns
+an error into `None` and returns it early (more on `?` in section 3).
+
+## 2. `src/event.rs`: the messages
+
+**Enums with data.** `Event` is an enum: a value that is exactly one of
+several variants. Unlike enums in many languages, variants can carry data:
+`ClientMessage(serde_json::Value)` carries a JSON value, and `ServiceDone {
+action, success }` carries two named fields. Enums plus `match` are how this
+program models "one of these things happened".
+[Defining an Enum](https://doc.rust-lang.org/book/ch06-01-defining-an-enum.html)
+
+**`impl` blocks and methods.** `impl ServiceAction { pub fn as_str(self) ...
+}` adds a method, called as `action.as_str()`.
+[Methods](https://doc.rust-lang.org/book/ch05-03-method-syntax.html)
+
+**`#[derive(...)]`** asks the compiler to write standard code for a type:
+`Debug` (printable with `{:?}`), `Clone`, `Copy` (copied instead of moved,
+fine for small values), `PartialEq` (comparable with `==`). Derive is
+written with a macro, but you only need to know what each name gives you.
+
+## 3. `src/client.rs`: talking to the Folding@home client
+
+Read the comment at the top first: it says what the client expects.
+
+**Constants.** `const RETRY_DELAY: Duration = ...;` is a named value fixed at
+compile time. Every magic number in this program is a constant with a
+comment saying why it has that value.
+
+**Structs.** `Command { state, group }` groups related values.
+`Option<String>` for `group` says "a group name, or none" without a special
+value like an empty string. [Structs](https://doc.rust-lang.org/book/ch05-01-defining-structs.html)
+
+**`Result` and `?`.** Look at `connect()`. It returns `Result<WebSocket<…>,
+String>`: either `Ok(socket)` or `Err(message)`. Inside it:
+
+```rust
+let stream = TcpStream::connect_timeout(&address, Duration::from_secs(2))
+    .map_err(|e| e.to_string())?;
+```
+
+`connect_timeout` returns a `Result` with its own error type. `.map_err(...)`
+turns that error into a `String`, and the `?` at the end means: if this is an
+`Err`, return it from `connect()` right now; if it is `Ok`, take out the
+value and continue. With `?` the "happy path" reads top to bottom.
+[Recoverable Errors with
+Result](https://doc.rust-lang.org/book/ch09-02-recoverable-errors-with-result.html),
+especially [the `?`
+operator](https://doc.rust-lang.org/book/ch09-02-recoverable-errors-with-result.html#a-shortcut-for-propagating-errors-the--operator).
+
+**Loops.** `run()` is a `loop` (forever) that connects, talks, and waits
+`RETRY_DELAY` before trying again. That is all "reconnect automatically"
+takes. `return` leaves it only when the main loop is gone, which shows up as
+an error when sending on the channel.
+
+**Not blocking forever.** In `talk()`, one thread must both receive messages
+and send commands. `socket.read()` would normally wait until a message
+arrives, so `connect()` sets a 200 ms read timeout. Each pass through the
+loop sends every queued command (`commands.try_recv()` never waits), then
+waits at most 200 ms for a message. A timeout arrives as an `Err` with kind
+`WouldBlock` or `TimedOut`, which the `match` treats as "nothing yet". This
+is how to do two things on one thread without `async`.
+
+**Match guards.** `Err(tungstenite::Error::Io(error)) if error.kind() == ...
+=>` matches only when the `if` also holds.
+[Match guards](https://doc.rust-lang.org/book/ch19-03-pattern-syntax.html#adding-conditionals-with-match-guards)
+
+**References.** `send(&mut socket, &command, &mut last_state_command)`
+passes *references*: `&x` lets the function read `x`, and `&mut x` lets it
+change `x`, without taking ownership. The caller keeps the values. Rust allows
+either many `&` references or one `&mut` at a time, so two parts of the code
+can never change the same thing at once.
+[References and
+Borrowing](https://doc.rust-lang.org/book/ch04-02-references-and-borrowing.html)
+
+## 4. `src/state.rs`: understanding the client's messages
+
+**`serde_json::Value`** is itself an enum: `Null`, `Bool`, `Number`,
+`String`, `Array` or `Object`. `apply()` matches on it: an object is a whole
+new state, an array is one change, anything else (the `"ping"`) is ignored.
+
+**Taking ownership on purpose.** `apply(&mut self, message: Value)` takes the
+message by value (no `&`). The message is stored, or taken apart, and never
+needed again by the caller, so moving it avoids copying it.
+
+**Walking with a `&mut`.** `apply_change` follows a path like `["units", 0,
+"ppd"]` into the JSON, moving a mutable reference one level deeper per step
+(`parent = child`). `child_mut<'a>` has a **lifetime** `'a`: it promises that
+the reference it returns points into `parent`, so it stays valid as long as
+`parent` does. You rarely need to write lifetimes; this is the one place.
+[Lifetimes](https://doc.rust-lang.org/book/ch10-03-lifetime-syntax.html)
+
+**Matching on two values at once.** `match (parent, key) { (Value::Object(map),
+Value::String(name)) => ... }` handles "object and text key" and "list and
+number key" in one `match`. [Patterns and
+Matching](https://doc.rust-lang.org/book/ch19-00-patterns.html)
+
+**`Vec` and `String`.** `Vec<Group>` is a growable list, `String` owned text.
+`&str` (as in `fn text(value: &Value) -> String`) is borrowed text.
+[Vectors](https://doc.rust-lang.org/book/ch08-01-vectors.html),
+[Strings](https://doc.rust-lang.org/book/ch08-02-strings.html)
+
+**Iterators.** `units.iter().filter(|u| u.active).map(|u| u.ppd).sum()` reads
+as: go over the units, keep the active ones, take each one's PPD, add them
+up. `.any(...)` and `.all(...)` answer yes/no questions about a list.
+[Iterators](https://doc.rust-lang.org/book/ch13-02-iterators.html)
+
+**Tests.** The `#[cfg(test)] mod tests` block at the bottom is only compiled
+for `cargo test`. Each `#[test]` function is one test, and `assert_eq!(a, b)`
+fails it if `a != b`. `include_str!` puts the file
+`testdata/fah-client-8.5.6.json`, a recording of a real client, into the
+test program, so the tests replay real messages.
+[Writing Tests](https://doc.rust-lang.org/book/ch11-01-writing-tests.html)
+
+## 5. `src/gpu.rs`: asking the NVIDIA driver
+
+**The boundary.** All calls to NVIDIA's library are in one function,
+`gpu_processes()`, which returns a plain `Vec<GpuProcess>`. Everything that
+*decides* something (autopause.rs) only ever sees such lists, so it can be
+tested without a GPU. Keeping "talk to the outside world" separate from
+"decide" is the most useful design habit in this program.
+
+**HashMap.** `busy: HashMap<u32, u32>` maps a process id to its busiest
+reading. `busy.entry(pid).or_insert(0)` gets the entry, creating it with 0 if
+it is missing, and `*entry = ...` changes the value it points to (`*` follows
+a reference). [Hash Maps](https://doc.rust-lang.org/book/ch08-03-hash-maps.html)
+
+**Errors as values.** `Err(NvmlError::NotFound) => {}` treats one specific
+error as "no samples, which is fine". `unwrap_or_default()` means "use an
+empty list if this failed".
+
+**Testable side effects.** `nvidia_gpus_asleep(devices_dir: &Path)` takes the
+directory to look in as an argument instead of always reading `/sys`. The
+tests build a fake `/sys` in a temporary directory and pass that.
+
+## 6. `src/autopause.rs`: the rules
+
+Read the comment at the top, then the tests at the bottom. The tests tell the
+story ("a game pauses after ten seconds and resumes thirty seconds after it
+ends") better than the code does.
+
+**State in a struct, behaviour in methods.** `AutoPause` remembers things
+between readings (since when each program has been busy, whether we made the
+current pause). `update(&mut self, ...)` takes `&mut self` because it changes
+that memory. `culprits(&self)` only reads, so it takes `&self`.
+
+**Time as an argument.** `update` gets `now: Instant` from its caller instead
+of reading the clock itself. Tests can pretend 300 seconds have passed by
+passing `start + Duration::from_secs(300)`, with no waiting.
+
+**`retain` and `entry`.** `self.above_since.retain(|name, _| above.contains(name))`
+keeps only the entries for which the closure returns `true`.
+
+**`*self.free_since.get_or_insert(now)`** sets `free_since` to `now` only if
+it was `None`, and returns the value either way.
+
+## 7. `src/config.rs`: the settings file
+
+**Traits.** `impl Default for Config` implements the standard `Default` trait,
+which promises a `default()` function. A trait is a set of functions a type
+promises to have, like an interface. [Traits](https://doc.rust-lang.org/book/ch10-02-traits.html)
+
+**serde.** `#[derive(Deserialize)]` lets the `toml` crate fill a `Config`
+from the file's text. `#[serde(default)]` uses `Config::default()` for missing
+settings.
+
+**Raw strings.** `r#"..."#` is a string in which `"` needs no escaping;
+`DEFAULT_FILE` uses one.
+
+**Never failing.** `load()` returns a `Config`, not a `Result`. Any problem
+is printed and the defaults are used, because a tray icon that refuses to
+start over a typo is worse than one that starts with defaults.
+
+## 8. `src/app.rs`: what to do with each event
+
+`App::handle` is one big `match` over `Event`. Each arm is short and calls a
+method for the details. Read `on_gpu` (ask auto-pause, then act), `pause_for`
+and `resume`, then `on_menu`.
+
+**Function pointers.** The field `notify: fn(&str, &str, &str)` holds a
+*function*. Normally it is `desktop::notify`; the tests store a function that
+does nothing, so running the tests does not pop up notifications.
+[Function pointers](https://doc.rust-lang.org/book/ch20-04-advanced-functions-and-closures.html#function-pointers)
+
+**`std::mem::take`** moves a value out of a field and leaves an empty one
+behind. `resume` uses it to take the list of paused groups.
+
+**Macros you have already used.** `format!`, `println!`, `eprintln!`,
+`assert_eq!`, `matches!` and `env!` end in `!` because they are macros,
+code that writes code at compile time. Use them like functions.
+[Macros](https://doc.rust-lang.org/book/ch20-05-macros.html)
+
+## 9. `src/tray.rs`: the icon and menu
+
+**Implementing someone else's trait.** The ksni crate defines a trait
+`ksni::Tray` with methods such as `icon_name`, `tool_tip` and `menu`.
+`impl Tray for FahTray` provides them, and ksni calls them whenever it needs
+to redraw. Methods not written here use the trait's defaults. `const
+MENU_ON_ACTIVATE: bool = true;` is a constant that is part of the trait.
+
+**Closures stored as values.** Each menu item has an `activate:
+Box<dyn Fn(&mut FahTray)>`, a closure that ksni calls on a click. `Box` puts
+it on the heap, and `dyn Fn` means "some closure with this signature".
+[Box](https://doc.rust-lang.org/book/ch15-01-box.html). In `item()`, `move |tray: &mut
+FahTray| { ... }` copies `action` into the closure, so each item remembers
+its own action and sends it down the channel.
+
+**Where the async is.** Rust has a second way to do things at the same time:
+`async` functions and an "async runtime".
+([Async](https://doc.rust-lang.org/book/ch17-00-async-await.html), for
+later.) ksni is written that way inside, because it talks D-Bus with the
+`zbus` crate. We enable ksni's **`blocking`** feature, which hides this: in
+`main.rs`, `spawn()` starts ksni's own background thread with its async
+runtime (tokio) inside. All this program sees is a normal `handle` with
+normal methods. No `async` keyword appears anywhere in our code. The same is
+true of `tungstenite`: it is a plain, blocking WebSocket library.
+
+## 10. `src/desktop.rs`: running other programs
+
+`std::process::Command::new("systemctl").arg("stop").arg(SERVICE).status()`
+runs a program and waits for it to finish. Waiting would freeze the main
+loop, for example while KDE's password dialog is open, so each command runs
+on a `thread::spawn`ed thread, and `systemctl` reports back through the event
+channel like everything else.
+
+## Running the tests
+
+```bash
+cargo test                       # all unit tests
+cargo test autopause             # only tests with "autopause" in their name
+cargo test -- --ignored          # the live test (needs a running client)
+```
+
+[Controlling How Tests Are
+Run](https://doc.rust-lang.org/book/ch11-02-running-tests.html) explains
+these options.
+
+## Exercises
+
+1. Show each work unit's base credit (the client's
+   `units[n].assignment.credit`; the recording has 3113) in its tooltip line.
+   Start in `state.rs`: add a field to `Unit`, fill it in `read_units`, and
+   extend `fold_creates_a_running_cpu_unit_with_ppd`. Then show it in
+   `app.rs` (`view`) and fix the test `tooltip_lines`.
+2. Make the poll interval a config setting. You will touch `config.rs`
+   (field, default, `DEFAULT_FILE`, test) and `gpu.rs` (`monitor` needs the
+   value: pass it in from `main.rs`).
+3. Add a test to `autopause.rs` for a game whose GPU use drops below the
+   threshold for one reading every 20 seconds. What should happen? Does it?

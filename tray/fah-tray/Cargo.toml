@@ -1,0 +1,27 @@
+[package]
+name = "fah-tray"
+version = "0.1.0"
+edition = "2024"
+description = "KDE Plasma system tray icon for the Folding@home v8 client"
+license = "GPL-3.0-or-later"
+publish = false
+
+[dependencies]
+# System tray icon and menu over D-Bus (StatusNotifierItem). The "blocking"
+# feature gives a normal, non-async API. ksni still needs an async runtime
+# inside; "tokio" is its default and pulls in fewer crates than "async-io".
+ksni = { version = "0.3.8", features = ["blocking"] }
+
+# WebSocket client for talking to fah-client. Only the "handshake" feature:
+# we connect to 127.0.0.1 without TLS, so no TLS libraries are needed.
+tungstenite = { version = "0.30.0", default-features = false, features = ["handshake"] }
+
+# JSON for the client's messages, TOML for our config file. serde's
+# "derive" feature lets the config struct be read with one attribute.
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+toml = "1.2.3"
+
+# NVIDIA's NVML library, loaded at run time from libnvidia-ml.so.1
+# (nvidia-utils). Used only to see which programs are using the GPU.
+nvml-wrapper = "0.13.0"
