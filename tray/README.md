@@ -159,7 +159,9 @@ as read from the fah-client 8.5.6 source and the official web control:
   later than the previous one's. The tray therefore keeps state commands at
   least 1.1 seconds apart.
 
-If the client is not running or restarts, the tray retries every 3 seconds.
+If the client is not running or restarts, the tray tries again every second,
+so it shows the client again within a second or two of it starting. A
+client that stops or restarts is normal and is not logged as an error.
 
 ## Development
 

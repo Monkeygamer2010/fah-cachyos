@@ -39,8 +39,8 @@ impl Default for Config {
 
 /// The file written on first run. A test checks that it matches
 /// `Config::default()`.
-pub const DEFAULT_FILE: &str = r#"# fah-tray settings. Restart fah-tray after editing:
-#   pkill fah-tray; fah-tray &
+pub const DEFAULT_FILE: &str = r#"# fah-tray settings. After editing, restart the tray: choose "Close tray
+# only" in its menu, then start "Folding@home Tray" from the app menu.
 
 # Pause folding while another program uses the NVIDIA GPU, and fold again
 # once it is done. Only undoes pauses that fah-tray made itself.

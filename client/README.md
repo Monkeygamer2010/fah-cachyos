@@ -112,6 +112,11 @@ sign in and configure folding. `fahctl` works too:
 fahctl state
 ```
 
+Right after the service starts, `fahctl` may say "Connection refused" for a
+second or two. `systemctl start` returns as soon as the program is launched,
+and the client only starts listening on port 7396 once it has opened its
+database and loaded its settings. Try again a moment later.
+
 ### GPU folding
 
 GPU folding needs an OpenCL driver (the `opencl-driver` optional dependency)
@@ -122,8 +127,9 @@ plus the OpenCL loader `ocl-icd`. The client `dlopen`s `libOpenCL.so.1`, and
 sudo pacman -S --needed opencl-nvidia ocl-icd
 ```
 
-The `fah-client` user is already in the `video` and `render` groups, so it
-can open the GPU device nodes. Restart the client after installing the driver.
+CUDA needs nothing extra: `libcuda.so` comes with `nvidia-utils`. The
+`fah-client` user is already in the `video` and `render` groups, so it can
+open the GPU device nodes. Restart the client after installing the driver.
 
 ### Notes on the build
 

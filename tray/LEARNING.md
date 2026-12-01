@@ -149,6 +149,13 @@ operator](https://doc.rust-lang.org/book/ch09-02-recoverable-errors-with-result.
 takes. `return` leaves it only when the main loop is gone, which shows up as
 an error when sending on the channel.
 
+**An enum as a return value.** `talk()` returns `Ended`, which says *why*
+the connection ended: `MainLoopGone`, `ClientWentAway` (normal, for example
+when the client is restarted) or `Error(reason)`. `run()` matches on it and
+prints only real errors. `ended_by()` sorts tungstenite's many error kinds
+into those cases. An enum makes every possible outcome visible in one place,
+and the compiler checks that `run()` handles all of them.
+
 **Not blocking forever.** In `talk()`, one thread must both receive messages
 and send commands. `socket.read()` would normally wait until a message
 arrives, so `connect()` sets a 200 ms read timeout. Each pass through the

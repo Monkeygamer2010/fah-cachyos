@@ -24,6 +24,7 @@ mod tray;
 
 use ksni::blocking::TrayMethods;
 use std::os::linux::net::SocketAddrExt;
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::{SocketAddr, UnixListener};
 use std::sync::mpsc;
 use std::thread;
@@ -90,8 +91,10 @@ fn main() {
 /// file and is released automatically when the process exits. Returns
 /// `None` if another fah-tray holds the name.
 fn single_instance_lock() -> Option<UnixListener> {
-    let user = std::env::var("USER").unwrap_or_default();
-    let name = format!("fah-tray-{user}");
+    // The user id, from the owner of /proc/self (this process). Unlike $USER
+    // it is always set, and two users never share it.
+    let uid = std::fs::metadata("/proc/self").ok()?.uid();
+    let name = format!("fah-tray-{uid}");
     let address = SocketAddr::from_abstract_name(name.as_bytes()).ok()?;
     UnixListener::bind_addr(&address).ok()
 }

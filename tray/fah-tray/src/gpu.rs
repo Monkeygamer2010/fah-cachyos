@@ -52,7 +52,7 @@ pub fn gpu_processes() -> Result<Vec<GpuProcess>, String> {
         return Ok(Vec::new());
     }
 
-    let nvml = Nvml::init().map_err(|e| format!("cannot use NVIDIA's NVML library: {e}"))?;
+    let nvml = Nvml::init().map_err(nvml_problem)?;
     let device_count = nvml.device_count().map_err(|e| e.to_string())?;
 
     // Ask only for samples from the last few seconds.
@@ -125,6 +125,19 @@ fn nvidia_gpus_asleep(devices_dir: &Path) -> Result<bool, String> {
         Ok(true)
     } else {
         Err("no NVIDIA GPU found".to_string())
+    }
+}
+
+/// Turns NVML's start-up errors into a short explanation for the tooltip.
+fn nvml_problem(error: NvmlError) -> String {
+    match error {
+        // libnvidia-ml.so.1 is not there: nvidia-utils is not installed
+        // (for example with the open-source nouveau driver).
+        NvmlError::LibloadingError(_) | NvmlError::LibraryNotFound => {
+            "NVIDIA's NVML library is missing (install nvidia-utils)".to_string()
+        }
+        NvmlError::DriverNotLoaded => "the NVIDIA driver is not loaded".to_string(),
+        other => format!("cannot use NVIDIA's NVML library: {other}"),
     }
 }
 

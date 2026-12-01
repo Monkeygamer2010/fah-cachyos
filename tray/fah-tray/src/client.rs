@@ -23,8 +23,10 @@ use crate::event::Event;
 const ADDRESS: &str = "127.0.0.1:7396";
 const URL: &str = "ws://127.0.0.1:7396/api/websocket";
 
-/// Wait this long between connection attempts.
-const RETRY_DELAY: Duration = Duration::from_secs(3);
+/// Wait this long between connection attempts. Connecting to a port nobody
+/// listens on fails at once, so trying every second costs nothing and the
+/// tray notices a restarted client within about a second.
+const RETRY_DELAY: Duration = Duration::from_secs(1);
 /// How long one read may block, so queued commands are sent promptly.
 const READ_TIMEOUT: Duration = Duration::from_millis(200);
 /// The client sends at least a "ping" every 15 s; silence longer than this
@@ -82,8 +84,14 @@ pub fn run(events: Sender<Event>, commands: Receiver<Command>) {
             if events.send(Event::ClientConnected).is_err() {
                 return;
             }
-            if let Err(reason) = talk(socket, &events, &commands) {
-                eprintln!("fah-tray: connection to fah-client ended: {reason}");
+            match talk(socket, &events, &commands) {
+                Ended::MainLoopGone => return,
+                // Stopping or restarting the client ends the connection;
+                // that is normal and the tray icon already shows it.
+                Ended::ClientWentAway => {}
+                Ended::Error(reason) => {
+                    eprintln!("fah-tray: lost the connection to fah-client: {reason}")
+                }
             }
             if events.send(Event::ClientDisconnected).is_err() {
                 return;
@@ -122,13 +130,22 @@ fn connect() -> Result<WebSocket<TcpStream>, String> {
     Ok(socket)
 }
 
-/// Handles one open connection until it ends. Returns `Ok` when the main
-/// loop has gone away, `Err` with a reason when the connection is lost.
+/// Why a connection ended.
+enum Ended {
+    /// The main loop has quit, so this thread should stop too.
+    MainLoopGone,
+    /// The client closed the connection or stopped: normal.
+    ClientWentAway,
+    /// Something unusual, worth printing.
+    Error(String),
+}
+
+/// Handles one open connection until it ends, and says why it ended.
 fn talk(
     mut socket: WebSocket<TcpStream>,
     events: &Sender<Event>,
     commands: &Receiver<Command>,
-) -> Result<(), String> {
+) -> Ended {
     let mut last_heard = Instant::now();
     let mut last_state_command: Option<Instant> = None;
 
@@ -136,9 +153,13 @@ fn talk(
         // 1. Send every command that is waiting.
         loop {
             match commands.try_recv() {
-                Ok(command) => send(&mut socket, &command, &mut last_state_command)?,
+                Ok(command) => {
+                    if let Err(error) = send(&mut socket, &command, &mut last_state_command) {
+                        return ended_by(error);
+                    }
+                }
                 Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => return Ok(()),
+                Err(TryRecvError::Disconnected) => return Ended::MainLoopGone,
             }
         }
 
@@ -149,7 +170,7 @@ fn talk(
                 match serde_json::from_str::<Value>(text.as_str()) {
                     Ok(message) => {
                         if events.send(Event::ClientMessage(message)).is_err() {
-                            return Ok(());
+                            return Ended::MainLoopGone;
                         }
                     }
                     Err(error) => {
@@ -157,7 +178,7 @@ fn talk(
                     }
                 }
             }
-            Ok(Message::Close(_)) => return Err("the client closed the connection".to_string()),
+            Ok(Message::Close(_)) => return Ended::ClientWentAway,
             // WebSocket-level pings (tungstenite answers them for us) etc.
             Ok(_) => last_heard = Instant::now(),
             // No message within READ_TIMEOUT: normal, unless it goes on too long.
@@ -165,11 +186,35 @@ fn talk(
                 if error.kind() == ErrorKind::WouldBlock || error.kind() == ErrorKind::TimedOut =>
             {
                 if last_heard.elapsed() > SILENCE_LIMIT {
-                    return Err("no message from the client for 40 seconds".to_string());
+                    return Ended::Error("no message from the client for 40 seconds".to_string());
                 }
             }
-            Err(error) => return Err(error.to_string()),
+            Err(error) => return ended_by(error),
         }
+    }
+}
+
+/// Sorts a WebSocket error into "the client went away" (it stopped or
+/// restarted, which drops the connection without a goodbye) or a real
+/// error.
+fn ended_by(error: tungstenite::Error) -> Ended {
+    use tungstenite::error::ProtocolError;
+    let went_away = match &error {
+        tungstenite::Error::ConnectionClosed | tungstenite::Error::AlreadyClosed => true,
+        tungstenite::Error::Protocol(ProtocolError::ResetWithoutClosingHandshake) => true,
+        tungstenite::Error::Io(io) => matches!(
+            io.kind(),
+            ErrorKind::ConnectionReset
+                | ErrorKind::ConnectionAborted
+                | ErrorKind::BrokenPipe
+                | ErrorKind::UnexpectedEof
+        ),
+        _ => false,
+    };
+    if went_away {
+        Ended::ClientWentAway
+    } else {
+        Ended::Error(error.to_string())
     }
 }
 
@@ -179,16 +224,14 @@ fn send(
     socket: &mut WebSocket<TcpStream>,
     command: &Command,
     last: &mut Option<Instant>,
-) -> Result<(), String> {
+) -> Result<(), tungstenite::Error> {
     if let Some(previous) = *last {
         let since = previous.elapsed();
         if since < STATE_COMMAND_GAP {
             thread::sleep(STATE_COMMAND_GAP - since);
         }
     }
-    socket
-        .send(Message::text(command_json(command)))
-        .map_err(|e| e.to_string())?;
+    socket.send(Message::text(command_json(command)))?;
     *last = Some(Instant::now());
     Ok(())
 }
@@ -227,6 +270,25 @@ mod tests {
             parsed,
             serde_json::json!({"cmd": "state", "state": "finish", "group": "gpu"})
         );
+    }
+
+    #[test]
+    fn a_stopping_client_is_not_an_error() {
+        use std::io;
+        use tungstenite::error::ProtocolError;
+        // What a stopped or restarted client looks like from here.
+        let normal = [
+            tungstenite::Error::ConnectionClosed,
+            tungstenite::Error::Protocol(ProtocolError::ResetWithoutClosingHandshake),
+            tungstenite::Error::Io(io::Error::from(io::ErrorKind::ConnectionReset)),
+            tungstenite::Error::Io(io::Error::from(io::ErrorKind::UnexpectedEof)),
+        ];
+        for error in normal {
+            assert!(matches!(ended_by(error), Ended::ClientWentAway));
+        }
+        // Anything else is printed.
+        let odd = tungstenite::Error::Utf8("bad text".to_string());
+        assert!(matches!(ended_by(odd), Ended::Error(_)));
     }
 
     /// Reads events, keeping `state` up to date, until `done` says so or
