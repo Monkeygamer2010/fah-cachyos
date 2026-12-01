@@ -25,6 +25,10 @@ Hover over the icon for the tooltip:
 - "Auto-paused: *program* is using the GPU", while auto-pause holds a pause
 - progress of each work unit ("CPU work unit: 42.4%")
 - points per day, when the client reports them
+- "Stopped on battery" while the client package has stopped the client
+  because the laptop runs on battery (see the client's README); it starts
+  again when you plug in. This is only shown in the tooltip, never as a
+  notification.
 
 ## The menu
 
@@ -47,9 +51,15 @@ skip the password.
 
 ## Auto-pause
 
-On by default. Every 2 seconds the tray asks NVIDIA's NVML library
-(`libnvidia-ml.so` from `nvidia-utils`) which processes use the GPU and how
-busy each keeps it.
+On by default. It works for GPU folding on an NVIDIA GPU: every 2 seconds,
+while it matters, the tray asks NVIDIA's NVML library (`libnvidia-ml.so` from
+`nvidia-utils`) which processes use the GPU and how busy each keeps it.
+
+**When it asks.** Only while a work unit is running on an NVIDIA GPU (a game
+could start), or while auto-pause holds a pause and waits for the GPU to be
+free. Never while you have paused, the client is stopped or not connected,
+the client waits for work, or it folds on the CPU only. On a CPU-only setup
+auto-pause has nothing to do.
 
 - **What counts:** any process that keeps the GPU more than 10% busy for 10
   seconds in a row. No list of games is needed, so Steam, Lutris, Heroic,
@@ -68,15 +78,32 @@ busy each keeps it.
   that and does not pause again until the GPU has been free once.
 - **"Finish" survives:** a group that was set to Finish is set to Finish
   again when it resumes. The client clears that flag on every pause.
-- **Laptop battery:** while the NVIDIA GPU is powered down (runtime
-  suspend), the tray reads its state from `/sys` and does not call NVML,
-  because an NVML call would wake the GPU. Nothing can be using a GPU that
-  is asleep.
+- **Laptop battery:** see [Leaving the GPU alone](#leaving-the-gpu-alone).
 - Pausing on battery is a client setting (each group's `on_battery`, changed
   in the web control); the tray does not duplicate it.
 
-Without an NVIDIA GPU or without `nvidia-utils`, the tooltip says "Auto-pause
-off: …" and everything else works.
+Without an NVIDIA GPU (AMD or Intel only), the tray notices at start-up from
+`/sys` and never loads NVML; the tooltip says "Auto-pause off: no NVIDIA GPU
+found". Without `nvidia-utils` it says "Auto-pause off: NVIDIA's NVML library
+is missing". Everything else works either way.
+
+### Leaving the GPU alone
+
+A laptop's NVIDIA GPU can switch itself off completely when nothing uses it
+(the kernel calls this "runtime suspend"). It then uses almost no power. But
+*anything* that talks to the GPU wakes it up, and that includes asking NVML
+how busy it is. A tray that asked every 2 seconds would keep the GPU awake
+all the time and quietly drain the battery.
+
+So the tray only asks when the answer can change what it does (see "When it
+asks" above), and before every NVML call it first reads the GPU's power state
+from `/sys/bus/pci/devices/*/power/runtime_status`. Reading that file does not
+wake the GPU. If it says `suspended`, nothing can be using the GPU, and the
+tray does not call NVML at all.
+
+The folding client itself is a bigger factor: while it runs, even paused, it
+keeps the GPU's device files open, so the GPU cannot sleep. That is why the
+client package can stop the client on battery (see the client's README).
 
 ### Settings
 

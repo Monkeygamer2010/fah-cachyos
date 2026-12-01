@@ -1,10 +1,11 @@
 //! The main loop's state and rules: what to do with each `Event`, and what
 //! the tray should show.
 
+use std::path::PathBuf;
 use std::sync::mpsc::Sender;
 use std::time::Instant;
 
-use crate::autopause::{AutoPause, Decision, Settings};
+use crate::autopause::{AutoPause, Decision, Settings, should_read_gpu};
 use crate::client::{Command, FoldState};
 use crate::config::Config;
 use crate::desktop;
@@ -15,6 +16,10 @@ use crate::tray::View;
 
 /// Used when the client has not told us its web control address.
 const DEFAULT_WEB_URL: &str = "https://v8-5.foldingathome.org/";
+
+/// Left by the client package while it has stopped the client because the
+/// laptop is on battery (client/fah_client_battery.py).
+const BATTERY_MARKER: &str = "/run/fah-cachyos-client/stopped-on-battery";
 
 /// Whether the main loop should keep going.
 #[derive(Debug, PartialEq, Eq)]
@@ -41,6 +46,13 @@ pub struct App {
     auto_pause: Option<AutoPause>,
     /// The last reason the GPU could not be read, if any.
     gpu_problem: Option<String>,
+    /// Switches the GPU monitor's readings on and off (`None` when there is
+    /// no GPU monitor: auto-pause is off, or there is no NVIDIA GPU).
+    gpu_control: Option<Sender<bool>>,
+    /// What we last told the GPU monitor.
+    reading_gpu: bool,
+    /// See BATTERY_MARKER; a field so tests can use another file.
+    battery_marker: PathBuf,
     paused_groups: Vec<PausedGroup>,
     /// Commands for the WebSocket thread.
     commands: Sender<Command>,
@@ -52,10 +64,23 @@ pub struct App {
 }
 
 impl App {
-    /// Sets up the main loop's state from the config.
-    pub fn new(config: Config, commands: Sender<Command>, events: Sender<Event>) -> App {
+    /// Sets up the main loop's state from the config. `gpu_control` talks to
+    /// the GPU monitor thread, if there is one (see main.rs).
+    pub fn new(
+        config: Config,
+        commands: Sender<Command>,
+        events: Sender<Event>,
+        gpu_control: Option<Sender<bool>>,
+    ) -> App {
         let auto_pause = if config.auto_pause {
             Some(AutoPause::new(Settings::from_config(&config)))
+        } else {
+            None
+        };
+        // Auto-pause is on but there is nothing to watch: say so once, in
+        // the tooltip, and never look again.
+        let gpu_problem = if config.auto_pause && gpu_control.is_none() {
+            Some("no NVIDIA GPU found".to_string())
         } else {
             None
         };
@@ -64,7 +89,10 @@ impl App {
             connected: false,
             state: ClientState::new(),
             auto_pause,
-            gpu_problem: None,
+            gpu_problem,
+            gpu_control,
+            reading_gpu: false,
+            battery_marker: PathBuf::from(BATTERY_MARKER),
             paused_groups: Vec::new(),
             commands,
             events,
@@ -74,18 +102,61 @@ impl App {
 
     /// Handles one event. Returns `Flow::Quit` when the tray should exit.
     pub fn handle(&mut self, event: Event) -> Flow {
-        match event {
+        let flow = match event {
             Event::ClientConnected | Event::ClientDisconnected => {
                 self.connected = matches!(event, Event::ClientConnected);
                 // Start over; a new connection begins with the full state.
                 self.state = ClientState::new();
+                self.tell_auto_pause_about_the_client();
+                Flow::Continue
             }
-            Event::ClientMessage(message) => self.state.apply(message),
-            Event::Gpu(reading) => self.on_gpu(reading),
-            Event::Menu(action) => return self.on_menu(action),
-            Event::ServiceDone { action, success } => return self.on_service_done(action, success),
+            Event::ClientMessage(message) => {
+                self.state.apply(message);
+                self.tell_auto_pause_about_the_client();
+                Flow::Continue
+            }
+            Event::Gpu(reading) => {
+                self.on_gpu(reading);
+                Flow::Continue
+            }
+            Event::Menu(action) => self.on_menu(action),
+            Event::ServiceDone { action, success } => self.on_service_done(action, success),
+        };
+        self.switch_gpu_readings();
+        flow
+    }
+
+    /// Lets auto-pause see every change of the client's paused state, also
+    /// between GPU readings (for example the user folding).
+    fn tell_auto_pause_about_the_client(&mut self) {
+        let client_paused = self.summary().map(|summary| summary.all_paused());
+        if let Some(auto_pause) = self.auto_pause.as_mut() {
+            auto_pause.client_changed(client_paused);
         }
-        Flow::Continue
+    }
+
+    /// Switches the GPU monitor on or off according to `should_read_gpu`,
+    /// so NVML is only asked when the answer matters.
+    fn switch_gpu_readings(&mut self) {
+        let holding_pause = self
+            .auto_pause
+            .as_ref()
+            .is_some_and(|auto_pause| auto_pause.holding_pause());
+        let wanted = should_read_gpu(self.summary().as_ref(), holding_pause);
+        if wanted == self.reading_gpu {
+            return;
+        }
+        let Some(control) = &self.gpu_control else {
+            return;
+        };
+        // Fails only if the monitor thread has died; nothing to do then.
+        let _ = control.send(wanted);
+        self.reading_gpu = wanted;
+        match self.auto_pause.as_mut() {
+            // Readings stop: what was seen so far will be out of date.
+            Some(auto_pause) if !wanted => auto_pause.forget_readings(),
+            _ => {}
+        }
     }
 
     /// The client's summary, or `None` if it is not connected (yet).
@@ -258,9 +329,18 @@ impl App {
     /// What the tray should show right now.
     pub fn view(&self) -> View {
         let Some(summary) = self.summary() else {
+            // The client package stopped it because the laptop is on battery.
+            let lines = if self.battery_marker.exists() {
+                vec![
+                    "Stopped on battery".to_string(),
+                    "Folding starts again when the charger is plugged in".to_string(),
+                ]
+            } else {
+                vec!["The client is not running".to_string()]
+            };
             return View {
                 status: Status::NotRunning,
-                lines: vec!["The client is not running".to_string()],
+                lines,
             };
         };
 
@@ -332,6 +412,13 @@ mod tests {
     /// `steps` steps, with auto-pause acting on the first reading (sustain
     /// 0 s) and resuming on the first free reading (delay 0 s).
     fn app_after(steps: usize) -> (App, Receiver<Command>) {
+        let (app, commands, _gpu_control) = app_with_gpu_control(steps);
+        (app, commands)
+    }
+
+    /// Like `app_after`, and also returns what the App tells the GPU
+    /// monitor (`true`: start reading, `false`: stop).
+    fn app_with_gpu_control(steps: usize) -> (App, Receiver<Command>, Receiver<bool>) {
         let config = Config {
             sustain_seconds: 0,
             resume_delay_seconds: 0,
@@ -339,7 +426,8 @@ mod tests {
         };
         let (commands, command_receiver) = mpsc::channel();
         let (events, _event_receiver) = mpsc::channel();
-        let mut app = App::new(config, commands, events);
+        let (gpu_control, gpu_control_receiver) = mpsc::channel();
+        let mut app = App::new(config, commands, events, Some(gpu_control));
         app.notify = no_notification;
 
         let recording: serde_json::Value = serde_json::from_str(RECORDING).unwrap();
@@ -350,7 +438,28 @@ mod tests {
                 app.handle(Event::ClientMessage(message.clone()));
             }
         }
-        (app, command_receiver)
+        // In the recording someone pressed Fold (step 1). Auto-pause leaves
+        // a client the user just started folding alone until one GPU reading
+        // shows the GPU free, so give it that reading.
+        app.handle(gpu(&[]));
+        (app, command_receiver, gpu_control_receiver)
+    }
+
+    /// Feeds the App one change message from the client.
+    fn change(app: &mut App, message: serde_json::Value) {
+        app.handle(Event::ClientMessage(message));
+    }
+
+    /// Moves the recording's work unit onto an NVIDIA GPU.
+    fn move_unit_to_nvidia(app: &mut App) {
+        change(
+            app,
+            serde_json::json!(["info", "gpus", "gpu:01:00.0", {"type": "nvidia", "vendor": 4318}]),
+        );
+        change(
+            app,
+            serde_json::json!(["units", 0, "gpus", ["gpu:01:00.0"]]),
+        );
     }
 
     /// A GPU reading event.
@@ -498,6 +607,114 @@ mod tests {
             }),
             Flow::Quit
         );
+    }
+
+    #[test]
+    fn gpu_readings_follow_the_client() {
+        let (mut app, _commands, control) = app_with_gpu_control(1);
+        // Folding on the CPU only: the GPU is left alone.
+        assert_eq!(control.try_iter().collect::<Vec<_>>(), Vec::<bool>::new());
+
+        // The unit runs on the NVIDIA GPU: start reading.
+        move_unit_to_nvidia(&mut app);
+        // The user pauses (the unit gets a pause_reason): stop reading.
+        change(
+            &mut app,
+            serde_json::json!(["groups", "", "config", "paused", true]),
+        );
+        change(
+            &mut app,
+            serde_json::json!(["units", 0, "pause_reason", "Paused"]),
+        );
+        // The user folds again: read again.
+        change(
+            &mut app,
+            serde_json::json!(["groups", "", "config", "paused", false]),
+        );
+        change(
+            &mut app,
+            serde_json::json!(["units", 0, "pause_reason", null]),
+        );
+        // The client stops: stop reading.
+        app.handle(Event::ClientDisconnected);
+        app.handle(Event::ClientDisconnected); // said again every second: no repeat
+
+        assert_eq!(
+            control.try_iter().collect::<Vec<_>>(),
+            vec![true, false, true, false]
+        );
+    }
+
+    #[test]
+    fn our_pause_keeps_the_readings_on_until_it_resumes() {
+        let (mut app, commands, control) = app_with_gpu_control(1);
+        move_unit_to_nvidia(&mut app);
+        app.handle(gpu(&[("steam", 50)])); // pauses (sustain 0 s)
+        change(
+            &mut app,
+            serde_json::json!(["groups", "", "config", "paused", true]),
+        );
+        change(
+            &mut app,
+            serde_json::json!(["units", 0, "pause_reason", "Paused"]),
+        );
+        // Nothing runs on the GPU now, but we must see when it is free.
+        assert_eq!(control.try_iter().collect::<Vec<_>>(), vec![true]);
+
+        app.handle(gpu(&[])); // free: resume (delay 0 s)
+        let states: Vec<FoldState> = commands.try_iter().map(|c| c.state).collect();
+        assert_eq!(states, vec![FoldState::Pause, FoldState::Fold]);
+        // Until the client reports folding again, nothing needs the GPU.
+        assert_eq!(control.try_iter().collect::<Vec<_>>(), vec![false]);
+    }
+
+    #[test]
+    fn stopped_on_battery_tooltip() {
+        let (mut app, _commands) = app_after(1);
+        let marker = std::env::temp_dir().join(format!("fah-tray-marker-{}", std::process::id()));
+        app.battery_marker = marker.clone();
+        app.handle(Event::ClientDisconnected);
+        assert_eq!(app.view().lines, vec!["The client is not running"]);
+
+        std::fs::write(&marker, "stopped").unwrap();
+        app.handle(Event::ClientDisconnected); // the next failed attempt
+        let view = app.view();
+        assert_eq!(view.status, Status::NotRunning);
+        assert_eq!(
+            view.lines,
+            vec![
+                "Stopped on battery",
+                "Folding starts again when the charger is plugged in"
+            ]
+        );
+        std::fs::remove_file(&marker).unwrap();
+    }
+
+    #[test]
+    fn no_nvidia_gpu_switches_auto_pause_off() {
+        let (commands, _command_receiver) = mpsc::channel();
+        let (events, _event_receiver) = mpsc::channel();
+        let mut app = App::new(Config::default(), commands, events, None);
+        app.handle(Event::ClientConnected);
+        let recording: serde_json::Value = serde_json::from_str(RECORDING).unwrap();
+        app.handle(Event::ClientMessage(recording["initial"].clone()));
+        assert!(
+            app.view()
+                .lines
+                .contains(&"Auto-pause off: no NVIDIA GPU found".to_string())
+        );
+
+        // With auto-pause turned off in the config, nothing is said.
+        let config = Config {
+            auto_pause: false,
+            ..Config::default()
+        };
+        let (commands, _command_receiver) = mpsc::channel();
+        let (events, _event_receiver) = mpsc::channel();
+        let mut app = App::new(config, commands, events, None);
+        app.handle(Event::ClientConnected);
+        app.handle(Event::ClientMessage(recording["initial"].clone()));
+        assert_eq!(app.view().lines, vec!["Paused"]);
     }
 
     #[test]

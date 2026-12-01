@@ -93,9 +93,14 @@ pub fn run(events: Sender<Event>, commands: Receiver<Command>) {
                     eprintln!("fah-tray: lost the connection to fah-client: {reason}")
                 }
             }
-            if events.send(Event::ClientDisconnected).is_err() {
-                return;
-            }
+        }
+
+        // Not connected (any more). Said after every failed attempt too, so
+        // the tray can keep its tooltip up to date while the client is
+        // stopped (e.g. "Stopped on battery"); nothing changes on screen
+        // unless the tooltip text does.
+        if events.send(Event::ClientDisconnected).is_err() {
+            return;
         }
 
         // Commands that arrive while disconnected cannot be delivered.

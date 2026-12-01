@@ -13,6 +13,8 @@
 //!   only if this code made the pause.
 //! - If the user folds while something is using the GPU, accept that and do
 //!   not pause again until the GPU has been free once.
+//! - The GPU is only looked at when one of these rules could need it (see
+//!   `should_read_gpu`), so a laptop's GPU can power down the rest of the time.
 //!
 //! Everything here works on plain lists and a clock passed in by the caller,
 //! so the tests below can play out whole scenarios in microseconds.
@@ -22,6 +24,7 @@ use std::time::{Duration, Instant};
 
 use crate::config::Config;
 use crate::gpu::GpuProcess;
+use crate::state::Summary;
 
 /// Processes that never trigger a pause: the folding cores themselves, and
 /// the desktop (compositor, X servers, Plasma's shell).
@@ -37,6 +40,23 @@ const ALWAYS_IGNORED: [&str; 6] = [
 /// How long our own pause may take to show up in the client's state before
 /// we assume it did not work and try again.
 const CONFIRM_TIME: Duration = Duration::from_secs(10);
+
+/// Should the tray ask NVIDIA's driver (NVML) about the GPU right now?
+///
+/// Every NVML call counts as using the GPU, and a GPU in use cannot power
+/// down. So only ask when the answer can change what auto-pause does:
+/// - a work unit is running on an NVIDIA GPU (a game could start, and we
+///   would pause), or
+/// - auto-pause made a pause and waits for the GPU to be free to resume.
+///
+/// Not while the client is stopped or not connected (`summary` is `None`),
+/// paused by the user, waiting for work, or folding on the CPU only.
+pub fn should_read_gpu(summary: Option<&Summary>, holding_our_pause: bool) -> bool {
+    match summary {
+        None => false,
+        Some(summary) => holding_our_pause || summary.nvidia_unit_active,
+    }
+}
 
 /// The settings auto-pause needs, taken from the config file.
 #[derive(Debug, Clone)]
@@ -82,9 +102,12 @@ pub struct AutoPause {
     pause_confirmed: bool,
     /// When the GPU became free while we hold a pause.
     free_since: Option<Instant>,
-    /// The user folded while something used the GPU: wait for it to be free.
+    /// The user folded while something might use the GPU: wait until a
+    /// reading shows the GPU free.
     wait_until_free: bool,
-    /// The client's paused state at the previous update, to see changes.
+    /// We just asked the client to fold; the change it reports is ours.
+    resumed_by_us: bool,
+    /// The client's paused state when we last looked, to see changes.
     was_paused: Option<bool>,
     /// The programs that caused the current pause (for the tooltip).
     culprits: Vec<String>,
@@ -101,6 +124,7 @@ impl AutoPause {
             pause_confirmed: false,
             free_since: None,
             wait_until_free: false,
+            resumed_by_us: false,
             was_paused: None,
             culprits: Vec::new(),
         }
@@ -111,10 +135,54 @@ impl AutoPause {
         &self.culprits
     }
 
+    /// True while a pause that auto-pause made is in effect.
+    pub fn holding_pause(&self) -> bool {
+        self.paused_by_us
+    }
+
     /// Call when the user chose Pause in the tray menu. If we were holding
     /// a pause, it now belongs to the user and we will never undo it.
     pub fn user_paused(&mut self) {
         self.release();
+    }
+
+    /// Call when GPU readings stop (see `should_read_gpu`). What we saw
+    /// before the gap is out of date, so the next readings start afresh: a
+    /// game must again stay busy for the whole sustain time, and the GPU
+    /// must again be free for the whole resume delay.
+    pub fn forget_readings(&mut self) {
+        self.above_since.clear();
+        self.free_since = None;
+    }
+
+    /// Call whenever the client's state changes, GPU reading or not.
+    /// `client_paused` is `None` while the client is not connected. Notices
+    /// someone (the user, the web page, fahctl) starting to fold.
+    pub fn client_changed(&mut self, client_paused: Option<bool>) {
+        let Some(paused) = client_paused else {
+            return;
+        };
+        let started_folding = self.was_paused == Some(true) && !paused;
+        self.was_paused = Some(paused);
+
+        if self.paused_by_us {
+            if paused {
+                self.pause_confirmed = true;
+            } else if self.pause_confirmed || started_folding {
+                // The client was paused and someone made it fold: the user
+                // wins, and we wait for the GPU to be free before watching.
+                self.release();
+                self.wait_until_free = true;
+            }
+        } else if started_folding {
+            if self.resumed_by_us {
+                // That was our own Resume.
+                self.resumed_by_us = false;
+            } else {
+                // Someone chose to fold; maybe while a game runs.
+                self.wait_until_free = true;
+            }
+        }
     }
 
     /// Takes a fresh GPU reading and the client's state, and decides what to
@@ -151,19 +219,18 @@ impl AutoPause {
         }
         needs_gpu.sort();
 
+        // Step 4: take note of what the client did since last time.
+        self.client_changed(client_paused);
+
         // Without a connection we cannot see or change anything.
         let Some(paused) = client_paused else {
             return Decision::Nothing;
         };
 
-        // Did someone (the user, the web page, fahctl) just start folding?
-        let someone_folded = self.was_paused == Some(true) && !paused;
-        self.was_paused = Some(paused);
-
         if self.paused_by_us {
-            self.while_we_pause(&above, needs_gpu, paused, someone_folded, now)
+            self.while_we_pause(&above, needs_gpu, paused, now)
         } else {
-            self.while_we_do_not_pause(&above, needs_gpu, paused, someone_folded, now)
+            self.while_we_do_not_pause(&above, needs_gpu, paused, now)
         }
     }
 
@@ -173,13 +240,9 @@ impl AutoPause {
         above: &[String],
         needs_gpu: Vec<String>,
         paused: bool,
-        someone_folded: bool,
         now: Instant,
     ) -> Decision {
-        // The user chose to fold while a program was using the GPU.
-        if someone_folded && !above.is_empty() {
-            self.wait_until_free = true;
-        }
+        // The user chose to fold: leave it until the GPU is free once.
         if self.wait_until_free {
             if above.is_empty() {
                 self.wait_until_free = false;
@@ -204,20 +267,12 @@ impl AutoPause {
         above: &[String],
         needs_gpu: Vec<String>,
         paused: bool,
-        someone_folded: bool,
         now: Instant,
     ) -> Decision {
-        if paused {
-            self.pause_confirmed = true;
-        } else if self.pause_confirmed || someone_folded {
-            // The client was paused and someone made it fold: the user wins.
-            self.release();
-            self.wait_until_free = !above.is_empty();
-            return Decision::Nothing;
-        } else if self
+        let waited_too_long = self
             .paused_at
-            .is_some_and(|at| now.duration_since(at) >= CONFIRM_TIME)
-        {
+            .is_some_and(|at| now.duration_since(at) >= CONFIRM_TIME);
+        if !paused && !self.pause_confirmed && waited_too_long {
             // Our pause never showed up (the client can drop a command, see
             // client.rs). Forget it; the next update will try again.
             self.release();
@@ -236,6 +291,7 @@ impl AutoPause {
         let free_since = *self.free_since.get_or_insert(now);
         if now.duration_since(free_since) >= self.settings.resume_delay {
             self.release();
+            self.resumed_by_us = true;
             return Decision::Resume;
         }
         Decision::Nothing
@@ -495,6 +551,141 @@ mod tests {
             );
             assert_eq!(decision, Decision::Nothing);
         }
+    }
+
+    // --- When to read the GPU ---------------------------------------------
+
+    /// The client's summary after `steps` steps of the real recording
+    /// (0: paused, 1: folding a CPU unit, 2: paused by the user...).
+    fn recorded(steps: usize) -> Summary {
+        let recording: serde_json::Value =
+            serde_json::from_str(include_str!("testdata/fah-client-8.5.6.json")).unwrap();
+        let mut state = crate::state::ClientState::new();
+        state.apply(recording["initial"].clone());
+        for step in recording["steps"].as_array().unwrap().iter().take(steps) {
+            for message in step["received"].as_array().unwrap() {
+                state.apply(message.clone());
+            }
+        }
+        state.summary().unwrap()
+    }
+
+    /// The recording's folding client, with its unit moved to an NVIDIA GPU.
+    fn folding_on_nvidia() -> Summary {
+        let mut summary = recorded(1);
+        summary.units[0].uses_nvidia = true;
+        summary.nvidia_unit_active = true;
+        summary
+    }
+
+    #[test]
+    fn read_the_gpu_while_a_unit_runs_on_the_nvidia_gpu() {
+        assert!(should_read_gpu(Some(&folding_on_nvidia()), false));
+    }
+
+    #[test]
+    fn read_the_gpu_while_waiting_to_resume_our_pause() {
+        // Our pause: the unit is paused, so nothing runs on the GPU.
+        let paused = recorded(2);
+        assert!(!paused.nvidia_unit_active);
+        assert!(should_read_gpu(Some(&paused), true));
+    }
+
+    #[test]
+    fn leave_the_gpu_alone_when_the_user_paused() {
+        assert!(!should_read_gpu(Some(&recorded(2)), false));
+    }
+
+    #[test]
+    fn leave_the_gpu_alone_when_the_client_is_stopped_or_disconnected() {
+        assert!(!should_read_gpu(None, false));
+        // Even with a pause of ours: once the client is back, we read again.
+        assert!(!should_read_gpu(None, true));
+    }
+
+    #[test]
+    fn leave_the_gpu_alone_while_waiting_for_work() {
+        // Folding, but no work unit yet.
+        let mut waiting = recorded(1);
+        waiting.units.clear();
+        waiting.nvidia_unit_active = false;
+        assert!(!waiting.all_paused());
+        assert!(!should_read_gpu(Some(&waiting), false));
+    }
+
+    #[test]
+    fn leave_the_gpu_alone_when_folding_on_the_cpu_only() {
+        let cpu = recorded(1);
+        assert!(cpu.units[0].active && !cpu.units[0].uses_nvidia);
+        assert!(!should_read_gpu(Some(&cpu), false));
+    }
+
+    // --- Readings with gaps --------------------------------------------------
+
+    #[test]
+    fn holding_pause_follows_our_pause() {
+        let mut auto = auto_pause();
+        let t = Instant::now();
+        assert!(!auto.holding_pause());
+        play(&mut auto, t, 0, 10, &[("steam", 80)], false);
+        assert!(auto.holding_pause());
+        play(&mut auto, t, 12, 20, &[("steam", 80)], true);
+        play(&mut auto, t, 22, 60, &[], true);
+        assert!(!auto.holding_pause(), "resumed");
+    }
+
+    #[test]
+    fn folding_between_readings_is_still_the_users_choice() {
+        let mut auto = auto_pause();
+        let t = Instant::now();
+        // The user pauses; no GPU readings while paused (nothing runs).
+        auto.client_changed(Some(false));
+        auto.client_changed(Some(true));
+        // A game starts, then the user folds anyway. Readings start again.
+        auto.client_changed(Some(false));
+        assert_eq!(play(&mut auto, t, 0, 60, &[("steam", 80)], false), vec![]);
+        // Once the game is gone, the next one is handled normally.
+        play(&mut auto, t, 62, 64, &[], false);
+        assert_eq!(
+            play(&mut auto, t, 66, 76, &[("heroic", 50)], false).len(),
+            1
+        );
+    }
+
+    #[test]
+    fn a_gap_in_readings_restarts_the_clock() {
+        let mut auto = auto_pause();
+        let t = Instant::now();
+        // 8 s of a busy game, then the readings stop (e.g. the work unit
+        // finished and the client waits for a new one)...
+        assert_eq!(play(&mut auto, t, 0, 8, &[("steam", 80)], false), vec![]);
+        auto.forget_readings();
+        // ...and start again 60 s later. The game must be seen for another
+        // full 10 s; the earlier 8 s do not count.
+        let decisions = play(&mut auto, t, 68, 80, &[("steam", 80)], false);
+        assert_eq!(
+            decisions.iter().map(|(s, _)| *s).collect::<Vec<_>>(),
+            vec![78]
+        );
+    }
+
+    #[test]
+    fn our_own_resume_is_not_the_user_folding() {
+        let mut auto = auto_pause();
+        let t = Instant::now();
+        play(&mut auto, t, 0, 10, &[("steam", 80)], false);
+        play(&mut auto, t, 12, 20, &[("steam", 80)], true);
+        assert_eq!(
+            play(&mut auto, t, 22, 52, &[], true),
+            vec![(52, Decision::Resume)]
+        );
+        // The client reports folding because we asked it to...
+        play(&mut auto, t, 54, 56, &[], false);
+        // ...so the next game pauses after the usual 10 s.
+        assert_eq!(
+            play(&mut auto, t, 58, 68, &[("lutris", 40)], false).len(),
+            1
+        );
     }
 
     #[test]

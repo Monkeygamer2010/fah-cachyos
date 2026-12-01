@@ -33,8 +33,9 @@ The design in one picture (also at the top of `main.rs`):
 ```text
   client.rs  (WebSocket) --+
   gpu.rs     (GPU monitor) +--> Event channel --> main loop (app.rs) --> tray (tray.rs)
-  tray.rs    (menu clicks) +                           |
-  desktop.rs (systemctl)  -+                           +--> Command channel --> client.rs
+  tray.rs    (menu clicks) +                         |  |
+  desktop.rs (systemctl)  -+                         |  +--> Command channel --> client.rs
+                                                     +-----> GPU control (on/off) --> gpu.rs
 ```
 
 Several parts run at the same time on their own **threads**. They never
@@ -236,6 +237,28 @@ empty list if this failed".
 directory to look in as an argument instead of always reading `/sys`. The
 tests build a fake `/sys` in a temporary directory and pass that.
 
+**Why the GPU must be left alone.** A laptop's NVIDIA GPU switches itself off
+when nothing uses it, and then uses almost no power. Any program that talks
+to it wakes it up again, and asking NVML "how busy are you?" counts as
+talking to it. A tray that asked every 2 seconds, all day, would keep the GPU
+awake and drain the battery without anyone noticing. So the tray asks as
+little as possible:
+
+1. Only when the answer can change what auto-pause does. That rule is the
+   small function `should_read_gpu` in autopause.rs (section 6).
+2. Before every NVML call, it reads the GPU's power state from `/sys`, which
+   does *not* wake it. If the GPU is asleep, it skips NVML altogether.
+
+**Switching a thread on and off with a channel.** `monitor()` runs on its own
+thread for the whole program, but it only reads the GPU while the main loop
+wants it to. The main loop sends `true` or `false` down a second channel,
+`control`. `control.recv_timeout(POLL_INTERVAL)` waits for such a message *or*
+for 2 seconds to pass, whichever comes first. A message changes `reading`; a
+timeout means "time for the next reading". `Err(RecvTimeoutError::Disconnected)`
+means the main loop has gone, so the thread ends. One `match` on the result
+covers all three cases. [Message
+passing](https://doc.rust-lang.org/book/ch16-02-message-passing.html)
+
 ## 6. `src/autopause.rs`: the rules
 
 Read the comment at the top, then the tests at the bottom. The tests tell the
@@ -256,6 +279,19 @@ keeps only the entries for which the closure returns `true`.
 
 **`*self.free_since.get_or_insert(now)`** sets `free_since` to `now` only if
 it was `None`, and returns the value either way.
+
+**A rule as a plain function.** `should_read_gpu(summary, holding_our_pause)`
+decides whether NVML may be asked right now. It only looks at its two
+arguments and returns `true` or `false`, so every case has its own short test
+("leave the GPU alone when the user paused", "...when folding on the CPU
+only", ...). `Option<&Summary>` means "a summary, or `None` while the client is
+not connected", and the `match` handles both.
+
+**Readings with gaps.** Because the GPU is not always read, `AutoPause` also
+gets told about the client separately (`client_changed`), for example when
+you press Fold while nobody looks at the GPU. And `forget_readings` throws
+away busy-since times once readings stop, so old readings can never trigger
+a pause later.
 
 ## 7. `src/config.rs`: the settings file
 
@@ -287,6 +323,17 @@ does nothing, so running the tests does not pop up notifications.
 
 **`std::mem::take`** moves a value out of a field and leaves an empty one
 behind. `resume` uses it to take the list of paused groups.
+
+**After every event.** `handle` ends with `switch_gpu_readings()`, which asks
+`should_read_gpu` and tells the GPU monitor when the answer changes. It uses a
+match guard (`Some(auto_pause) if !wanted => ...`) to forget old readings
+only when switching off.
+
+**A file as a signal.** While the client package has stopped the client
+because of the battery, it leaves the file
+`/run/fah-cachyos-client/stopped-on-battery`. `view()` checks it with
+`Path::exists()` and changes the tooltip. The file name is a field
+(`battery_marker`), so the test can use a temporary file instead.
 
 **Macros you have already used.** `format!`, `println!`, `eprintln!`,
 `assert_eq!`, `matches!` and `env!` end in `!` because they are macros,

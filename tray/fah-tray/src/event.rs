@@ -16,7 +16,8 @@ pub enum Event {
     ClientConnected,
     /// One message from fah-client, already parsed from JSON.
     ClientMessage(serde_json::Value),
-    /// The connection is gone (client stopped or restarted).
+    /// Not connected: the connection ended (client stopped or restarted),
+    /// or another attempt to connect failed (about once a second).
     ClientDisconnected,
     /// A fresh reading from the GPU monitor, or why it could not be read.
     Gpu(Result<Vec<GpuProcess>, String>),

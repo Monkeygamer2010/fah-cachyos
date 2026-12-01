@@ -8,9 +8,8 @@ use nvml_wrapper::Nvml;
 use nvml_wrapper::error::NvmlError;
 use std::collections::HashMap;
 use std::fs;
-use std::path::Path;
-use std::sync::mpsc::Sender;
-use std::thread;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::event::Event;
@@ -27,15 +26,33 @@ pub struct GpuProcess {
     pub percent: u32,
 }
 
-/// Runs forever on its own thread: reads the GPU every POLL_INTERVAL and
-/// sends the result to the main loop. Stops when the main loop is gone.
-pub fn monitor(events: Sender<Event>) {
+/// Where Linux lists PCI devices, GPUs included.
+const PCI_DEVICES: &str = "/sys/bus/pci/devices";
+
+/// Runs forever on its own thread. Reads the GPU every POLL_INTERVAL while
+/// the main loop wants readings, and sends each result back to it. The main
+/// loop switches readings on and off by sending `true` or `false` down
+/// `control` (see `should_read_gpu` in autopause.rs). Stops when the main
+/// loop is gone.
+pub fn monitor(events: Sender<Event>, control: Receiver<bool>) {
+    let mut reading = false;
     loop {
-        if events.send(Event::Gpu(gpu_processes())).is_err() {
+        // Wait for the next reading, or for the main loop to change its mind.
+        match control.recv_timeout(POLL_INTERVAL) {
+            Ok(wanted) => reading = wanted, // switched on: read right away
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return,
+        }
+        if reading && events.send(Event::Gpu(gpu_processes())).is_err() {
             return;
         }
-        thread::sleep(POLL_INTERVAL);
     }
+}
+
+/// True if the computer has an NVIDIA GPU, from /sys only (this does not
+/// wake the GPU). Without one, auto-pause is switched off at start-up.
+pub fn nvidia_gpu_present() -> bool {
+    !nvidia_gpu_dirs(Path::new(PCI_DEVICES)).is_empty()
 }
 
 /// Lists every process using an NVIDIA GPU with its busy percentage.
@@ -48,7 +65,7 @@ pub fn monitor(events: Sender<Event>) {
 /// NVML is opened and closed on every call (the `nvml` value is dropped at
 /// the end of the function), so the tray never holds the GPU open.
 pub fn gpu_processes() -> Result<Vec<GpuProcess>, String> {
-    if nvidia_gpus_asleep(Path::new("/sys/bus/pci/devices"))? {
+    if nvidia_gpus_asleep(Path::new(PCI_DEVICES))? {
         return Ok(Vec::new());
     }
 
@@ -97,35 +114,39 @@ pub fn gpu_processes() -> Result<Vec<GpuProcess>, String> {
     Ok(result)
 }
 
-/// Looks at every PCI device under `devices_dir` (normally
-/// /sys/bus/pci/devices). Returns true if all NVIDIA display controllers are
-/// powered down ("suspended"), false if any is awake, and an error if there
-/// is no NVIDIA GPU at all. Takes the directory as an argument so the tests
-/// can use a fake one.
+/// Returns true if all NVIDIA GPUs under `devices_dir` (normally
+/// /sys/bus/pci/devices) are powered down ("suspended"), false if any is
+/// awake, and an error if there is no NVIDIA GPU at all. Takes the directory
+/// as an argument so the tests can use a fake one.
 fn nvidia_gpus_asleep(devices_dir: &Path) -> Result<bool, String> {
-    let entries = fs::read_dir(devices_dir).map_err(|e| format!("cannot list PCI devices: {e}"))?;
+    let gpus = nvidia_gpu_dirs(devices_dir);
+    if gpus.is_empty() {
+        return Err("no NVIDIA GPU found".to_string());
+    }
+    let all_asleep = gpus
+        .iter()
+        .all(|dir| read_trimmed(&dir.join("power/runtime_status")) == "suspended");
+    Ok(all_asleep)
+}
 
-    let mut found_one = false;
+/// The /sys directories of all NVIDIA display controllers under
+/// `devices_dir`: PCI vendor 0x10de, class 0x03xxxx ("display controller",
+/// which leaves out the GPU's audio device).
+fn nvidia_gpu_dirs(devices_dir: &Path) -> Vec<PathBuf> {
+    let mut gpus = Vec::new();
+    let Ok(entries) = fs::read_dir(devices_dir) else {
+        return gpus;
+    };
     // `flatten()` skips entries that could not be read.
     for entry in entries.flatten() {
         let dir = entry.path();
         let is_nvidia = read_trimmed(&dir.join("vendor")) == "0x10de";
-        // PCI class 0x03xxxx is "display controller" (skips NVIDIA's audio device).
         let is_display = read_trimmed(&dir.join("class")).starts_with("0x03");
-        if !(is_nvidia && is_display) {
-            continue;
-        }
-        found_one = true;
-        if read_trimmed(&dir.join("power/runtime_status")) != "suspended" {
-            return Ok(false);
+        if is_nvidia && is_display {
+            gpus.push(dir);
         }
     }
-
-    if found_one {
-        Ok(true)
-    } else {
-        Err("no NVIDIA GPU found".to_string())
-    }
+    gpus
 }
 
 /// Turns NVML's start-up errors into a short explanation for the tooltip.
@@ -170,7 +191,7 @@ fn microseconds_since_epoch() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
+    use std::sync::mpsc;
 
     /// Builds a fake /sys/bus/pci/devices with the given devices:
     /// (vendor, class, runtime_status).
@@ -219,6 +240,42 @@ mod tests {
     fn no_nvidia_gpu() {
         let sysfs = fake_sysfs("none", &[("0x8086", "0x030000", "active")]);
         assert!(nvidia_gpus_asleep(&sysfs).is_err());
+        assert!(nvidia_gpu_dirs(&sysfs).is_empty());
+    }
+
+    #[test]
+    fn two_nvidia_gpus_one_awake() {
+        let sysfs = fake_sysfs(
+            "two",
+            &[
+                ("0x10de", "0x030000", "suspended"),
+                ("0x10de", "0x030200", "active"),
+            ],
+        );
+        assert_eq!(nvidia_gpu_dirs(&sysfs).len(), 2);
+        assert_eq!(nvidia_gpus_asleep(&sysfs), Ok(false));
+    }
+
+    #[test]
+    fn the_monitor_reads_only_when_asked() {
+        let (events, readings) = mpsc::channel();
+        let (control, control_receiver) = mpsc::channel();
+        std::thread::spawn(move || monitor(events, control_receiver));
+
+        // Off at first: nothing for longer than one poll interval.
+        let quiet = POLL_INTERVAL + Duration::from_millis(500);
+        assert!(readings.recv_timeout(quiet).is_err());
+
+        // On: a reading comes at once (an error here, as this test machine
+        // has no NVIDIA GPU, but a reading all the same).
+        control.send(true).unwrap();
+        let first = readings.recv_timeout(Duration::from_secs(1));
+        assert!(matches!(first, Ok(Event::Gpu(_))));
+
+        // Off again: quiet again.
+        control.send(false).unwrap();
+        while readings.try_recv().is_ok() {} // a reading that was on its way
+        assert!(readings.recv_timeout(quiet).is_err());
     }
 
     #[test]
