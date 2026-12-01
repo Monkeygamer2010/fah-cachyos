@@ -64,10 +64,16 @@ Ownership:
 - The user and group come from **sysusers.d**, and directory ownership from
   **tmpfiles.d**. pacman's systemd hooks apply both on install and upgrade.
   There is no `useradd` or `chown` in an install script.
-- `/var/lib/fah-client` and `/var/log/fah-client` are in the package as
-  `root:root 0755`. tmpfiles.d then hands them to `fah-client`, and pacman
-  leaves that owner alone on upgrades. `pacman -Qkk fah-cachyos-client` will
-  report a UID/GID mismatch on those two directories. That is expected.
+- `/var/lib/fah-client` is in the package as `root:root 0750` and
+  `/var/log/fah-client` as `root:root 0755`. tmpfiles.d then hands both to
+  `fah-client` with the same modes, and pacman leaves that owner alone on
+  upgrades. `pacman -Qkk fah-cachyos-client` will report a UID/GID mismatch
+  on those two directories. That is expected.
+- `0750` keeps other users out of `/var/lib/fah-client`, which holds
+  `client.db` with the client's private key. Logs stay readable to everyone.
+- Upgrading from a package that shipped `/var/lib/fah-client` as `0755` prints
+  `directory permissions differ ... filesystem: 755 package: 750` once.
+  tmpfiles.d then sets `0750`, and later upgrades are silent.
 - `/etc/fah-client` and `config.xml` stay `root:root`, `0644`. Upstream's
   Debian package hands them to `fah-client`, but the client only reads
   `config.xml` and never writes it. Settings changed in the web UI go to
