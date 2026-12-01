@@ -53,13 +53,15 @@ source=(
   "git+https://github.com/foldingathome/fah-client-bastet#commit=$_client_commit"
   fah-client.sysusers
   fah-client.tmpfiles
+  fah-client-network-online.conf
 )
 # makepkg checksums a git source as the "git archive" tarball of the pinned
 # commit, so these two values are reproducible from any clone.
 sha256sums=('7f683cdf6e7b4710ddb00d3a8709b2e548ff71e85df98ad9ec1e4105914cefcf'
             '2c8f9cfaea57b268c5576cb08f539a5d3ef1daaddff6bd2786b9e8aba243e6cd'
             '4a9017a33a1bde500a0b9544dcda2965b7e3165253c1958f7092bce199edab59'
-            'c6fd64bde478f5dc3e61a79ae2490e3069518ba07c4d5bf070adad6c2f2f9d0b')
+            'c6fd64bde478f5dc3e61a79ae2490e3069518ba07c4d5bf070adad6c2f2f9d0b'
+            '5051ab7f0f76038ace0518d82d61288e19d7b9256b8ee5a80ae939b71a5edb5f')
 
 build() {
   # Same build as the AUR package: cbang first, then the client, which finds
@@ -133,6 +135,9 @@ package() {
 
   install -Dm644 install/lin/fah-client.service \
     -t "$pkgdir/usr/lib/systemd/system/"
+  # Start after the network is up (see the file for why)
+  install -Dm644 "$srcdir/fah-client-network-online.conf" \
+    "$pkgdir/usr/lib/systemd/system/fah-client.service.d/10-network-online.conf"
   install -Dm644 "$srcdir/fah-client.sysusers" \
     "$pkgdir/usr/lib/sysusers.d/fah-client.conf"
   install -Dm644 "$srcdir/fah-client.tmpfiles" \

@@ -50,6 +50,7 @@ auditable.
 | `/usr/bin/fah-client` | The client, built from `fah-client-bastet` with `cbang` linked statically |
 | `/usr/bin/fahctl` | Upstream's `scripts/fahctl`, a command-line remote (`fahctl fold`, `pause`, `finish`, `state`, `groups`) |
 | `/usr/lib/systemd/system/fah-client.service` | Upstream's `install/lin/fah-client.service`, unchanged. Runs as `fah-client`. |
+| `/usr/lib/systemd/system/fah-client.service.d/10-network-online.conf` | Starts the client after the network is up (see [Web Control](#how-fast-web-control-sees-changes)) |
 | `/usr/share/polkit-1/rules.d/10-fah-client.rules` | Upstream's `install/lin/10-fah-client.rules`. Lets `fah-client` block sleep while folding. |
 | `/usr/lib/sysusers.d/fah-client.conf` | Creates the `fah-client` system user and group, and adds the user to `video` and `render` |
 | `/usr/lib/tmpfiles.d/fah-client.conf` | Makes `fah-client` the owner of `/var/lib/fah-client` and `/var/log/fah-client` |
@@ -162,6 +163,55 @@ open the GPU device nodes. Restart the client after installing the driver.
     guards against libraries that cbang finds on your machine.
 
   Don't skip it with `--nocheck`.
+
+### How fast Web Control sees changes
+
+Web Control (https://v8-5.foldingathome.org) reaches your client in two
+ways. Both are from reading the client and Web Control source:
+
+1. **Directly**, from the browser to `ws://127.0.0.1:7396` on the same
+   machine. Web Control tries this whenever the page is open, and after a
+   lost connection it tries again every second. Pause and Fold from the tray,
+   `fahctl` or the page show up at once this way, and a restarted client
+   reappears about a second after it starts listening. Whether the browser
+   lets a web page talk to `127.0.0.1` is up to the browser; if it blocks or
+   asks about "local network access", only the second way is left.
+2. **Through your Folding@home account.** The client logs in to an account
+   server ("node") over the internet, and Web Control shows every machine
+   linked to your account, even on other computers. Changes travel over this
+   connection within a second as well. The catch is at start-up: if the
+   client cannot reach the account servers, it waits 15 s, then 22 s, 34 s,
+   51 s and so on, up to 4 minutes, before trying again. A client that
+   started before the network was up can therefore take minutes to appear.
+
+Upstream's service only waits for `network.target`, which does not mean the
+network is connected. This package adds a drop-in that waits for
+`network-online.target` instead, so at boot the first account login normally
+works. What it cannot fix:
+
+- **Wi-Fi that only connects after you log in.** If the Wi-Fi password is
+  stored "for this user only" (in KWallet), there is no network until you log
+  in, and the client's first attempts at boot still fail. Check a connection
+  (use its name from `nmcli connection show`); an empty value means it
+  connects for all users at boot:
+
+  ```bash
+  nmcli -g connection.permissions connection show "My Wi-Fi"
+  ```
+
+- **Waking from sleep or changing networks.** The account connection drops
+  and the client starts again at the 15 s retry, so the machine can be gone
+  from the account view for up to about a minute.
+- **A brand-new client.** It is not linked to your account until a Web
+  Control page that is signed in connects to it directly and links it
+  ("Auto-linking client").
+
+To see when your client reached the account servers, compare the times of
+these lines with when it started:
+
+```bash
+grep -E "Opening Database|Logging into node account|Account websocket closed" /var/log/fah-client/log.txt
+```
 
 ### Migrating from the AUR `foldingathome` package
 
