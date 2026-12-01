@@ -1,11 +1,12 @@
 # Ownership of the Folding@home client's state and log directories (installed
 # as /usr/lib/tmpfiles.d/fah-client.conf).
 #
-# The package ships both directories as root:root 0755. pacman's tmpfiles
+# The package ships both directories as root:root, /var/lib/fah-client 0750
+# and /var/log/fah-client 0755. pacman's tmpfiles
 # hook runs this file on every install and upgrade, handing them to the
 # fah-client user created by sysusers.d. pacman leaves an existing
 # directory's owner alone on upgrade. "pacman -Qkk" reports the UID/GID
-# difference, which is expected. The mode stays 0755 on both sides, so pacman
+# difference, which is expected. The modes here match the package's, so pacman
 # prints no "permissions differ" warning.
 #
 # /var/lib/fah-client holds client.db (settings and the client's private key),
@@ -15,5 +16,5 @@
 # anyway.
 
 #Type Path                 Mode User       Group      Age Argument
-d     /var/lib/fah-client  0755 fah-client fah-client -   -
+d     /var/lib/fah-client  0750 fah-client fah-client -   -
 d     /var/log/fah-client  0755 fah-client fah-client -   -

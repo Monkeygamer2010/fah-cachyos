@@ -59,7 +59,7 @@ source=(
 sha256sums=('7f683cdf6e7b4710ddb00d3a8709b2e548ff71e85df98ad9ec1e4105914cefcf'
             '2c8f9cfaea57b268c5576cb08f539a5d3ef1daaddff6bd2786b9e8aba243e6cd'
             '4a9017a33a1bde500a0b9544dcda2965b7e3165253c1958f7092bce199edab59'
-            'd9a16841ae6e2cd034ec5461669c10b1fe48551a7dbdfad0fac35b1e49147aec')
+            'c6fd64bde478f5dc3e61a79ae2490e3069518ba07c4d5bf070adad6c2f2f9d0b')
 
 build() {
   # Same build as the AUR package: cbang first, then the client, which finds
@@ -139,7 +139,8 @@ package() {
     "$pkgdir/usr/lib/tmpfiles.d/fah-client.conf"
 
   # Working directory and logs; tmpfiles.d hands them to fah-client
-  install -dm755 "$pkgdir/var/lib/fah-client" "$pkgdir/var/log/fah-client"
+  install -dm750 "$pkgdir/var/lib/fah-client"
+  install -dm755 "$pkgdir/var/log/fah-client"
 
   # Lets the fah-client user take logind's block-sleep inhibitor
   install -Dm644 install/lin/10-fah-client.rules \
