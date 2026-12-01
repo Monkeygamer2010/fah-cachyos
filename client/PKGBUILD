@@ -1,0 +1,161 @@
+# Folding@home v8 client, built from Folding@home's official source.
+#
+# Only two downloads: cbang (Cauldron Development's C++ library, which the
+# client is built on) and fah-client-bastet (the client itself), each pinned
+# to the commit of the official release tag and checked against a checksum.
+# No prebuilt binaries are downloaded at build time. See README.md for the
+# full layout and how to bump to a new release.
+
+pkgname=fah-cachyos-client
+pkgver=8.5.6
+pkgrel=1
+pkgdesc='Folding@home v8 client (fah-client), built from official source'
+arch=(x86_64)
+url='https://foldingathome.org/'
+# fah-client: GPL-3.0-or-later. cbang is linked statically (LGPL-2.1-or-later)
+# together with cbang's bundled copies of boost (BSL-1.0), libevent and re2
+# (BSD-3-Clause) and moodycamel's readerwriterqueue (BSD-2-Clause).
+license=(GPL-3.0-or-later LGPL-2.1-or-later BSL-1.0 BSD-3-Clause BSD-2-Clause)
+depends=(
+  bzip2
+  expat
+  glibc
+  libgcc
+  libstdc++
+  lz4
+  openssl-3  # cbang does not compile against OpenSSL 4, see build()
+  sqlite
+  systemd-libs
+  zlib
+  # fahctl
+  python
+  python-websocket-client
+)
+makedepends=(git scons)
+optdepends=(
+  'opencl-driver: GPU folding (opencl-nvidia on NVIDIA)'
+  'ocl-icd: OpenCL loader (libOpenCL.so.1) the client uses to find GPUs'
+  'polkit: let the client block sleep while it is folding'
+)
+provides=(foldingathome)
+conflicts=(foldingathome)
+backup=(etc/fah-client/config.xml)
+# cbang compiles without -g and strips at link time, so a -debug package
+# would hold no debug info.
+options=(!debug)
+install=fah-client.install
+
+# Release tags: cbang "bastet-v8.5.6", fah-client-bastet "v8.5.6".
+_cbang_commit=20224041bbf5e5f1ed6a3e4cd1a9e10dd08b1f1d
+_client_commit=93b96817a82ade9769fba3571ac697788f13357a
+source=(
+  "git+https://github.com/cauldrondevelopmentllc/cbang#commit=$_cbang_commit"
+  "git+https://github.com/foldingathome/fah-client-bastet#commit=$_client_commit"
+  fah-client.sysusers
+  fah-client.tmpfiles
+)
+# makepkg checksums a git source as the "git archive" tarball of the pinned
+# commit, so these two values are reproducible from any clone.
+sha256sums=('7f683cdf6e7b4710ddb00d3a8709b2e548ff71e85df98ad9ec1e4105914cefcf'
+            '2c8f9cfaea57b268c5576cb08f539a5d3ef1daaddff6bd2786b9e8aba243e6cd'
+            '4a9017a33a1bde500a0b9544dcda2965b7e3165253c1958f7092bce199edab59'
+            'd9a16841ae6e2cd034ec5461669c10b1fe48551a7dbdfad0fac35b1e49147aec')
+
+build() {
+  # Same build as the AUR package: cbang first, then the client, which finds
+  # cbang through CBANG_HOME.
+  #
+  # cbang's SConstruct picks its own hardened release flags (-O3, -fPIC/-pie,
+  # -fstack-protector-strong, -D_FORTIFY_SOURCE=2, -z relro -z now,
+  # --as-needed, stripped), as in upstream's official builds. makepkg.conf
+  # CFLAGS and LDFLAGS are not used. The only flag added here keeps $srcdir
+  # out of the file names that cbang's headers embed via __FILE__.
+  export CBANG_HOME="$srcdir/cbang"
+
+  # Arch's "openssl" is OpenSSL 4, whose X509 getters return const pointers
+  # that cbang (even its master branch, as of December 2026) does not accept.
+  # Build against the OpenSSL 3.5 LTS package instead; cbang's openssl check
+  # reads these two variables. The runtime libraries (libssl.so.3,
+  # libcrypto.so.3) are in /usr/lib, so no rpath is needed.
+  export OPENSSL_INCLUDE=/usr/include/openssl-3
+  export OPENSSL_LIBPATH=/usr/lib/openssl-3
+
+  # cbang links a system re2 if it finds one (and libevent), otherwise it
+  # builds its bundled copy. Always use the bundled libevent and re2, so the
+  # result does not depend on what else is installed on the build machine.
+  local _ccflags="-ffile-prefix-map=$srcdir/="
+  scons -C cbang ccflags="$_ccflags" force_local="libevent re2"
+  scons -C fah-client-bastet ccflags="$_ccflags"
+}
+
+check() {
+  local _version
+  _version=$(fah-client-bastet/fah-client --version)
+  if [[ $_version != "$pkgver" ]]; then
+    printf 'fah-client reports version %s, expected %s\n' "$_version" "$pkgver" >&2
+    return 1
+  fi
+
+  # Fails if python-websocket-client is missing
+  python3 fah-client-bastet/scripts/fahctl --help > /dev/null
+
+  # cbang links optional libraries it happens to find on the build machine.
+  # Fail if fah-client needs a shared library that depends=() does not cover.
+  local _lib _unexpected=()
+  for _lib in $(readelf -d fah-client-bastet/fah-client |
+                sed -n 's/.*(NEEDED).*\[\(.*\)\]$/\1/p'); do
+    case $_lib in
+      libc.so.6 | libm.so.6) ;;                # glibc
+      libgcc_s.so.1 | libstdc++.so.6) ;;       # libgcc, libstdc++
+      libssl.so.3 | libcrypto.so.3) ;;         # openssl-3
+      libsystemd.so.0 | libsqlite3.so.0) ;;    # systemd-libs, sqlite
+      libexpat.so.1 | liblz4.so.1) ;;          # expat, lz4
+      libbz2.so.1.0 | libz.so.1) ;;            # bzip2, zlib
+      *) _unexpected+=("$_lib") ;;
+    esac
+  done
+  if (( ${#_unexpected[@]} )); then
+    printf 'fah-client links libraries missing from depends: %s\n' \
+      "${_unexpected[*]}" >&2
+    return 1
+  fi
+}
+
+package() {
+  cd fah-client-bastet
+
+  install -Dm755 fah-client -t "$pkgdir/usr/bin/"
+
+  # Use the system Python rather than whatever python3 is first in $PATH
+  # (a virtualenv may lack websocket-client)
+  sed '1s|^#!/usr/bin/env python3$|#!/usr/bin/python3|' scripts/fahctl |
+    install -Dm755 /dev/stdin "$pkgdir/usr/bin/fahctl"
+
+  install -Dm644 install/lin/fah-client.service \
+    -t "$pkgdir/usr/lib/systemd/system/"
+  install -Dm644 "$srcdir/fah-client.sysusers" \
+    "$pkgdir/usr/lib/sysusers.d/fah-client.conf"
+  install -Dm644 "$srcdir/fah-client.tmpfiles" \
+    "$pkgdir/usr/lib/tmpfiles.d/fah-client.conf"
+
+  # Working directory and logs; tmpfiles.d hands them to fah-client
+  install -dm755 "$pkgdir/var/lib/fah-client" "$pkgdir/var/log/fah-client"
+
+  # Lets the fah-client user take logind's block-sleep inhibitor
+  install -Dm644 install/lin/10-fah-client.rules \
+    -t "$pkgdir/usr/share/polkit-1/rules.d/"
+
+  # Empty config; settings made in the web UI are stored in client.db
+  echo '<config/>' | install -Dm644 /dev/stdin "$pkgdir/etc/fah-client/config.xml"
+
+  install -Dm644 README.md CHANGELOG.md -t "$pkgdir/usr/share/doc/$pkgname/"
+
+  # License texts of the code statically linked into fah-client
+  local _lic="$pkgdir/usr/share/licenses/$pkgname"
+  install -Dm644 LICENSE "$_lic/fah-client.txt"
+  install -Dm644 "$srcdir/cbang/LICENSE" "$_lic/cbang.txt"
+  install -Dm644 "$srcdir"/cbang/src/resources/licenses/{boost,libevent,re2}.txt \
+    -t "$_lic/"
+  install -Dm644 "$srcdir/cbang/src/moodycamel/LICENSE.md" \
+    "$_lic/readerwriterqueue.txt"
+}

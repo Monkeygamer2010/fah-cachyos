@@ -1,0 +1,10 @@
+# System user for the Folding@home client (installed as
+# /usr/lib/sysusers.d/fah-client.conf).
+#
+# Mirrors upstream's install/debian/preinst: a fah-client user with its own
+# fah-client group, home /var/lib/fah-client, no login shell, and membership
+# in the video and render groups so it can open GPU device nodes.
+
+u fah-client - "Folding@home client" /var/lib/fah-client
+m fah-client video
+m fah-client render

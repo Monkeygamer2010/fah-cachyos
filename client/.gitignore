@@ -1,0 +1,7 @@
+# makepkg output: git mirrors, build and package dirs, built packages
+/cbang/
+/fah-client-bastet/
+/src/
+/pkg/
+*.pkg.tar*
+*.log
