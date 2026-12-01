@@ -1,0 +1,74 @@
+# fah-tray: KDE Plasma system tray icon for the Folding@home client.
+#
+# Builds the code in this repository: makepkg clones the repository this
+# directory belongs to and builds the last commit of the branch that is
+# checked out there. Commit your changes before running makepkg. See
+# README.md.
+#
+# The Rust code is in fah-tray/, not next to this file, because makepkg uses
+# ./src as its build directory and empties it with -C (and -c). A Cargo
+# project here would keep its code in that same ./src.
+
+pkgname=fah-cachyos-tray
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='KDE Plasma system tray icon for the Folding@home client, with auto-pause while other programs use the GPU'
+arch=(x86_64)
+url='https://github.com/Monkeygamer2010/fah-cachyos'
+license=(GPL-3.0-or-later)
+depends=(
+  fah-cachyos-client
+  glibc
+  hicolor-icon-theme  # the icon directory our icons go into
+  libgcc
+  libnotify   # notify-send
+  systemd     # systemctl
+  xdg-utils   # xdg-open
+)
+makedepends=(cargo git)
+optdepends=('nvidia-utils: auto-pause when another program uses the NVIDIA GPU (libnvidia-ml.so)')
+# The repository root, one level above this directory. namcap reports this
+# as "File referenced in $startdir"; it is unavoidable for a PKGBUILD that
+# builds the repository it lives in (see README.md).
+source=("fah-cachyos::git+file://${startdir%/*}")
+# A local repository has no fixed commit to check against.
+sha256sums=('SKIP')
+
+prepare() {
+  cd fah-cachyos/tray/fah-tray
+
+  # Keep pkgver and Cargo.toml in step.
+  if ! grep -qx "version = \"$pkgver\"" Cargo.toml; then
+    printf 'pkgver %s does not match the version in Cargo.toml\n' "$pkgver" >&2
+    return 1
+  fi
+
+  # Arch's Rust package guidelines: download every crate listed in
+  # Cargo.lock now, so build() and check() run offline with --frozen.
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+  cd fah-cachyos/tray/fah-tray
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo build --frozen --release --all-features
+}
+
+check() {
+  cd fah-cachyos/tray/fah-tray
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  # Unit tests only; the live test needs a running client (see README.md).
+  cargo test --frozen --all-features
+}
+
+package() {
+  cd fah-cachyos/tray
+  install -Dm755 fah-tray/target/release/fah-tray -t "$pkgdir/usr/bin/"
+  install -Dm644 fah-tray.desktop -t "$pkgdir/usr/share/applications/"
+  install -Dm644 fah-tray-autostart.desktop "$pkgdir/etc/xdg/autostart/fah-tray.desktop"
+  install -Dm644 icons/*.svg -t "$pkgdir/usr/share/icons/hicolor/scalable/apps/"
+  install -Dm644 README.md LEARNING.md -t "$pkgdir/usr/share/doc/$pkgname/"
+}

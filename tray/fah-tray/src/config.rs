@@ -1,0 +1,138 @@
+//! Settings from ~/.config/fah-tray/config.toml, created with the defaults
+//! on first run.
+
+use serde::Deserialize;
+use std::fs;
+use std::path::PathBuf;
+
+/// The settings. `#[derive(Deserialize)]` lets the `toml` crate fill this in
+/// from the file; `#[serde(default)]` takes any missing setting from
+/// `Config::default()`, and `deny_unknown_fields` reports typos.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Config {
+    /// Pause folding while another program uses the NVIDIA GPU.
+    pub auto_pause: bool,
+    /// A program counts as using the GPU above this busy percentage.
+    pub gpu_threshold_percent: u32,
+    /// ...when it stays above the threshold for this many seconds.
+    pub sustain_seconds: u64,
+    /// Fold again this many seconds after the GPU is free.
+    pub resume_delay_seconds: u64,
+    /// Extra process names that never trigger a pause. A name ending in "*"
+    /// matches every name that starts with the part before it.
+    pub ignore: Vec<String>,
+}
+
+impl Default for Config {
+    /// The defaults, also written out as DEFAULT_FILE below.
+    fn default() -> Config {
+        Config {
+            auto_pause: true,
+            gpu_threshold_percent: 10,
+            sustain_seconds: 10,
+            resume_delay_seconds: 30,
+            ignore: Vec::new(),
+        }
+    }
+}
+
+/// The file written on first run. A test checks that it matches
+/// `Config::default()`.
+pub const DEFAULT_FILE: &str = r#"# fah-tray settings. Restart fah-tray after editing:
+#   pkill fah-tray; fah-tray &
+
+# Pause folding while another program uses the NVIDIA GPU, and fold again
+# once it is done. Only undoes pauses that fah-tray made itself.
+auto_pause = true
+
+# A program counts as using the GPU when it keeps the GPU busier than this
+# (percent, 0-100) for at least sustain_seconds.
+gpu_threshold_percent = 10
+sustain_seconds = 10
+
+# Seconds to wait after the GPU is free before folding again.
+resume_delay_seconds = 30
+
+# Process names that never trigger a pause, as shown by
+#   ps -o comm= -p <pid>
+# (at most 15 characters). A name ending in "*" matches every name that
+# starts with the rest, e.g. "obs*". The folding cores (FahCore_*) and the
+# desktop (kwin_wayland, kwin_x11, Xwayland, Xorg, plasmashell) are always
+# ignored.
+ignore = []
+"#;
+
+/// Reads the config file, creating it with the defaults if it does not exist
+/// yet. Never fails: on any problem it prints why and uses the defaults, so
+/// the tray always starts.
+pub fn load() -> Config {
+    let Some(path) = config_path() else {
+        eprintln!("fah-tray: HOME is not set, using default settings");
+        return Config::default();
+    };
+
+    match fs::read_to_string(&path) {
+        Ok(text) => match parse(&text) {
+            Ok(config) => config,
+            Err(error) => {
+                eprintln!(
+                    "fah-tray: {}: {error}; using default settings",
+                    path.display()
+                );
+                Config::default()
+            }
+        },
+        Err(_) => {
+            // First run (or unreadable file): write the defaults.
+            let written = path
+                .parent()
+                .map_or(Ok(()), fs::create_dir_all)
+                .and_then(|()| fs::write(&path, DEFAULT_FILE));
+            if let Err(error) = written {
+                eprintln!("fah-tray: could not create {}: {error}", path.display());
+            }
+            Config::default()
+        }
+    }
+}
+
+/// Turns the text of a config file into a `Config`, or explains what is
+/// wrong with it.
+pub fn parse(text: &str) -> Result<Config, String> {
+    toml::from_str(text).map_err(|error| error.to_string())
+}
+
+/// ~/.config/fah-tray/config.toml, honouring $XDG_CONFIG_HOME.
+fn config_path() -> Option<PathBuf> {
+    let base = match std::env::var_os("XDG_CONFIG_HOME") {
+        Some(dir) if !dir.is_empty() => PathBuf::from(dir),
+        _ => PathBuf::from(std::env::var_os("HOME")?).join(".config"),
+    };
+    Some(base.join("fah-tray").join("config.toml"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_file_matches_defaults() {
+        assert_eq!(parse(DEFAULT_FILE), Ok(Config::default()));
+    }
+
+    #[test]
+    fn missing_settings_use_defaults() {
+        let config = parse("resume_delay_seconds = 60\nignore = [\"obs*\"]").unwrap();
+        assert_eq!(config.resume_delay_seconds, 60);
+        assert_eq!(config.ignore, vec!["obs*".to_string()]);
+        assert_eq!(config.gpu_threshold_percent, 10);
+        assert!(config.auto_pause);
+    }
+
+    #[test]
+    fn typos_are_reported() {
+        assert!(parse("auto_paws = false").is_err());
+        assert!(parse("gpu_threshold_percent = \"ten\"").is_err());
+    }
+}

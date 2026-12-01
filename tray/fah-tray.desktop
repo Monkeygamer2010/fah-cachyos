@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Folding@home Tray
+GenericName=Folding@home status
+Comment=Show and control the Folding@home client from the system tray
+Exec=fah-tray
+Icon=fah-tray-folding
+Terminal=false
+StartupNotify=false
+Categories=Science;Biology;
+Keywords=folding;fah;protein;tray;

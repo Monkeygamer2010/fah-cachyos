@@ -1,0 +1,97 @@
+//! fah-tray: a KDE Plasma system tray icon for the Folding@home client.
+//!
+//! This file only wires the parts together. Start reading here, then follow
+//! ../../LEARNING.md (tray/LEARNING.md) for the order of the other files.
+//!
+//! Threads and channels:
+//!
+//! ```text
+//!   client.rs  (WebSocket) --+
+//!   gpu.rs     (GPU monitor) +--> Event channel --> main loop (app.rs) --> tray (tray.rs)
+//!   tray.rs    (menu clicks) +                           |
+//!   desktop.rs (systemctl)  -+                           +--> Command channel --> client.rs
+//! ```
+
+mod app;
+mod autopause;
+mod client;
+mod config;
+mod desktop;
+mod event;
+mod gpu;
+mod state;
+mod tray;
+
+use ksni::blocking::TrayMethods;
+use std::os::linux::net::SocketAddrExt;
+use std::os::unix::net::{SocketAddr, UnixListener};
+use std::sync::mpsc;
+use std::thread;
+
+use crate::app::{App, Flow};
+use crate::event::Event;
+use crate::tray::FahTray;
+
+/// Starts everything and runs the main loop until the user quits.
+fn main() {
+    // Keep the lock alive (by holding `_lock`) until main returns.
+    let Some(_lock) = single_instance_lock() else {
+        eprintln!("fah-tray is already running");
+        return;
+    };
+
+    let config = config::load();
+
+    // Two channels. Many senders, one receiver each:
+    //  events:   everything -> main loop
+    //  commands: main loop  -> WebSocket thread
+    let (event_sender, event_receiver) = mpsc::channel::<Event>();
+    let (command_sender, command_receiver) = mpsc::channel::<client::Command>();
+
+    // The WebSocket thread. `move` hands the sender and receiver over to it.
+    let sender = event_sender.clone();
+    thread::spawn(move || client::run(sender, command_receiver));
+
+    // The GPU monitor thread, only if auto-pause is on.
+    if config.auto_pause {
+        let sender = event_sender.clone();
+        thread::spawn(move || gpu::monitor(sender));
+    }
+
+    // The tray icon. assume_sni_available(true): at login we may start
+    // before Plasma's system tray is ready; wait for it instead of failing.
+    let tray = FahTray::new(event_sender.clone());
+    let handle = match tray.assume_sni_available(true).spawn() {
+        Ok(handle) => handle,
+        Err(error) => {
+            eprintln!("fah-tray: cannot create the tray icon: {error}");
+            std::process::exit(1);
+        }
+    };
+
+    // The main loop: handle one event at a time, then show the result.
+    let mut app = App::new(config, command_sender, event_sender);
+    while let Ok(event) = event_receiver.recv() {
+        let flow = app.handle(event);
+        let view = app.view();
+        handle.update(|tray| tray.view = view);
+        if flow == Flow::Quit {
+            break;
+        }
+    }
+
+    handle.shutdown().wait();
+}
+
+/// Makes sure only one fah-tray runs per user (autostart plus a click on
+/// the menu entry would otherwise give two icons).
+///
+/// It claims a name in Linux's "abstract" socket namespace, which needs no
+/// file and is released automatically when the process exits. Returns
+/// `None` if another fah-tray holds the name.
+fn single_instance_lock() -> Option<UnixListener> {
+    let user = std::env::var("USER").unwrap_or_default();
+    let name = format!("fah-tray-{user}");
+    let address = SocketAddr::from_abstract_name(name.as_bytes()).ok()?;
+    UnixListener::bind_addr(&address).ok()
+}

@@ -1,0 +1,304 @@
+//! Talks to fah-client over its WebSocket, on a thread of its own.
+//!
+//! This is the same connection the `fahctl` script makes:
+//! ws://127.0.0.1:7396/api/websocket, without an Origin header (fahctl uses
+//! `suppress_origin=True`; the client checks Origin against the web pages it
+//! trusts, and a local tool has no web origin). Commands are the JSON that
+//! fahctl sends: `{"cmd": "state", "state": "fold"}`, plus `"group"` to
+//! target one resource group.
+//!
+//! The thread reconnects on its own when the client is not running yet or
+//! restarts.
+
+use serde_json::{Map, Value};
+use std::io::ErrorKind;
+use std::net::{SocketAddr, TcpStream};
+use std::sync::mpsc::{Receiver, Sender, TryRecvError};
+use std::thread;
+use std::time::{Duration, Instant};
+use tungstenite::{Message, WebSocket};
+
+use crate::event::Event;
+
+const ADDRESS: &str = "127.0.0.1:7396";
+const URL: &str = "ws://127.0.0.1:7396/api/websocket";
+
+/// Wait this long between connection attempts.
+const RETRY_DELAY: Duration = Duration::from_secs(3);
+/// How long one read may block, so queued commands are sent promptly.
+const READ_TIMEOUT: Duration = Duration::from_millis(200);
+/// The client sends at least a "ping" every 15 s; silence longer than this
+/// means the connection is dead even if the socket has not noticed.
+const SILENCE_LIMIT: Duration = Duration::from_secs(40);
+/// The client drops a "state" command whose timestamp (in whole seconds) is
+/// not newer than the previous one (App::validateChange), so two commands
+/// in the same second would lose the second. Keep them this far apart.
+const STATE_COMMAND_GAP: Duration = Duration::from_millis(1100);
+
+/// The folding states the client understands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FoldState {
+    Fold,
+    Pause,
+    Finish,
+}
+
+impl FoldState {
+    /// The word used in the protocol.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            FoldState::Fold => "fold",
+            FoldState::Pause => "pause",
+            FoldState::Finish => "finish",
+        }
+    }
+}
+
+/// A command for the client, sent from the main loop to this thread.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Command {
+    pub state: FoldState,
+    /// `None` means every group, like fahctl without a group argument.
+    pub group: Option<String>,
+}
+
+/// The JSON text for a command, exactly what fahctl sends.
+pub fn command_json(command: &Command) -> String {
+    let mut message = Map::new();
+    message.insert("cmd".to_string(), Value::from("state"));
+    message.insert("state".to_string(), Value::from(command.state.as_str()));
+    if let Some(group) = &command.group {
+        message.insert("group".to_string(), Value::from(group.as_str()));
+    }
+    Value::Object(message).to_string()
+}
+
+/// Runs forever on its own thread: connect, pass messages to the main loop
+/// and commands to the client, reconnect when the connection drops. Returns
+/// only when the main loop has gone away.
+pub fn run(events: Sender<Event>, commands: Receiver<Command>) {
+    loop {
+        if let Ok(socket) = connect() {
+            if events.send(Event::ClientConnected).is_err() {
+                return;
+            }
+            if let Err(reason) = talk(socket, &events, &commands) {
+                eprintln!("fah-tray: connection to fah-client ended: {reason}");
+            }
+            if events.send(Event::ClientDisconnected).is_err() {
+                return;
+            }
+        }
+
+        // Commands that arrive while disconnected cannot be delivered.
+        loop {
+            match commands.try_recv() {
+                Ok(_) => {}
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => return,
+            }
+        }
+        thread::sleep(RETRY_DELAY);
+    }
+}
+
+/// Opens the TCP connection and does the WebSocket handshake.
+fn connect() -> Result<WebSocket<TcpStream>, String> {
+    let address: SocketAddr = ADDRESS.parse().map_err(|_| "bad address".to_string())?;
+    let stream =
+        TcpStream::connect_timeout(&address, Duration::from_secs(2)).map_err(|e| e.to_string())?;
+
+    // Given just a URL, tungstenite sends only the five headers a WebSocket
+    // handshake needs (Host, Connection, Upgrade, Sec-WebSocket-Version,
+    // Sec-WebSocket-Key) and no Origin header.
+    let (socket, _response) = tungstenite::client(URL, stream).map_err(|e| e.to_string())?;
+
+    // From now on, give up waiting for a message after READ_TIMEOUT so the
+    // loop in talk() can send queued commands.
+    socket
+        .get_ref()
+        .set_read_timeout(Some(READ_TIMEOUT))
+        .map_err(|e| e.to_string())?;
+    Ok(socket)
+}
+
+/// Handles one open connection until it ends. Returns `Ok` when the main
+/// loop has gone away, `Err` with a reason when the connection is lost.
+fn talk(
+    mut socket: WebSocket<TcpStream>,
+    events: &Sender<Event>,
+    commands: &Receiver<Command>,
+) -> Result<(), String> {
+    let mut last_heard = Instant::now();
+    let mut last_state_command: Option<Instant> = None;
+
+    loop {
+        // 1. Send every command that is waiting.
+        loop {
+            match commands.try_recv() {
+                Ok(command) => send(&mut socket, &command, &mut last_state_command)?,
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => return Ok(()),
+            }
+        }
+
+        // 2. Wait a little for a message from the client.
+        match socket.read() {
+            Ok(Message::Text(text)) => {
+                last_heard = Instant::now();
+                match serde_json::from_str::<Value>(text.as_str()) {
+                    Ok(message) => {
+                        if events.send(Event::ClientMessage(message)).is_err() {
+                            return Ok(());
+                        }
+                    }
+                    Err(error) => {
+                        eprintln!("fah-tray: ignoring a message that is not JSON: {error}")
+                    }
+                }
+            }
+            Ok(Message::Close(_)) => return Err("the client closed the connection".to_string()),
+            // WebSocket-level pings (tungstenite answers them for us) etc.
+            Ok(_) => last_heard = Instant::now(),
+            // No message within READ_TIMEOUT: normal, unless it goes on too long.
+            Err(tungstenite::Error::Io(error))
+                if error.kind() == ErrorKind::WouldBlock || error.kind() == ErrorKind::TimedOut =>
+            {
+                if last_heard.elapsed() > SILENCE_LIMIT {
+                    return Err("no message from the client for 40 seconds".to_string());
+                }
+            }
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+}
+
+/// Sends one command, waiting first if the previous state command was less
+/// than STATE_COMMAND_GAP ago.
+fn send(
+    socket: &mut WebSocket<TcpStream>,
+    command: &Command,
+    last: &mut Option<Instant>,
+) -> Result<(), String> {
+    if let Some(previous) = *last {
+        let since = previous.elapsed();
+        if since < STATE_COMMAND_GAP {
+            thread::sleep(STATE_COMMAND_GAP - since);
+        }
+    }
+    socket
+        .send(Message::text(command_json(command)))
+        .map_err(|e| e.to_string())?;
+    *last = Some(Instant::now());
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::ClientState;
+    use std::sync::mpsc;
+
+    #[test]
+    fn commands_match_fahctl() {
+        // fahctl: msg = dict(cmd = 'state', state = args.command), plus
+        // msg['group'] when a group is given.
+        let all = Command {
+            state: FoldState::Pause,
+            group: None,
+        };
+        assert_eq!(command_json(&all), r#"{"cmd":"state","state":"pause"}"#);
+
+        let default_group = Command {
+            state: FoldState::Fold,
+            group: Some(String::new()),
+        };
+        assert_eq!(
+            command_json(&default_group),
+            r#"{"cmd":"state","group":"","state":"fold"}"#
+        );
+
+        let finish = Command {
+            state: FoldState::Finish,
+            group: Some("gpu".to_string()),
+        };
+        let parsed: Value = serde_json::from_str(&command_json(&finish)).unwrap();
+        assert_eq!(
+            parsed,
+            serde_json::json!({"cmd": "state", "state": "finish", "group": "gpu"})
+        );
+    }
+
+    /// Reads events, keeping `state` up to date, until `done` says so or
+    /// the time runs out.
+    fn wait_for(
+        events: &mpsc::Receiver<Event>,
+        state: &mut ClientState,
+        seconds: u64,
+        done: impl Fn(&ClientState) -> bool,
+    ) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(seconds);
+        while Instant::now() < deadline {
+            if let Ok(event) = events.recv_timeout(Duration::from_millis(200)) {
+                match event {
+                    Event::ClientConnected | Event::ClientDisconnected => {
+                        *state = ClientState::new()
+                    }
+                    Event::ClientMessage(message) => state.apply(message),
+                    _ => {}
+                }
+            }
+            if done(state) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Talks to a real fah-client. Run with `cargo test -- --ignored` while
+    /// fah-client is running.
+    #[test]
+    #[ignore = "needs a running fah-client on 127.0.0.1:7396"]
+    fn live_client_state_fold_and_pause() {
+        let (event_sender, events) = mpsc::channel();
+        let (commands, command_receiver) = mpsc::channel();
+        thread::spawn(move || run(event_sender, command_receiver));
+
+        let mut state = ClientState::new();
+        assert!(
+            wait_for(&events, &mut state, 10, |s| s.has_data()),
+            "no state from the client"
+        );
+        let start = state.summary().unwrap();
+        println!(
+            "connected to fah-client {}, all paused: {}",
+            start.version,
+            start.all_paused()
+        );
+
+        // Switch to the other state and back, checking the client follows.
+        let order = if start.all_paused() {
+            [FoldState::Fold, FoldState::Pause]
+        } else {
+            [FoldState::Pause, FoldState::Fold]
+        };
+        for wanted in order {
+            commands
+                .send(Command {
+                    state: wanted,
+                    group: None,
+                })
+                .unwrap();
+            let paused = wanted == FoldState::Pause;
+            let followed = wait_for(&events, &mut state, 10, |s| {
+                s.summary().is_some_and(|sum| sum.all_paused() == paused)
+            });
+            assert!(followed, "client did not {}", wanted.as_str());
+            println!(
+                "sent {:?}; client now: {:?}",
+                wanted,
+                state.summary().unwrap().status
+            );
+        }
+    }
+}

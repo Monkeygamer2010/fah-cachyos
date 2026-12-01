@@ -1,0 +1,438 @@
+{
+ "_about": "Real messages from fah-client 8.5.6 (93b9681) on ws://127.0.0.1:7396/api/websocket, recorded 2026-12-01. \"initial\" is the first message after connecting; each step lists the command sent and every message received afterwards.",
+ "initial": {
+  "info": {
+   "version": "8.5.6",
+   "url": "https://v8-5.foldingathome.org/",
+   "os": "linux",
+   "os_version": "6.18",
+   "cpu": "amd64",
+   "cpu_brand": "Intel(R) Xeon(R) Processor @ 2.10GHz",
+   "cpus": 4,
+   "gpus": {},
+   "mach_name": "vm",
+   "hostname": "vm",
+   "pid": 5114,
+   "cwd": "/var/lib/fah-client",
+   "mode": "Release",
+   "revision": "93b96817a82ade9769fba3571ac697788f13357a",
+   "has_battery": false,
+   "on_battery": false,
+   "id": "WU53iXg99mQmMC7QTNt6I6EsUzMtZ87lVLLGBfbQUM4",
+   "account": ""
+  },
+  "config": {
+   "user": "Anonymous",
+   "team": 0,
+   "passkey": "",
+   "cause": "any"
+  },
+  "groups": {
+   "": {
+    "config": {
+     "on_idle": false,
+     "on_battery": true,
+     "keep_awake": true,
+     "paused": true,
+     "finish": false,
+     "beta": false,
+     "cuda": true,
+     "hip": true,
+     "key": 0,
+     "cpus": 3,
+     "gpus": {}
+    }
+   }
+  },
+  "units": []
+ },
+ "steps": [
+  {
+   "sent": {
+    "cmd": "state",
+    "state": "fold"
+   },
+   "received": [
+    [
+     "groups",
+     "",
+     "config",
+     "paused",
+     false
+    ],
+    [
+     "groups",
+     "",
+     "wait",
+     "2026-12-01T03:13:28Z"
+    ],
+    [
+     "groups",
+     "",
+     "failed_wus",
+     0
+    ],
+    [
+     "groups",
+     "",
+     "lost_wus",
+     0
+    ],
+    [
+     "groups",
+     "",
+     "failed",
+     ""
+    ],
+    [
+     "units",
+     0,
+     {
+      "group": "",
+      "number": 1,
+      "cpus": 3,
+      "gpus": [],
+      "state": "ASSIGN"
+     }
+    ],
+    [
+     "units",
+     0,
+     "id",
+     "ZclzEBRaPxXawfGtvOmdohUTEv29fB2O_nL1epSP0yc"
+    ],
+    [
+     "units",
+     0,
+     "state",
+     "DOWNLOAD"
+    ],
+    [
+     "units",
+     0,
+     "paused",
+     false
+    ],
+    [
+     "units",
+     0,
+     "progress",
+     1
+    ],
+    [
+     "units",
+     0,
+     "progress",
+     0.996
+    ],
+    [
+     "units",
+     0,
+     "state",
+     "CORE"
+    ],
+    [
+     "units",
+     0,
+     "progress",
+     0
+    ],
+    [
+     "units",
+     0,
+     "progress",
+     1
+    ],
+    [
+     "units",
+     0,
+     "progress",
+     0.761
+    ],
+    [
+     "units",
+     0,
+     "progress",
+     0
+    ],
+    [
+     "units",
+     0,
+     "progress",
+     1
+    ],
+    [
+     "units",
+     0,
+     "progress",
+     0.113
+    ],
+    [
+     "units",
+     0,
+     "progress",
+     0
+    ],
+    [
+     "units",
+     0,
+     "progress",
+     1
+    ],
+    [
+     "units",
+     0,
+     "progress",
+     0.998
+    ],
+    [
+     "units",
+     0,
+     "progress",
+     1
+    ],
+    [
+     "units",
+     0,
+     "gpus",
+     []
+    ],
+    [
+     "units",
+     0,
+     "state",
+     "RUN"
+    ],
+    [
+     "units",
+     0,
+     "progress",
+     0
+    ],
+    [
+     "units",
+     0,
+     "paused",
+     true
+    ],
+    [
+     "units",
+     0,
+     "paused",
+     false
+    ],
+    [
+     "units",
+     0,
+     "start_time",
+     "2026-12-01T03:13:32Z"
+    ],
+    [
+     "units",
+     0,
+     "pid",
+     5122
+    ],
+    [
+     "units",
+     0,
+     "assignment",
+     {
+      "time": "2026-12-01T03:13:28Z",
+      "ws": "vav17.fah.temple.edu",
+      "project": 15503,
+      "deadline": 302400,
+      "timeout": 172800,
+      "credit": 3113,
+      "cpus": 3,
+      "min_cpus": 1,
+      "max_cpus": 64,
+      "core": {
+       "type": "0xa8",
+       "url": "https://cores2.foldingathome.org/fahcore-a8-lin-64bit-avx2_256-0.0.12.tar.bz2",
+       "sha256": "5d81e2df84fb0857e9804ce4c263e412d632b0e7c65bada542b608f1f8a2f204"
+      }
+     }
+    ],
+    [
+     "units",
+     0,
+     "wu",
+     {
+      "time": "2026-12-01T03:13:28Z",
+      "cs": [
+       "129.32.209.201",
+       "129.32.209.203",
+       "129.32.209.204",
+       "129.32.209.205",
+       "129.32.209.206",
+       "129.32.209.207",
+       "highland3.seas.upenn.edu",
+       "vav22.fah.temple.edu",
+       "vav23.fah.temple.edu",
+       "vav24.fah.temple.edu",
+       "vav16.ocis.temple.edu",
+       "vav21.fah.temple.edu",
+       "vav20.fah.temple.edu",
+       "ds01.scs.illinois.edu",
+       "highland2.seas.upenn.edu",
+       "ds03.scs.illinois.edu"
+      ],
+      "server": 2166411720,
+      "run": 2,
+      "clone": 11,
+      "gen": 72,
+      "compression": "none",
+      "sha256": "X9ySZaG1DFRpJGZsh+A9FxrI07iUg9S7/Qnl4t3xf5A="
+     }
+    ],
+    [
+     "units",
+     0,
+     "wu_progress",
+     0
+    ],
+    [
+     "units",
+     0,
+     "eta",
+     "9h 36m"
+    ],
+    [
+     "units",
+     0,
+     "ppd",
+     19935
+    ],
+    [
+     "units",
+     0,
+     "eta",
+     "9h 35m"
+    ],
+    [
+     "units",
+     0,
+     "frames",
+     1
+    ]
+   ]
+  },
+  {
+   "sent": {
+    "cmd": "state",
+    "state": "pause"
+   },
+   "received": [
+    [
+     "groups",
+     "",
+     "config",
+     "paused",
+     true
+    ],
+    [
+     "units",
+     0,
+     "pause_reason",
+     "Paused"
+    ],
+    [
+     "units",
+     0,
+     "run_time",
+     18
+    ],
+    [
+     "units",
+     0,
+     "start_time",
+     null
+    ],
+    [
+     "units",
+     0,
+     "pid",
+     null
+    ]
+   ]
+  },
+  {
+   "sent": {
+    "cmd": "state",
+    "state": "finish"
+   },
+   "received": [
+    [
+     "groups",
+     "",
+     "config",
+     "finish",
+     true
+    ]
+   ]
+  },
+  {
+   "sent": {
+    "cmd": "state",
+    "state": "pause"
+   },
+   "received": [
+    [
+     "groups",
+     "",
+     "config",
+     "finish",
+     false
+    ]
+   ]
+  },
+  {
+   "sent": {
+    "cmd": "dump",
+    "unit": "ZclzEBRaPxXawfGtvOmdohUTEv29fB2O_nL1epSP0yc"
+   },
+   "received": [
+    [
+     "units",
+     0,
+     "state",
+     "DUMP"
+    ],
+    [
+     "units",
+     0,
+     "end_time",
+     "2026-12-01T03:15:08Z"
+    ],
+    [
+     "units",
+     0,
+     "result",
+     "dumped"
+    ],
+    [
+     "units",
+     0,
+     "state",
+     "DONE"
+    ],
+    [
+     "groups",
+     "",
+     "lost_wus",
+     1
+    ],
+    [
+     "units",
+     0,
+     null
+    ],
+    "ping"
+   ]
+  }
+ ],
+ "idle": [
+  "ping"
+ ]
+}
