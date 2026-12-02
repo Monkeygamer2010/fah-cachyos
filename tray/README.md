@@ -99,11 +99,11 @@ auto-pause has nothing to do.
 - **Restarts:** while it holds a pause, the tray remembers it in
   `~/.local/state/fah-tray/pause.json`. If the tray is restarted, crashes or
   the computer reboots, the next tray takes the pause over and resumes it as
-  usual. It does so only for groups that the client still shows paused with
-  the same work units and the same run times; if someone folded in between
-  (the client adds to a unit's run time whenever it stops running), the
-  pause is theirs and left alone. The file is deleted once folding resumes,
-  or when you pause or fold from the tray.
+  usual. It does so only for groups that the client still shows paused and
+  whose work units have not run since (the client adds to a unit's run time
+  whenever it stops running); if someone folded in between, the pause is
+  theirs and left alone. The file is deleted once folding resumes, or when
+  you pause or fold from the tray.
 - **Several resource groups:** auto-pause keeps track of each group it
   paused. If you fold one of them yourself, it still resumes the others.
 - **Your choice wins:** if you fold while a game is running, the tray accepts

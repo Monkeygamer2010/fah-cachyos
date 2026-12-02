@@ -301,8 +301,9 @@ impl App {
     }
 
     /// Reads the pause file an earlier run of the tray left (see
-    /// pause_file.rs) and takes over the groups that are still paused
-    /// exactly as it left them. Anything else in it is out of date.
+    /// pause_file.rs) and takes over the groups that are still paused and
+    /// whose work units have not run since. Anything else in it is out of
+    /// date.
     fn adopt_saved_pause(&mut self, summary: &Summary) {
         let Some(saved) = self.pause_file.as_deref().and_then(pause_file::load) else {
             return;
@@ -321,7 +322,8 @@ impl App {
                     .groups
                     .iter()
                     .any(|group| group.name == saved_group.name && group.paused);
-                still_paused && saved_group.units == units_of(summary, &saved_group.name)
+                let now = units_of(summary, &saved_group.name);
+                still_paused && !ran_since(&saved_group.units, &now)
             })
             .map(|saved_group| PausedGroup {
                 name: saved_group.name.clone(),
@@ -840,6 +842,22 @@ fn units_of(summary: &Summary, group: &str) -> Vec<SavedUnit> {
         .collect();
     units.sort_by_key(|unit| unit.number);
     units
+}
+
+/// True if a work unit has run since `saved` was written: one with more run
+/// time now than then, or a new one that has run at all. The client adds to
+/// a unit's run time whenever it stops running, so this means someone
+/// folded in between. Units that are gone say nothing: while a group is
+/// paused the client drops units that are still waiting for work, and
+/// finished ones leave after they are sent back.
+fn ran_since(saved: &[SavedUnit], now: &[SavedUnit]) -> bool {
+    now.iter().any(|unit| {
+        let before = saved
+            .iter()
+            .find(|old| old.number == unit.number)
+            .map_or(0, |old| old.run_time);
+        unit.run_time > before
+    })
 }
 
 /// The current time in seconds since 1970.
@@ -1493,6 +1511,40 @@ mod tests {
         app.handle_at(gpu(&[]), t + secs(32));
         assert!(sent(&commands).is_empty());
         assert_eq!(auto_pause_line(&app), "");
+    }
+
+    #[test]
+    fn a_restarted_tray_takes_over_although_a_waiting_unit_went_away() {
+        // Seen with a real 8.5.6 client that could not get work: while the
+        // group was paused, the client dropped its unit that was still
+        // waiting for an assignment. Nothing ran, so the pause is ours.
+        let dir = TempDir::new("unit-gone");
+        let (mut app, _commands, _control) = app_in(quick_config(), Some(&dir.0), 1);
+        app.handle(gpu(&[("steam", 50)]));
+        pause_takes_effect(&mut app);
+        let mut client = app.state.to_json();
+        drop(app);
+        client["units"] = json!([]);
+
+        let (mut app, commands, _control) = new_app(quick_config(), Some(&dir.0));
+        connect(&mut app, client);
+        assert_eq!(auto_pause_line(&app), "Auto-paused: checking the GPU");
+        app.handle(gpu(&[]));
+        assert_eq!(sent(&commands), vec![command(FoldState::Fold, "")]);
+    }
+
+    #[test]
+    fn what_counts_as_having_run() {
+        let unit = |number, run_time| SavedUnit { number, run_time };
+        // Nothing changed, or a unit is gone: nothing ran.
+        assert!(!ran_since(&[unit(1, 18)], &[unit(1, 18)]));
+        assert!(!ran_since(&[unit(1, 18), unit(2, 0)], &[unit(1, 18)]));
+        assert!(!ran_since(&[unit(8, 0)], &[]));
+        // A new unit that has not run yet (still downloading): nothing ran.
+        assert!(!ran_since(&[unit(1, 18)], &[unit(1, 18), unit(2, 0)]));
+        // More run time, or a new unit with run time: it ran.
+        assert!(ran_since(&[unit(1, 18)], &[unit(1, 25)]));
+        assert!(ran_since(&[], &[unit(3, 40)]));
     }
 
     #[test]

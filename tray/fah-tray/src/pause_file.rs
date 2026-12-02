@@ -21,10 +21,10 @@
 //! app.rs writes it when auto-pause pauses, keeps it up to date while the
 //! pause lasts, and deletes it once folding has resumed, or when you pause
 //! or fold yourself. A new tray takes a group over only if the client still
-//! shows it paused with the same work units, each with the same run time.
-//! The client adds to a unit's run time whenever the unit stops running, so
-//! if someone folded and paused that group again while no tray was
-//! running, the run time is different and the pause is left alone.
+//! shows it paused and none of its work units has run since (`ran_since` in
+//! app.rs). The client adds to a unit's run time whenever the unit stops
+//! running, so if someone folded and paused that group again while no tray
+//! was running, a run time has grown and the pause is left alone.
 
 use serde::{Deserialize, Serialize};
 use std::fs;
