@@ -17,6 +17,7 @@ mod app;
 mod autopause;
 mod client;
 mod config;
+mod debuglog;
 mod desktop;
 mod event;
 mod gpu;

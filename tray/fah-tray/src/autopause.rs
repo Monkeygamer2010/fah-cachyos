@@ -138,6 +138,9 @@ pub struct AutoPause {
     recent: Vec<(Instant, Vec<String>)>,
     /// What kept our pause going in the last reading, with busy percents.
     blocking: Vec<(String, u32)>,
+    /// What happened, in words, for the debug log (debuglog.rs). app.rs
+    /// collects these with `take_notes` after every call.
+    notes: Vec<String>,
 }
 
 impl AutoPause {
@@ -156,7 +159,13 @@ impl AutoPause {
             culprits: Vec::new(),
             recent: Vec::new(),
             blocking: Vec::new(),
+            notes: Vec::new(),
         }
+    }
+
+    /// Hands over the notes for the debug log written since the last call.
+    pub fn take_notes(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.notes)
     }
 
     /// The programs that made us pause; empty when we are not pausing.
@@ -213,6 +222,10 @@ impl AutoPause {
     /// Call when the user chose Pause in the tray menu. If we were holding
     /// a pause, it now belongs to the user and we will never undo it.
     pub fn user_paused(&mut self) {
+        if self.paused_by_us {
+            self.notes
+                .push("you paused from the tray: the pause is yours now".to_string());
+        }
         self.release();
     }
 
@@ -239,10 +252,18 @@ impl AutoPause {
 
         if self.paused_by_us {
             if paused {
+                if !self.pause_confirmed {
+                    self.notes.push("the client shows our pause".to_string());
+                }
                 self.pause_confirmed = true;
             } else if self.pause_confirmed || started_folding {
                 // The client was paused and someone made it fold: the user
                 // wins, and we wait for the GPU to be free before watching.
+                self.notes.push(
+                    "someone folded during our pause: it is over; no new pause until the \
+                     GPU has been free once"
+                        .to_string(),
+                );
                 self.release();
                 self.wait_until_free = true;
             }
@@ -252,6 +273,11 @@ impl AutoPause {
                 self.resumed_by_us = false;
             } else {
                 // Someone chose to fold; maybe while a game runs.
+                self.notes.push(
+                    "someone else started folding: no new pause until the GPU has been free \
+                     once"
+                        .to_string(),
+                );
                 self.wait_until_free = true;
             }
         }
@@ -280,6 +306,11 @@ impl AutoPause {
             }
         }
         let names: Vec<String> = above.iter().map(|(name, _)| name.clone()).collect();
+        if !above.is_empty() {
+            let threshold = self.settings.threshold_percent;
+            self.notes
+                .push(format!("GPU above {threshold}%: {}", with_percents(&above)));
+        }
 
         // Step 2: remember since when each one has been above; forget those
         // that dropped below, so their clock starts over. Also keep the last
@@ -328,11 +359,19 @@ impl AutoPause {
         if self.wait_until_free {
             if above.is_empty() {
                 self.wait_until_free = false;
+                self.notes
+                    .push("the GPU is free: watching for programs again".to_string());
             }
             return Decision::Nothing;
         }
 
         if !needs_gpu.is_empty() && !paused {
+            self.notes.push(format!(
+                "pausing: {} above {}% for {} s",
+                needs_gpu.join(", "),
+                self.settings.threshold_percent,
+                self.settings.sustain.as_secs()
+            ));
             self.paused_by_us = true;
             self.paused_at = Some(now);
             self.pause_confirmed = false;
@@ -362,6 +401,10 @@ impl AutoPause {
         if !paused && !self.pause_confirmed && waited_too_long {
             // Our pause never showed up (the client can drop a command, see
             // client.rs). Forget it; the next update will try again.
+            self.notes.push(format!(
+                "our pause did not show up within {} s: trying again",
+                CONFIRM_TIME.as_secs()
+            ));
             self.release();
             return Decision::Nothing;
         }
@@ -370,25 +413,52 @@ impl AutoPause {
         // now on, like the ones that started it.
         for name in needs_gpu {
             if !self.culprits.contains(&name) {
+                self.notes
+                    .push(format!("{name} now counts as a cause of the pause too"));
                 self.culprits.push(name);
             }
         }
 
-        let blocking: Vec<(String, u32)> = above
-            .iter()
-            .filter(|(name, _)| self.keeps_pause(name))
-            .cloned()
-            .collect();
+        let mut blocking: Vec<(String, u32)> = Vec::new();
+        for (name, percent) in above {
+            if self.keeps_pause(name) {
+                blocking.push((name.clone(), *percent));
+            } else {
+                let busy = self.busy_readings(name);
+                self.notes.push(format!(
+                    "not counted: {name} {percent}% (above the threshold in only {busy} of \
+                     the last {} readings)",
+                    self.recent.len()
+                ));
+            }
+        }
         if !blocking.is_empty() {
             // Still in use: keep the pause and restart the resume countdown.
+            if self.free_since.is_some() {
+                self.notes.push(format!(
+                    "countdown restarted by {}",
+                    with_percents(&blocking)
+                ));
+            }
             self.free_since = None;
             self.blocking = blocking;
             return Decision::Nothing;
         }
         self.blocking.clear();
 
+        let delay = self.settings.resume_delay;
+        if self.free_since.is_none() {
+            self.notes.push(format!(
+                "the GPU is free: folding again in {} s unless it gets busy",
+                delay.as_secs()
+            ));
+        }
         let free_since = *self.free_since.get_or_insert(now);
-        if now.duration_since(free_since) >= self.settings.resume_delay {
+        if now.duration_since(free_since) >= delay {
+            self.notes.push(format!(
+                "the GPU was free for {} s: resuming",
+                delay.as_secs()
+            ));
             self.release();
             self.resumed_by_us = true;
             return Decision::Resume;
@@ -411,12 +481,16 @@ impl AutoPause {
         if self.culprits.iter().any(|culprit| culprit == name) {
             return true;
         }
-        let busy_readings = self
-            .recent
+        self.busy_readings(name) * 2 >= self.recent.len()
+    }
+
+    /// In how many of the readings of the last STEADY_WINDOW `name` was
+    /// above the threshold.
+    fn busy_readings(&self, name: &str) -> usize {
+        self.recent
             .iter()
             .filter(|(_, names)| names.iter().any(|other| other == name))
-            .count();
-        busy_readings * 2 >= self.recent.len()
+            .count()
     }
 
     /// Forgets our pause.
@@ -441,6 +515,15 @@ impl AutoPause {
             .any(|pattern| name_matches(pattern, name));
         built_in || configured
     }
+}
+
+/// "hl2_linux 34%, steam 12%", for the debug log.
+fn with_percents(programs: &[(String, u32)]) -> String {
+    let parts: Vec<String> = programs
+        .iter()
+        .map(|(name, percent)| format!("{name} {percent}%"))
+        .collect();
+    parts.join(", ")
 }
 
 /// `"obs*"` matches every name starting with "obs"; any other pattern must
@@ -916,7 +999,10 @@ mod tests {
         auto.adopt(vec!["hl2_linux".to_string()], t);
         assert!(auto.holding_pause());
         assert_eq!(auto.holding(t), Some(Holding::Waiting));
-        assert_eq!(play(&mut auto, t, 0, 10, &[("hl2_linux", 15)], true), vec![]);
+        assert_eq!(
+            play(&mut auto, t, 0, 10, &[("hl2_linux", 15)], true),
+            vec![]
+        );
         assert_eq!(
             play(&mut auto, t, 12, 60, &[], true),
             vec![(42, Decision::Resume)]

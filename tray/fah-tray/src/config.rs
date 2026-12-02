@@ -22,6 +22,8 @@ pub struct Config {
     /// Extra process names that never trigger a pause. A name ending in "*"
     /// matches every name that starts with the part before it.
     pub ignore: Vec<String>,
+    /// Write what auto-pause sees and does to a log file (debuglog.rs).
+    pub debug: bool,
 }
 
 impl Default for Config {
@@ -33,6 +35,7 @@ impl Default for Config {
             sustain_seconds: 10,
             resume_delay_seconds: 30,
             ignore: Vec::new(),
+            debug: false,
         }
     }
 }
@@ -61,6 +64,12 @@ resume_delay_seconds = 30
 # desktop (kwin_wayland, kwin_x11, Xwayland, Xorg, plasmashell) are always
 # ignored.
 ignore = []
+
+# Write what auto-pause sees and does (programs above the threshold, the
+# countdown, pauses and resumes) to ~/.local/state/fah-tray/debug.log, to
+# find out why it paused or did not resume. Read it with
+#   tail -n 50 ~/.local/state/fah-tray/debug.log
+debug = false
 "#;
 
 /// Reads the config file, creating it with the defaults if it does not exist

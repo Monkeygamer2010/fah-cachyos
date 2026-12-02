@@ -8,6 +8,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crate::autopause::{AutoPause, Decision, Holding, Settings, should_read_gpu};
 use crate::client::{Command, FoldState};
 use crate::config::Config;
+use crate::debuglog::DebugLog;
 use crate::desktop;
 use crate::event::{Event, MenuAction, ServiceAction};
 use crate::gpu::GpuProcess;
@@ -90,6 +91,8 @@ pub struct App {
     /// The time of the event being handled (the tooltip's countdown uses
     /// it). Tests set it through `handle_at`.
     now: Instant,
+    /// Off unless the config says `debug = true`.
+    log: DebugLog,
     /// Commands for the WebSocket thread.
     commands: Sender<Command>,
     /// Handed to the systemctl threads so they can report back.
@@ -122,6 +125,21 @@ impl App {
         } else {
             None
         };
+        let log = DebugLog::new(state_dir.clone(), config.debug);
+        log.write(&format!(
+            "fah-tray {} started; auto-pause: {}",
+            env!("CARGO_PKG_VERSION"),
+            match (&auto_pause, &gpu_problem) {
+                (None, _) => "off".to_string(),
+                (Some(_), Some(problem)) => format!("off, {problem}"),
+                (Some(_), None) => format!(
+                    "above {}% for {} s pauses, resumes {} s after the GPU is free",
+                    config.gpu_threshold_percent,
+                    config.sustain_seconds,
+                    config.resume_delay_seconds
+                ),
+            }
+        ));
         App {
             config,
             connected: false,
@@ -139,6 +157,7 @@ impl App {
             saved_pause: None,
             pause_file_checked: false,
             now: Instant::now(),
+            log,
             commands,
             events,
             notify: desktop::notify,
@@ -155,7 +174,16 @@ impl App {
         self.now = now;
         let flow = match event {
             Event::ClientConnected | Event::ClientDisconnected => {
-                self.connected = matches!(event, Event::ClientConnected);
+                let connected = matches!(event, Event::ClientConnected);
+                // A failed attempt to connect comes every second: log changes only.
+                if connected != self.connected {
+                    self.log.write(if connected {
+                        "connected to the client"
+                    } else {
+                        "the client went away"
+                    });
+                }
+                self.connected = connected;
                 // Start over; a new connection begins with the full state.
                 self.state = ClientState::new();
                 self.after_client_change();
@@ -180,7 +208,17 @@ impl App {
         self.let_go_if_auto_pause_did();
         self.update_pause_file();
         self.switch_gpu_readings();
+        self.write_auto_pause_notes();
         flow
+    }
+
+    /// Copies what auto-pause noted down into the debug log.
+    fn write_auto_pause_notes(&mut self) {
+        if let Some(auto_pause) = self.auto_pause.as_mut() {
+            for note in auto_pause.take_notes() {
+                self.log.write(&note);
+            }
+        }
     }
 
     /// The client's state changed, or the connection did. Lets auto-pause
@@ -202,6 +240,7 @@ impl App {
         if let Some(auto_pause) = self.auto_pause.as_mut() {
             auto_pause.client_changed(Some(paused));
         }
+        self.write_auto_pause_notes();
     }
 
     /// What auto-pause should take as "the client is paused". While we hold
@@ -224,9 +263,10 @@ impl App {
     /// them paused, and lets go of a group that someone folded again after
     /// that (or that was deleted).
     fn follow_our_groups(&mut self, summary: &Summary) {
+        let mut let_go = Vec::new();
         self.paused_groups.retain_mut(|ours| {
             let group = summary.groups.iter().find(|group| group.name == ours.name);
-            match group {
+            let still_ours = match group {
                 None => false,
                 Some(group) if group.paused => {
                     ours.seen_paused = true;
@@ -234,8 +274,18 @@ impl App {
                 }
                 // Folding: still ours only if our pause has not arrived yet.
                 Some(_) => !ours.seen_paused,
+            };
+            if !still_ours {
+                let_go.push(group_name(&ours.name));
             }
+            still_ours
         });
+        if !let_go.is_empty() {
+            self.log.write(&format!(
+                "folding again or gone, not by us: {}; no longer ours",
+                let_go.join(", ")
+            ));
+        }
     }
 
     /// Reads the pause file an earlier run of the tray left (see
@@ -245,6 +295,12 @@ impl App {
         let Some(saved) = self.pause_file.as_deref().and_then(pause_file::load) else {
             return;
         };
+        self.log.write(&format!(
+            "found the pause file of an earlier run (paused {} UTC, by {}, groups {})",
+            crate::debuglog::utc_time(saved.paused_at),
+            saved.programs.join(", "),
+            names_of(saved.groups.iter().map(|group| &group.name)),
+        ));
         let groups: Vec<PausedGroup> = saved
             .groups
             .iter()
@@ -265,6 +321,10 @@ impl App {
         let can_watch = self.gpu_control.is_some();
         match self.auto_pause.as_mut() {
             Some(auto_pause) if !groups.is_empty() && can_watch => {
+                self.log.write(&format!(
+                    "taking over its pause of {}",
+                    names_of(groups.iter().map(|group| &group.name))
+                ));
                 auto_pause.adopt(saved.programs.clone(), self.now);
                 self.paused_groups = groups;
                 self.paused_at = saved.paused_at;
@@ -272,7 +332,11 @@ impl App {
             }
             // Nothing left to take over (or auto-pause is off now): the
             // file is out of date. update_pause_file deletes it.
-            _ => self.saved_pause = Some(saved),
+            _ => {
+                self.log
+                    .write("not taking it over: the groups fold, ran since, or auto-pause is off");
+                self.saved_pause = Some(saved);
+            }
         }
     }
 
@@ -305,6 +369,7 @@ impl App {
                 .any(|group| group.name == ours.name && group.paused)
         });
         if resuming.groups.is_empty() {
+            self.log.write("the client folds again: resume confirmed");
             self.resuming = None;
             return;
         }
@@ -314,6 +379,9 @@ impl App {
         if resuming.attempts >= RESUME_ATTEMPTS {
             // Something is wrong with the client; leave it to the user.
             eprintln!("fah-tray: the client did not fold again; giving up");
+            self.log.write(&format!(
+                "still paused after {RESUME_ATTEMPTS} Fold commands: giving up, the user must fold"
+            ));
             self.resuming = None;
             self.resume_failed = true;
             if let Some(auto_pause) = self.auto_pause.as_mut() {
@@ -328,7 +396,12 @@ impl App {
         }
         resuming.attempts += 1;
         resuming.sent_at = self.now;
+        let attempt = resuming.attempts;
         let groups = resuming.groups.clone();
+        self.log.write(&format!(
+            "still paused {} s after Fold: sending it again (try {attempt} of {RESUME_ATTEMPTS})",
+            RESUME_RETRY.as_secs()
+        ));
         self.send_fold(&groups);
     }
 
@@ -350,8 +423,17 @@ impl App {
             Some(saved) => pause_file::save(&path, saved),
             None => pause_file::delete(&path),
         };
-        if let Err(error) = result {
-            eprintln!("fah-tray: cannot update {}: {error}", path.display());
+        match (&result, &wanted) {
+            (Err(error), _) => {
+                eprintln!("fah-tray: cannot update {}: {error}", path.display());
+                self.log
+                    .write(&format!("cannot update the pause file: {error}"));
+            }
+            (Ok(()), Some(_)) if self.saved_pause.is_none() => {
+                self.log.write("pause file written");
+            }
+            (Ok(()), None) => self.log.write("pause file deleted"),
+            (Ok(()), Some(_)) => {} // brought up to date: not worth a line
         }
         self.saved_pause = wanted;
     }
@@ -403,8 +485,15 @@ impl App {
             return;
         };
         // Fails only if the monitor thread has died; nothing to do then.
-        let _ = control.send(wanted);
+        if control.send(wanted).is_err() {
+            self.log.write("the GPU monitor has stopped");
+        }
         self.reading_gpu = wanted;
+        self.log.write(if wanted {
+            "GPU readings on"
+        } else {
+            "GPU readings off"
+        });
         match self.auto_pause.as_mut() {
             // Readings stop: what was seen so far will be out of date.
             Some(auto_pause) if !wanted => auto_pause.forget_readings(),
@@ -432,6 +521,7 @@ impl App {
                 // Print each new problem once, not every 2 seconds.
                 if self.gpu_problem.as_ref() != Some(&problem) {
                     eprintln!("fah-tray: auto-pause cannot read the GPU: {problem}");
+                    self.log.write(&format!("cannot read the GPU: {problem}"));
                 }
                 self.gpu_problem = Some(problem);
                 Vec::new()
@@ -445,6 +535,7 @@ impl App {
             Some(auto_pause) => auto_pause.update(&processes, client_paused, now),
             None => return,
         };
+        self.write_auto_pause_notes();
 
         match (decision, summary) {
             (Decision::Pause(programs), Some(summary)) => self.pause_for(&programs, &summary),
@@ -468,6 +559,10 @@ impl App {
         for group in self.paused_groups.clone() {
             self.send(FoldState::Pause, Some(group.name));
         }
+        self.log.write(&format!(
+            "sent Pause to {}",
+            names_of(self.paused_groups.iter().map(|group| &group.name))
+        ));
         // Groups we were still resuming are still paused: ours again.
         if let Some(resuming) = self.resuming.take() {
             self.paused_groups.extend(resuming.groups);
@@ -499,6 +594,10 @@ impl App {
             }
         }
         self.send_fold(&groups);
+        self.log.write(&format!(
+            "sent Fold to {} (try 1 of {RESUME_ATTEMPTS})",
+            names_of(groups.iter().map(|group| &group.name))
+        ));
         self.resuming = Some(Resuming {
             groups,
             sent_at: self.now,
@@ -523,6 +622,10 @@ impl App {
 
     /// A tray menu item was clicked.
     fn on_menu(&mut self, action: MenuAction) -> Flow {
+        if action != MenuAction::About && action != MenuAction::WebControl {
+            self.log
+                .write(&format!("you chose {action:?} in the tray menu"));
+        }
         match action {
             MenuAction::WebControl => desktop::open_url(&self.web_url()),
             MenuAction::Fold => {
@@ -683,6 +786,22 @@ impl App {
             lines,
         }
     }
+}
+
+/// How the debug log names a resource group. The default group's name is
+/// empty.
+fn group_name(name: &str) -> String {
+    if name.is_empty() {
+        "the default group".to_string()
+    } else {
+        format!("group \"{name}\"")
+    }
+}
+
+/// "the default group, group \"gpu\"", for the debug log.
+fn names_of<'a>(names: impl Iterator<Item = &'a String>) -> String {
+    let names: Vec<String> = names.map(|name| group_name(name)).collect();
+    names.join(", ")
 }
 
 /// The work units of one group as the pause file stores them, sorted by
@@ -1444,6 +1563,55 @@ mod tests {
             sent(&commands),
             vec![command(FoldState::Pause, ""), command(FoldState::Fold, "")]
         );
+    }
+
+    #[test]
+    fn the_debug_log_tells_the_story() {
+        let dir = TempDir::new("debug");
+        let config = Config {
+            debug: true,
+            sustain_seconds: 4,
+            resume_delay_seconds: 6,
+            ..Config::default()
+        };
+        let t = Instant::now();
+        let (mut app, _commands, _control) = app_in(config, Some(&dir.0), 1);
+        move_unit_to_nvidia(&mut app);
+        for second in [0, 2, 4] {
+            app.handle_at(gpu(&[("hl2_linux", 34)]), t + secs(second));
+        }
+        pause_takes_effect(&mut app);
+        app.handle_at(gpu(&[("steamwebhelper", 20)]), t + secs(6));
+        for second in [8, 10, 12, 14] {
+            app.handle_at(gpu(&[]), t + secs(second));
+        }
+        change(&mut app, json!(["groups", "", "config", "paused", false]));
+
+        let log = std::fs::read_to_string(dir.0.join("debug.log")).unwrap();
+        // Drop the time at the start of each line.
+        let lines: Vec<&str> = log
+            .lines()
+            .map(|line| line.split_once(" UTC  ").unwrap().1)
+            .collect();
+        for expected in [
+            "connected to the client",
+            "GPU readings on",
+            "GPU above 10%: hl2_linux 34%",
+            "pausing: hl2_linux above 10% for 4 s",
+            "sent Pause to the default group",
+            "pause file written",
+            "the client shows our pause",
+            "GPU above 10%: steamwebhelper 20%",
+            // The readings of the last 10 s: app_in's free one, then 0, 2, 4, 6 s.
+            "not counted: steamwebhelper 20% (above the threshold in only 1 of the last 5 readings)",
+            "the GPU is free: folding again in 6 s unless it gets busy",
+            "the GPU was free for 6 s: resuming",
+            "sent Fold to the default group (try 1 of 3)",
+            "the client folds again: resume confirmed",
+            "pause file deleted",
+        ] {
+            assert!(lines.contains(&expected), "{expected:?} missing in:\n{log}");
+        }
     }
 
     #[test]
