@@ -8,7 +8,7 @@
 
 pkgname=fah-cachyos-client
 pkgver=8.5.6
-pkgrel=2
+pkgrel=3
 pkgdesc='Folding@home v8 client (fah-client), built from official source'
 arch=(x86_64)
 url='https://foldingathome.org/'
@@ -75,7 +75,7 @@ sha256sums=('7f683cdf6e7b4710ddb00d3a8709b2e548ff71e85df98ad9ec1e4105914cefcf'
             'edc2faebf60eb7ac62ab44d030ae8b5333e2280d4fb51f3d04922246efc6f46c'
             '046220942b1b4bd7fd5a05f06eaae5229f0717b5d9d7f25a17b6a7bb3e4a77d2'
             'c54e83b399d9ed65566eae8dd9c651be42091ededf15834c694476d38cb9b22b'
-            '521efe59f04f4636110ac593d8175530a24362575d036a032e624f65bef56b1f')
+            '08e32132700b9b4ddd7b5a6226648d8fdf83ac5bc09402dcfa5cc2ce7217325d')
 
 build() {
   # Same build as the AUR package: cbang first, then the client, which finds
