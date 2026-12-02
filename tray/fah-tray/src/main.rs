@@ -22,6 +22,7 @@ mod desktop;
 mod event;
 mod gpu;
 mod pause_file;
+mod settings;
 mod state;
 mod tray;
 
@@ -33,7 +34,8 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
 use std::time::Duration;
 
-use crate::app::{App, Flow};
+use crate::app::{App, Flow, GpuMonitor};
+use crate::config::Paths;
 use crate::event::Event;
 use crate::tray::FahTray;
 
@@ -45,9 +47,10 @@ fn main() {
         return;
     };
 
-    let (config, config_problem) = config::load();
+    let paths = Paths::for_this_user();
+    let (config, config_problem) = config::load(paths.config_file.as_deref());
 
-    // Two channels here, and a third for the GPU monitor below. Many
+    // Two channels here, and a third for the GPU monitor (app.rs). Many
     // senders, one receiver each:
     //  events:   everything -> main loop
     //  commands: main loop  -> WebSocket thread
@@ -58,16 +61,13 @@ fn main() {
     let sender = event_sender.clone();
     thread::spawn(move || client::run(sender, command_receiver));
 
-    // The GPU monitor thread, only if auto-pause is on and there is an
-    // NVIDIA GPU to watch. It starts idle; the main loop switches its
-    // readings on and off through the `gpu_control` channel.
-    let gpu_control = if config.auto_pause && gpu::nvidia_gpu_present() {
-        let (gpu_control, control_receiver) = mpsc::channel::<bool>();
-        let sender = event_sender.clone();
-        thread::spawn(move || gpu::monitor(sender, control_receiver));
-        Some(gpu_control)
+    // The GPU monitor thread is started by the main loop (App::new, or when
+    // auto-pause is turned on in the Settings menu), and only if there is an
+    // NVIDIA GPU to watch.
+    let gpu = if gpu::nvidia_gpu_present() {
+        GpuMonitor::NotStarted
     } else {
-        None
+        GpuMonitor::NoNvidiaGpu
     };
 
     // The tray icon. assume_sni_available(true): at login we may start
@@ -83,13 +83,7 @@ fn main() {
 
     // The main loop: handle one event at a time, then show the result. If
     // nothing happens for a second, handle a Tick instead.
-    let mut app = App::new(
-        config,
-        command_sender,
-        event_sender,
-        gpu_control,
-        config::state_dir(),
-    );
+    let mut app = App::new(config, command_sender, event_sender, gpu, paths);
     app.set_config_problem(config_problem);
     let mut shown = None;
     loop {

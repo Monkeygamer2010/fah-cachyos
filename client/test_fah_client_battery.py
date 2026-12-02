@@ -75,6 +75,16 @@ class Deciding(unittest.TestCase):
         self.assertEqual(decide("battery", "ac", True, False, True), "nothing")
         self.assertEqual(decide("battery", "ac", True, False, None), "nothing")
 
+    def test_client_did_not_answer(self):
+        # Busy or hung: look again later rather than wait for the charger.
+        self.assertEqual(decide("battery", "ac", True, False, None, answered=False), "retry")
+        self.assertEqual(decide("battery", None, True, False, None, answered=False), "retry")
+        # Already handled, or on AC: nothing to retry.
+        self.assertEqual(decide("battery", "battery", True, False, None, answered=False), "nothing")
+        self.assertEqual(decide("ac", "battery", True, False, None, answered=False), "nothing")
+        # A retry must not mark this time on battery as handled.
+        self.assertIsNone(power_to_remember("battery", True, "retry"))
+
     def test_client_not_running(self):
         self.assertEqual(decide("battery", "ac", False, False, False), "nothing")
 

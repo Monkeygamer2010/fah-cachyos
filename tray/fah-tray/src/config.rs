@@ -1,9 +1,14 @@
 //! Settings from ~/.config/fah-tray/config.toml, created with the defaults
-//! on first run.
+//! on first run and rewritten by the Settings menu (see settings.rs for
+//! what each setting means).
 
 use serde::Deserialize;
+use std::ffi::OsString;
 use std::fs;
-use std::path::PathBuf;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use crate::settings;
 
 /// The settings. `#[derive(Deserialize)]` lets the `toml` crate fill this in
 /// from the file; `#[serde(default)]` takes any missing setting from
@@ -22,68 +27,66 @@ pub struct Config {
     /// Extra process names that never trigger a pause. A name ending in "*"
     /// matches every name that starts with the part before it.
     pub ignore: Vec<String>,
+    /// Show a notification when auto-pause pauses or resumes folding.
+    pub notifications: bool,
     /// Write what auto-pause sees and does to a log file (debuglog.rs).
     pub debug: bool,
 }
 
 impl Default for Config {
-    /// The defaults, also written out as DEFAULT_FILE below.
+    /// The defaults, written to the file on first run and by "Reset to
+    /// defaults". 8% for 5 s catches quiet game scenes that sit at 12-14%,
+    /// which 10% for 10 s missed.
     fn default() -> Config {
         Config {
             auto_pause: true,
-            gpu_threshold_percent: 10,
-            sustain_seconds: 10,
+            gpu_threshold_percent: 8,
+            sustain_seconds: 5,
             resume_delay_seconds: 30,
             ignore: Vec::new(),
+            notifications: true,
             debug: false,
         }
     }
 }
 
-/// The file written on first run. A test checks that it matches
-/// `Config::default()`.
-pub const DEFAULT_FILE: &str = r#"# fah-tray settings. After editing, restart the tray: choose "Close tray
-# only" in its menu, then start "Folding@home Tray" from the app menu.
+/// Where the tray keeps its files. Each is `None` when HOME is not set.
+#[derive(Debug, Clone, Default)]
+pub struct Paths {
+    /// ~/.config/fah-tray/config.toml
+    pub config_file: Option<PathBuf>,
+    /// ~/.local/state/fah-tray: the pause file and the debug log.
+    pub state_dir: Option<PathBuf>,
+    /// ~/.config/autostart/fah-tray.desktop. A file there with the same name
+    /// as the package's /etc/xdg/autostart/fah-tray.desktop replaces it, so
+    /// one with `Hidden=true` turns starting at login off (desktop.rs).
+    pub autostart_file: Option<PathBuf>,
+}
 
-# Pause folding while another program uses the NVIDIA GPU, and fold again
-# once it is done. Only undoes pauses that fah-tray made itself.
-auto_pause = true
-
-# A program counts as using the GPU when it keeps the GPU busier than this
-# (percent, 0-100) for at least sustain_seconds.
-gpu_threshold_percent = 10
-sustain_seconds = 10
-
-# Seconds to wait after the GPU is free before folding again.
-resume_delay_seconds = 30
-
-# Process names that never trigger a pause, as shown by
-#   ps -o comm= -p <pid>
-# (at most 15 characters). A name ending in "*" matches every name that
-# starts with the rest, e.g. "obs*". The folding cores (FahCore_*) and the
-# desktop (kwin_wayland, kwin_x11, Xwayland, Xorg, plasmashell) are always
-# ignored.
-ignore = []
-
-# Write what auto-pause sees and does (programs above the threshold, the
-# countdown, pauses and resumes) to ~/.local/state/fah-tray/debug.log, to
-# find out why it paused or did not resume. Read it with
-#   tail -n 50 ~/.local/state/fah-tray/debug.log
-debug = false
-"#;
+impl Paths {
+    /// The usual places, honouring $XDG_CONFIG_HOME and $XDG_STATE_HOME.
+    pub fn for_this_user() -> Paths {
+        let config = base_dir("XDG_CONFIG_HOME", ".config");
+        Paths {
+            config_file: config.clone().map(|dir| dir.join("fah-tray/config.toml")),
+            state_dir: base_dir("XDG_STATE_HOME", ".local/state").map(|dir| dir.join("fah-tray")),
+            autostart_file: config.map(|dir| dir.join("autostart/fah-tray.desktop")),
+        }
+    }
+}
 
 /// Reads the config file, creating it with the defaults if it does not exist
 /// yet. Never fails: on any problem it uses the defaults, so the tray always
 /// starts, and also returns a short description of the problem for the
 /// tooltip (the tray usually starts at login, where nobody sees what it
 /// prints).
-pub fn load() -> (Config, Option<String>) {
-    let Some(path) = config_path() else {
+pub fn load(path: Option<&Path>) -> (Config, Option<String>) {
+    let Some(path) = path else {
         eprintln!("fah-tray: HOME is not set, using default settings");
         return (Config::default(), None);
     };
 
-    match fs::read_to_string(&path) {
+    match fs::read_to_string(path) {
         Ok(text) => match parse(&text) {
             Ok(config) => (config, None),
             Err(error) => {
@@ -96,16 +99,24 @@ pub fn load() -> (Config, Option<String>) {
         },
         Err(_) => {
             // First run (or unreadable file): write the defaults.
-            let written = path
-                .parent()
-                .map_or(Ok(()), fs::create_dir_all)
-                .and_then(|()| fs::write(&path, DEFAULT_FILE));
-            if let Err(error) = written {
+            if let Err(error) = save(&Config::default(), path) {
                 eprintln!("fah-tray: could not create {}: {error}", path.display());
             }
             (Config::default(), None)
         }
     }
+}
+
+/// Writes `config` to the file at `path`, with every setting explained
+/// (settings::file_text). Like the pause file, it writes a temporary file
+/// first and renames it, so a crash never leaves half a file behind.
+pub fn save(config: &Config, path: &Path) -> io::Result<()> {
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    let temporary = path.with_extension("toml.tmp");
+    fs::write(&temporary, settings::file_text(config))?;
+    fs::rename(&temporary, path)
 }
 
 /// Boils a TOML error message down to one line: "line 3: invalid type:
@@ -130,23 +141,29 @@ pub fn parse(text: &str) -> Result<Config, String> {
     toml::from_str(text).map_err(|error| error.to_string())
 }
 
-/// ~/.local/state/fah-tray, honouring $XDG_STATE_HOME: where the tray keeps
-/// files that are not settings (pause_file.rs). `None` if HOME is not set.
-pub fn state_dir() -> Option<PathBuf> {
-    let base = match std::env::var_os("XDG_STATE_HOME") {
-        Some(dir) if !dir.is_empty() => PathBuf::from(dir),
-        _ => PathBuf::from(std::env::var_os("HOME")?).join(".local/state"),
-    };
-    Some(base.join("fah-tray"))
+/// The directory named by the environment variable `variable` (e.g.
+/// $XDG_CONFIG_HOME), or `under_home` inside the home directory if it is
+/// not set. `None` if HOME is not set either.
+fn base_dir(variable: &str, under_home: &str) -> Option<PathBuf> {
+    choose_dir(
+        std::env::var_os(variable),
+        std::env::var_os("HOME"),
+        under_home,
+    )
 }
 
-/// ~/.config/fah-tray/config.toml, honouring $XDG_CONFIG_HOME.
-fn config_path() -> Option<PathBuf> {
-    let base = match std::env::var_os("XDG_CONFIG_HOME") {
-        Some(dir) if !dir.is_empty() => PathBuf::from(dir),
-        _ => PathBuf::from(std::env::var_os("HOME")?).join(".config"),
-    };
-    Some(base.join("fah-tray").join("config.toml"))
+/// `base_dir` without reading the environment, so it can be tested. The
+/// XDG Base Directory rules say to ignore a relative path in these
+/// variables: it would depend on the folder the tray was started from.
+fn choose_dir(
+    value: Option<OsString>,
+    home: Option<OsString>,
+    under_home: &str,
+) -> Option<PathBuf> {
+    match value {
+        Some(dir) if Path::new(&dir).is_absolute() => Some(PathBuf::from(dir)),
+        _ => Some(PathBuf::from(home?).join(under_home)),
+    }
 }
 
 #[cfg(test)]
@@ -154,8 +171,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_file_matches_defaults() {
-        assert_eq!(parse(DEFAULT_FILE), Ok(Config::default()));
+    fn xdg_directories() {
+        let home = || Some(OsString::from("/home/someone"));
+        let dir = |text: &str| Some(OsString::from(text));
+        assert_eq!(
+            choose_dir(dir("/data/config"), home(), ".config"),
+            Some(PathBuf::from("/data/config"))
+        );
+        // Not set, empty or relative: the usual place in the home directory.
+        for value in [None, dir(""), dir("config"), dir("./config")] {
+            assert_eq!(
+                choose_dir(value, home(), ".config"),
+                Some(PathBuf::from("/home/someone/.config"))
+            );
+        }
+        assert_eq!(choose_dir(None, None, ".config"), None);
     }
 
     #[test]
@@ -163,8 +193,49 @@ mod tests {
         let config = parse("resume_delay_seconds = 60\nignore = [\"obs*\"]").unwrap();
         assert_eq!(config.resume_delay_seconds, 60);
         assert_eq!(config.ignore, vec!["obs*".to_string()]);
+        assert_eq!(config.gpu_threshold_percent, 8);
+        assert!(config.auto_pause && config.notifications);
+    }
+
+    #[test]
+    fn a_file_from_an_older_version_still_reads() {
+        // 0.1.x files have no "notifications" line and an older header.
+        let old = "# fah-tray settings. After editing, restart the tray\n\
+                   auto_pause = true\ngpu_threshold_percent = 10\nsustain_seconds = 10\n\
+                   resume_delay_seconds = 30\nignore = []\ndebug = false\n";
+        let config = parse(old).unwrap();
         assert_eq!(config.gpu_threshold_percent, 10);
-        assert!(config.auto_pause);
+        assert!(config.notifications);
+    }
+
+    #[test]
+    fn saving_and_first_run() {
+        let dir = std::env::temp_dir().join(format!("fah-tray-config-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("fah-tray/config.toml");
+
+        // First run: the file is created with the defaults.
+        assert_eq!(load(Some(&path)), (Config::default(), None));
+        assert_eq!(
+            parse(&fs::read_to_string(&path).unwrap()),
+            Ok(Config::default())
+        );
+
+        // Saved values come back, and no temporary file is left over.
+        let config = Config {
+            ignore: vec!["obs*".to_string()],
+            ..Config::default()
+        };
+        save(&config, &path).unwrap();
+        assert_eq!(load(Some(&path)), (config, None));
+        assert!(!path.with_extension("toml.tmp").exists());
+
+        // A mistake: defaults, and what is wrong.
+        fs::write(&path, "gpu_threshold_percent = 8.5\n").unwrap();
+        let (config, problem) = load(Some(&path));
+        assert_eq!(config, Config::default());
+        assert!(problem.unwrap().starts_with("line 1: invalid type"));
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

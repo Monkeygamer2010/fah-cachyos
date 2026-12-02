@@ -55,7 +55,7 @@ cannot change unless declared `let mut`.
 [Variables and
 Mutability](https://doc.rust-lang.org/book/ch03-01-variables-and-mutability.html)
 
-**Tuples.** `let (config, config_problem) = config::load();` takes apart a
+**Tuples.** `let (config, config_problem) = config::load(...);` takes apart a
 *tuple*: `load()` returns two values at once, the settings and what was
 wrong with the file (if anything), and this line names both.
 [The Tuple Type](https://doc.rust-lang.org/book/ch03-02-data-types.html#the-tuple-type)
@@ -98,7 +98,7 @@ to compile if one is forgotten. [match](https://doc.rust-lang.org/book/ch06-02-m
 waits for the next event, but at most one second. The `match` turns its
 three possible results into an event: a real one, `Event::Tick` when the
 second ran out with nothing happening (so time-based checks still run, see
-section 10), or leaving the loop if the channel closed (it never does here,
+section 11), or leaving the loop if the channel closed (it never does here,
 because `app` keeps a sender). Each event goes to `app.handle(event)`, and
 the new `view` goes to the tray with `handle.update(|tray| tray.view =
 view)`, but only if it differs from the one shown (`shown`), so Plasma is
@@ -127,6 +127,13 @@ program models "one of these things happened".
 `Debug` (printable with `{:?}`), `Clone`, `Copy` (copied instead of moved,
 fine for small values), `PartialEq` (comparable with `==`). Derive is
 written with a macro, but you only need to know what each name gives you.
+
+**`Copy` or only `Clone`.** `ServiceAction` is `Copy`: it holds nothing but
+its variant, so copying it is free and automatic. `MenuAction` is only
+`Clone`: some of its variants carry a settings `Change`, which can hold a
+`String` (a program name), and a `String` owns memory, so copying it must
+be asked for with `.clone()`. Rust never copies something that owns memory
+behind your back.
 
 ## 3. `src/client.rs`: talking to the Folding@home client
 
@@ -335,7 +342,7 @@ each can be short.
 
 **Notes for the debug log.** `AutoPause` does not write files. It pushes
 sentences onto `notes`, and app.rs collects them with `take_notes()`, which
-uses `std::mem::take` (see section 10) to hand over the list and leave an
+uses `std::mem::take` (see section 11) to hand over the list and leave an
 empty one behind.
 
 ## 7. `src/config.rs`: the settings file
@@ -348,8 +355,16 @@ promises to have, like an interface. [Traits](https://doc.rust-lang.org/book/ch1
 from the file's text. `#[serde(default)]` uses `Config::default()` for missing
 settings.
 
-**Raw strings.** `r#"..."#` is a string in which `"` needs no escaping;
-`DEFAULT_FILE` uses one.
+**Building a file as text.** The file's text is not written out by hand:
+`settings::file_text` builds it from the settings and their descriptions
+(section 8). `save()` writes it to a temporary file first and then renames
+that over the real file, like the pause file (section 9).
+
+**A struct of paths.** `Paths` holds where every file goes (settings file,
+state directory, autostart file), each an `Option<PathBuf>` because HOME
+might not be set. `Paths::for_this_user()` finds the real places; the tests
+build a `Paths` pointing into a temporary directory, so they never touch
+your own files.
 
 **Never failing.** `load()` returns a `Config` and an `Option<String>`, not a
 `Result`. On a problem the defaults are used, because a tray icon that
@@ -357,11 +372,48 @@ refuses to start over a typo is worse than one that starts with defaults.
 The `Option` carries a one-line description of the mistake
 (`short_problem`) for the tooltip.
 
-**Two `match` arms with conditions.** In `config_path` and `state_dir`,
-`Some(dir) if !dir.is_empty() => ...` uses an environment variable only if
-it is set *and* not empty; the `_` arm covers everything else.
+**Testable without changing the environment.** `base_dir` reads
+environment variables such as `$XDG_CONFIG_HOME`; `choose_dir` does the
+deciding and gets the values as arguments. Its test can then try every case
+(set, empty, a relative path, not set) without changing the real
+environment, which other tests running at the same time also read. In it,
+`Some(dir) if Path::new(&dir).is_absolute() => ...` uses the variable only
+if it holds an absolute path; the `_` arm covers everything else.
 
-## 8. `src/pause_file.rs`: remembering a pause
+## 8. `src/settings.rs`: one place for every setting
+
+The Settings menu, the dialogs, the comments in the settings file and the
+README all describe the same settings. If each had its own copy of the
+words, they would soon disagree. So each setting's name, one-sentence
+description, menu choices and allowed range live here, once.
+
+**Enums with methods.** `Number` (GPU threshold, Pause after, Resume after)
+and `Switch` (the on/off settings) are enums without data. Their methods
+answer questions with a `match`: `number.name()`, `number.description()`,
+`number.range()`. Adding a setting means adding a variant, and the compiler
+then points at every `match` that must handle it.
+
+**Getting and setting a field by name.** `number.get(&config)` and
+`number.set(&mut config, value)` pick the right field of `Config`, so the
+menu code can treat all three numbers the same way.
+
+**Checking input.** `Number::check` and `check_program_name` take what
+someone typed and return `Result<value, String>`: the value, or a sentence
+saying what is wrong, which the dialog shows. `text.trim().parse::<u64>()`
+turns text into a number (or fails), and `(min..=max).contains(&value)`
+checks the range. `..=` makes a range that includes its last number.
+
+**`Change`.** One enum describes every change the user can ask for
+(`Change::Number(Number::Threshold, 12)`, `Change::AddIgnored(name)`, …).
+The menu and the dialogs only *describe* a change and send it to the main
+loop; app.rs decides what it means. That is the same split as everywhere
+else in this program.
+
+**A test that reads the README.** `include_str!("../../README.md")` puts the
+README into the test program, and the test checks that every description
+appears in it word for word, so the documentation cannot fall behind.
+
+## 9. `src/pause_file.rs`: remembering a pause
 
 When the tray restarts, everything in memory is gone. This file is how
 auto-pause remembers a pause it made: `~/.local/state/fah-tray/pause.json`.
@@ -379,7 +431,7 @@ the old file or the new one, never half of one.
 `Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error)` passes
 on every other error, and `_ => Ok(())` covers the rest.
 
-## 9. `src/debuglog.rs`: an optional log
+## 10. `src/debuglog.rs`: an optional log
 
 **Appending to a file.** `OpenOptions::new().create(true).append(true)`
 opens the log for adding lines at the end, creating it if needed.
@@ -396,7 +448,7 @@ the formula needs. Its test checks a leap day and the year 2099.
 away. Normally Rust warns about that; `let _ =` says "I know, and I do not
 care": a log must never get in the tray's way.
 
-## 10. `src/app.rs`: what to do with each event
+## 11. `src/app.rs`: what to do with each event
 
 `App::handle_at` is one big `match` over `Event`. Each arm is short and calls
 a method for the details. Read `on_gpu` (ask auto-pause, then act),
@@ -405,6 +457,33 @@ a method for the details. Read `on_gpu` (ask auto-pause, then act),
 **Time as an argument, again.** `handle(event)` only calls
 `handle_at(event, Instant::now())`. The tests call `handle_at` with made-up
 times, so "ten seconds later" takes no time at all.
+
+**An enum for "not yet".** `GpuMonitor` has three states: `NoNvidiaGpu`,
+`NotStarted` and `Running(sender)`. Only `Running` carries the channel to
+the monitor thread, so code that wants to talk to the monitor must first
+check that it runs: `let GpuMonitor::Running(control) = &self.gpu else {
+return; }`. `start_gpu_monitor` moves from `NotStarted` to `Running`, which
+happens at start-up if auto-pause is on, or later when you turn it on in the
+Settings menu.
+
+**Applying a settings change.** `change_setting` makes a changed copy of the
+config, and `use_config` swaps it in with `std::mem::replace`, which puts
+the new value in a field and hands back the old one. Comparing old and new
+then says exactly what changed: auto-pause switched off (give back its pause
+with `resume`), switched on (create an `AutoPause`, start the monitor), new
+numbers (`AutoPause::set_settings`, which keeps a pause in progress), or the
+debug log switched. Finally `save_config` rewrites the file.
+
+**`if let` with a condition.** `if let Some((note, at)) = &self.note &&
+self.now.duration_since(*at) < NOTE_TIME { ... }` matches *and* checks a
+condition in one `if`; both must hold. (These "let chains" need Rust's 2024
+edition, which this project uses.)
+
+**Tests that record what happened.** `notify` and `ask` are plain function
+pointers, which cannot remember anything themselves. The tests' versions
+push into a `thread_local!` list instead: a variable that each test thread
+has its own copy of, so tests running at the same time do not see each
+other's notifications.
 
 **Function pointers.** The field `notify: fn(&str, &str, &str)` holds a
 *function*. Normally it is `desktop::notify`; the tests store a function that
@@ -422,9 +501,10 @@ event was:
 - `update_pause_file` builds what the pause file *should* hold and compares
   it with what it holds (`==` works because the structs derive
   `PartialEq`); only a difference is written or deleted;
-- `switch_gpu_readings` asks `should_read_gpu` and tells the GPU monitor when
-  the answer changes. It uses a match guard (`Some(auto_pause) if !wanted =>
-  ...`) to forget old readings only when switching off.
+- `switch_gpu_readings` asks `should_read_gpu` (never while auto-pause is
+  off) and tells the GPU monitor when the answer changes. It uses a match
+  guard (`Some(auto_pause) if !wanted => ...`) to forget old readings only
+  when switching off.
 
 Doing these after *every* event, instead of in each place that might need
 them, means none can be forgotten.
@@ -445,7 +525,7 @@ because of the battery, it leaves the file
 code that writes code at compile time. Use them like functions.
 [Macros](https://doc.rust-lang.org/book/ch20-05-macros.html)
 
-## 11. `src/tray.rs`: the icon and menu
+## 12. `src/tray.rs`: the icon and menu
 
 **Implementing someone else's trait.** The ksni crate defines a trait
 `ksni::Tray` with methods such as `icon_name`, `tool_tip` and `menu`.
@@ -457,8 +537,29 @@ MENU_ON_ACTIVATE: bool = true;` is a constant that is part of the trait.
 Box<dyn Fn(&mut FahTray)>`, a closure that ksni calls on a click. `Box` puts
 it on the heap, and `dyn Fn` means "some closure with this signature".
 [Box](https://doc.rust-lang.org/book/ch15-01-box.html). In `item()`, `move |tray: &mut
-FahTray| { ... }` copies `action` into the closure, so each item remembers
-its own action and sends it down the channel.
+FahTray| { ... }` moves `action` into the closure, so each item remembers
+its own action. Each click sends `action.clone()`: the closure must keep its
+own copy for the next click.
+
+**Menus made of menus.** The Settings menu uses three more of ksni's item
+types. A `SubMenu` holds a `Vec` of items, which can contain further
+submenus. A `CheckmarkItem` shows a tick (`checked`); clicking it sends the
+opposite of what it shows. A `RadioGroup` is a list of choices of which one
+is `selected`; its `select` closure gets the *position* of the clicked
+choice, so `number_menu` keeps the values in a `Vec` (moved into the
+closure) and looks the position up there. A `StandardItem` with `enabled:
+false` is a grey line of text that cannot be clicked: `text()` uses that
+for the descriptions.
+
+**Building a menu from small functions.** `settings_menu` calls
+`switch_menu`, `number_menu` and `ignore_menu` for the parts that look the
+same, each returning one `MenuItem`. The tests turn the finished menu back
+into indented lines of text (`tree`), so a whole menu can be compared with
+what it should look like.
+
+**Not waking the GPU for a menu.** "Add a program using the GPU now" is built
+from the last GPU reading that app.rs kept (`SettingsView::using_gpu`), never
+from a new one. Building a menu must not wake the laptop's GPU.
 
 **Where the async is.** Rust has a second way to do things at the same time:
 `async` functions and an "async runtime".
@@ -470,13 +571,30 @@ runtime (tokio) inside. All this program sees is a normal `handle` with
 normal methods. No `async` keyword appears anywhere in our code. The same is
 true of `tungstenite`: it is a plain, blocking WebSocket library.
 
-## 12. `src/desktop.rs`: running other programs
+## 13. `src/desktop.rs`: running other programs
 
 `std::process::Command::new("systemctl").arg("stop").arg(SERVICE).status()`
 runs a program and waits for it to finish. Waiting would freeze the main
 loop, for example while KDE's password dialog is open, so each command runs
 on a `thread::spawn`ed thread, and `systemctl` reports back through the event
 channel like everything else.
+
+**Dialogs.** `ask` runs `kdialog` the same way, on a thread of its own, and
+`.output()` collects what was typed. kdialog's exit status says whether the
+user pressed OK. `answer` loops: ask, check (settings.rs), and on a mistake
+show it with `kdialog --sorry` and ask again; Cancel ends it. A valid answer
+goes back to the main loop as `Event::Menu(MenuAction::Change(...))`, the
+same event a menu click sends. If kdialog is missing, `Command` fails with
+`ErrorKind::NotFound`, and a notification says so.
+
+**Pure functions for what can be tested.** `input_args` and `reset_args`
+only build the list of kdialog's arguments, and `check` only checks text.
+The tests call them directly; only the few lines that really start kdialog
+are left untested.
+
+**Starting at login.** `autostart_enabled` reads one small file and
+`set_autostart` writes or removes it. Their test does it all in a temporary
+directory.
 
 ## Running the tests
 
@@ -497,8 +615,9 @@ these options.
    Start in `state.rs`: add a field to `Unit`, fill it in `read_units`, and
    extend `fold_creates_a_running_cpu_unit_with_ppd`. Then show it in
    `app.rs` (`view`) and fix the test `tooltip_lines`.
-2. Make the poll interval a config setting. You will touch `config.rs`
-   (field, default, `DEFAULT_FILE`, test) and `gpu.rs` (`monitor` needs the
-   value: pass it in from `main.rs`).
+2. Make the poll interval a setting in the Settings menu (choices 1, 2, 5 s).
+   Add a `Number` variant in `settings.rs` and follow the compiler's errors
+   to every `match`; then add a field to `Config`, and pass the value to
+   `gpu.rs` (`monitor` needs it).
 3. Add a test to `autopause.rs` for a game whose GPU use drops below the
    threshold for one reading every 20 seconds. What should happen? Does it?

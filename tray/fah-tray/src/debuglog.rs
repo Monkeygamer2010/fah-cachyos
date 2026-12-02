@@ -3,7 +3,7 @@
 //! `debug = true`.
 //!
 //! It is written to `~/.local/state/fah-tray/debug.log` (see
-//! `config::state_dir`). Once it is bigger than MAX_SIZE it is renamed to
+//! `config::Paths`). Once it is bigger than MAX_SIZE it is renamed to
 //! `debug.log.old` (replacing the previous one) and a new log is started, so
 //! the two never take more than about 2 MB.
 //!

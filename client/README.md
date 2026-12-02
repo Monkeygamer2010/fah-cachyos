@@ -188,7 +188,9 @@ group.
   folding on battery: the client is stopped, and a marker
   `/run/fah-cachyos-client/stopped-on-battery` records that this package
   stopped it. If any group allows folding on battery, or the setting cannot be
-  read, nothing happens.
+  read, nothing happens. If the client does not answer at all within 60
+  seconds (busy starting, say), the check runs again 2 minutes later, until
+  it answers.
 - **You plug the charger back in:** if the marker is there, it is removed and
   the client is started again. A client you stopped yourself is never
   started.

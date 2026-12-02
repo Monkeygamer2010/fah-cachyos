@@ -6,11 +6,13 @@
 //! main.rs). Whenever it changes, ksni asks it again for the icon, tooltip
 //! and menu by calling the methods of the `ksni::Tray` trait below.
 
-use ksni::menu::{MenuItem, StandardItem};
+use ksni::menu::{CheckmarkItem, MenuItem, RadioGroup, RadioItem, StandardItem, SubMenu};
 use ksni::{ToolTip, Tray};
 use std::sync::mpsc::Sender;
 
+use crate::config::Config;
 use crate::event::{Event, MenuAction};
+use crate::settings::{self, Change, Number, Switch};
 use crate::state::Status;
 
 /// Everything the tray displays, prepared by the main loop (app.rs).
@@ -19,6 +21,26 @@ pub struct View {
     pub status: Status,
     /// Tooltip lines (state, progress, points per day, auto-pause).
     pub lines: Vec<String>,
+    /// What the Settings submenu shows.
+    pub settings: SettingsView,
+}
+
+/// What the Settings submenu shows, prepared by the main loop (app.rs).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct SettingsView {
+    /// The settings in use.
+    pub config: Config,
+    /// Why the auto-pause settings cannot be used here, e.g. "no NVIDIA GPU
+    /// found"; the other settings still work.
+    pub auto_pause_unavailable: Option<String>,
+    /// What is wrong with the settings file. Then the defaults are in use and
+    /// nothing can be changed until the file is fixed or reset.
+    pub file_problem: Option<String>,
+    /// The programs in the last GPU reading that are not ignored yet, with
+    /// how busy each kept the GPU, for "Add a program using the GPU now".
+    pub using_gpu: Vec<(String, u32)>,
+    /// The tray starts when you log in.
+    pub autostart: bool,
 }
 
 /// The value ksni owns. Menu clicks are sent to the main loop through
@@ -34,6 +56,7 @@ impl FahTray {
         let view = View {
             status: Status::NotRunning,
             lines: vec!["Connecting to the client...".to_string()],
+            settings: SettingsView::default(),
         };
         FahTray { view, events }
     }
@@ -54,13 +77,248 @@ pub fn icon_name(status: Status) -> &'static str {
 fn item(label: &str, action: MenuAction) -> MenuItem<FahTray> {
     StandardItem {
         label: label.to_string(),
-        // `move` gives the closure its own copy of `action`.
+        // `move` gives the closure its own `action`; each click sends a
+        // copy of it (`clone`), so it can be clicked again.
         activate: Box::new(move |tray: &mut FahTray| {
-            let _ = tray.events.send(Event::Menu(action));
+            let _ = tray.events.send(Event::Menu(action.clone()));
         }),
         ..Default::default()
     }
     .into()
+}
+
+/// A line of text in a menu that cannot be clicked (shown greyed out).
+fn text(label: &str) -> MenuItem<FahTray> {
+    StandardItem {
+        label: label.to_string(),
+        enabled: false,
+        ..Default::default()
+    }
+    .into()
+}
+
+/// A submenu. `enabled: false` greys it out so it cannot be opened.
+fn submenu(label: String, items: Vec<MenuItem<FahTray>>, enabled: bool) -> MenuItem<FahTray> {
+    SubMenu {
+        label,
+        enabled,
+        submenu: items,
+        ..Default::default()
+    }
+    .into()
+}
+
+/// Sends a settings change to the main loop (from a click in the menu).
+fn send_change(tray: &mut FahTray, change: Change) {
+    let _ = tray.events.send(Event::Menu(MenuAction::Change(change)));
+}
+
+/// The Settings submenu. Each setting gets a submenu titled with its name
+/// and value, starting with a one-sentence description (settings.rs).
+fn settings_menu(view: &SettingsView) -> MenuItem<FahTray> {
+    let config = &view.config;
+    // With a broken settings file nothing is changed until it is fixed.
+    let can_change = view.file_problem.is_none();
+    let auto_pause_problem = view.auto_pause_unavailable.as_deref();
+
+    let mut items = Vec::new();
+    if let Some(problem) = &view.file_problem {
+        items.push(text(
+            "The settings file has a mistake, so the defaults are in use:",
+        ));
+        items.push(text(problem));
+        items.push(item("Open settings file", MenuAction::OpenSettingsFile));
+        items.push(item("Reset to defaults…", MenuAction::AskReset));
+        items.push(MenuItem::Separator);
+    }
+
+    items.push(switch_menu(
+        Switch::AutoPause,
+        config.auto_pause,
+        can_change,
+        auto_pause_problem,
+        Vec::new(),
+    ));
+    for number in Number::ALL {
+        items.push(number_menu(
+            number,
+            number.get(config),
+            can_change,
+            auto_pause_problem,
+        ));
+    }
+    items.push(ignore_menu(view, can_change, auto_pause_problem));
+    items.push(MenuItem::Separator);
+
+    items.push(switch_menu(
+        Switch::Notifications,
+        config.notifications,
+        can_change,
+        None,
+        Vec::new(),
+    ));
+    let open_log = if config.debug {
+        vec![item("Open debug log", MenuAction::OpenDebugLog)]
+    } else {
+        Vec::new()
+    };
+    items.push(switch_menu(
+        Switch::Debug,
+        config.debug,
+        can_change,
+        None,
+        open_log,
+    ));
+    // Starting at login is not kept in the settings file, so it always works.
+    items.push(switch_menu(
+        Switch::Autostart,
+        view.autostart,
+        true,
+        None,
+        Vec::new(),
+    ));
+
+    if can_change {
+        items.push(MenuItem::Separator);
+        items.push(item("Open settings file", MenuAction::OpenSettingsFile));
+        items.push(item("Reset to defaults…", MenuAction::AskReset));
+    }
+    submenu("Settings".to_string(), items, true)
+}
+
+/// "Debug log: off" with the description and a checkbox (plus `extra`
+/// items), or the reason it is unavailable.
+fn switch_menu(
+    switch: Switch,
+    on: bool,
+    enabled: bool,
+    unavailable: Option<&str>,
+    extra: Vec<MenuItem<FahTray>>,
+) -> MenuItem<FahTray> {
+    let mut items = vec![text(switch.description()), MenuItem::Separator];
+    let label = match unavailable {
+        Some(reason) => {
+            items.push(text(&format!("Unavailable: {reason}")));
+            format!("{}: unavailable", switch.name())
+        }
+        None => {
+            items.push(
+                CheckmarkItem {
+                    label: switch.name().to_string(),
+                    checked: on,
+                    activate: Box::new(move |tray: &mut FahTray| {
+                        send_change(tray, Change::Switch(switch, !on))
+                    }),
+                    ..Default::default()
+                }
+                .into(),
+            );
+            items.extend(extra);
+            format!("{}: {}", switch.name(), if on { "on" } else { "off" })
+        }
+    };
+    submenu(label, items, enabled)
+}
+
+/// "GPU threshold: 8%" with the description, one radio button per choice
+/// and "Custom…", or the reason it is unavailable.
+fn number_menu(
+    number: Number,
+    value: u64,
+    enabled: bool,
+    unavailable: Option<&str>,
+) -> MenuItem<FahTray> {
+    let mut items = vec![text(number.description()), MenuItem::Separator];
+    if let Some(reason) = unavailable {
+        items.push(text(&format!("Unavailable: {reason}")));
+        return submenu(format!("{}: unavailable", number.name()), items, enabled);
+    }
+
+    // The menu's choices, plus the current value if it was typed in.
+    let mut values: Vec<u64> = number.choices().to_vec();
+    let mut labels: Vec<String> = values.iter().map(|v| number.show(*v)).collect();
+    if !values.contains(&value) {
+        values.push(value);
+        labels.push(format!("{} (custom)", number.show(value)));
+    }
+    let selected = values.iter().position(|v| *v == value).unwrap_or(0);
+    items.push(
+        RadioGroup {
+            selected,
+            // ksni says which button was clicked by its position in the list.
+            select: Box::new(move |tray: &mut FahTray, index: usize| {
+                if let Some(chosen) = values.get(index) {
+                    send_change(tray, Change::Number(number, *chosen));
+                }
+            }),
+            options: labels
+                .into_iter()
+                .map(|label| RadioItem {
+                    label,
+                    ..Default::default()
+                })
+                .collect(),
+        }
+        .into(),
+    );
+    items.push(MenuItem::Separator);
+    items.push(item("Custom…", MenuAction::AskNumber(number)));
+    let label = format!("{}: {}", number.name(), number.show(value));
+    submenu(label, items, enabled)
+}
+
+/// "Ignored programs: 2" with the list (click one to remove it), the
+/// programs in the last GPU reading and "Add by name…".
+fn ignore_menu(view: &SettingsView, enabled: bool, unavailable: Option<&str>) -> MenuItem<FahTray> {
+    let ignore = &view.config.ignore;
+    let mut items = vec![text(settings::IGNORE_DESCRIPTION), MenuItem::Separator];
+    if let Some(reason) = unavailable {
+        items.push(text(&format!("Unavailable: {reason}")));
+        return submenu(
+            format!("{}: unavailable", settings::IGNORE_NAME),
+            items,
+            enabled,
+        );
+    }
+
+    if ignore.is_empty() {
+        items.push(text("None yet"));
+    } else {
+        items.push(text("Click a name to remove it:"));
+        for name in ignore {
+            let remove = MenuAction::Change(Change::RemoveIgnored(name.clone()));
+            items.push(item(name, remove));
+        }
+    }
+    items.push(MenuItem::Separator);
+
+    // Only from the last reading: building a menu never wakes the GPU.
+    let mut programs = Vec::new();
+    for (name, percent) in &view.using_gpu {
+        let add = MenuAction::Change(Change::AddIgnored(name.clone()));
+        programs.push(item(&format!("{name} ({percent}%)"), add));
+    }
+    if programs.is_empty() {
+        programs.push(text("None in the last GPU reading"));
+        programs.push(text("(the GPU is read while a work unit folds on it)"));
+    }
+    items.push(submenu(
+        "Add a program using the GPU now".to_string(),
+        programs,
+        true,
+    ));
+    items.push(item("Add by name…", MenuAction::AskProgramName));
+
+    let count = if ignore.is_empty() {
+        "none".to_string()
+    } else {
+        ignore.len().to_string()
+    };
+    submenu(
+        format!("{}: {count}", settings::IGNORE_NAME),
+        items,
+        enabled,
+    )
 }
 
 /// Makes text safe to show in the tooltip, which Plasma reads as HTML.
@@ -122,6 +380,8 @@ impl Tray for FahTray {
             menu.push(item("Start folding", MenuAction::StartFolding));
         }
         menu.push(MenuItem::Separator);
+        // Works whether or not the client runs.
+        menu.push(settings_menu(&self.view.settings));
         menu.push(item("About", MenuAction::About));
         menu.push(MenuItem::Separator);
         if running {
@@ -137,15 +397,87 @@ mod tests {
     use super::*;
     use std::sync::mpsc;
 
-    /// The labels of a menu, with "---" for separators.
+    /// The labels of a menu, with "---" for separators and " >" after a
+    /// submenu.
     fn labels(menu: &[MenuItem<FahTray>]) -> Vec<String> {
         menu.iter()
             .map(|entry| match entry {
                 MenuItem::Standard(standard) => standard.label.clone(),
                 MenuItem::Separator => "---".to_string(),
+                MenuItem::SubMenu(sub) => format!("{} >", sub.label),
                 _ => "?".to_string(),
             })
             .collect()
+    }
+
+    /// The whole menu as indented lines: "~ " marks text that cannot be
+    /// clicked, "[x]" a ticked checkbox, "(•)" the chosen radio button.
+    fn tree(menu: &[MenuItem<FahTray>], depth: usize, lines: &mut Vec<String>) {
+        let indent = "  ".repeat(depth);
+        for entry in menu {
+            match entry {
+                MenuItem::Standard(item) => {
+                    let grey = if item.enabled { "" } else { "~ " };
+                    lines.push(format!("{indent}{grey}{}", item.label));
+                }
+                MenuItem::Separator => lines.push(format!("{indent}---")),
+                MenuItem::Checkmark(item) => {
+                    let tick = if item.checked { "x" } else { " " };
+                    lines.push(format!("{indent}[{tick}] {}", item.label));
+                }
+                MenuItem::SubMenu(sub) => {
+                    let grey = if sub.enabled { "" } else { "~ " };
+                    lines.push(format!("{indent}{grey}{} >", sub.label));
+                    tree(&sub.submenu, depth + 1, lines);
+                }
+                MenuItem::RadioGroup(group) => {
+                    for (index, option) in group.options.iter().enumerate() {
+                        let dot = if index == group.selected { "•" } else { " " };
+                        lines.push(format!("{indent}({dot}) {}", option.label));
+                    }
+                }
+            }
+        }
+    }
+
+    /// The Settings submenu of a tray showing `settings`, as lines.
+    fn settings_lines(settings: SettingsView) -> Vec<String> {
+        let (sender, _receiver) = mpsc::channel();
+        let mut tray = FahTray::new(sender);
+        tray.view.settings = settings;
+        let mut lines = Vec::new();
+        tree(&[settings_menu(&tray.view.settings)], 0, &mut lines);
+        lines
+    }
+
+    /// Settings as on a laptop: defaults, one ignored program, Steam in the
+    /// last GPU reading.
+    fn laptop() -> SettingsView {
+        SettingsView {
+            config: Config {
+                ignore: vec!["obs*".to_string()],
+                ..Config::default()
+            },
+            using_gpu: vec![("steam".to_string(), 12)],
+            autostart: true,
+            ..SettingsView::default()
+        }
+    }
+
+    /// Finds a submenu (at any depth) by the start of its label.
+    fn find<'a>(menu: &'a [MenuItem<FahTray>], label: &str) -> &'a [MenuItem<FahTray>] {
+        for entry in menu {
+            if let MenuItem::SubMenu(sub) = entry {
+                if sub.label.starts_with(label) {
+                    return &sub.submenu;
+                }
+                let inner = find(&sub.submenu, label);
+                if !inner.is_empty() {
+                    return inner;
+                }
+            }
+        }
+        &[]
     }
 
     #[test]
@@ -162,6 +494,7 @@ mod tests {
                 "Pause",
                 "Finish",
                 "---",
+                "Settings >",
                 "About",
                 "---",
                 "Quit and stop folding",
@@ -176,6 +509,7 @@ mod tests {
                 "---",
                 "Start folding",
                 "---",
+                "Settings >",
                 "About",
                 "---",
                 "Close tray only"
@@ -197,6 +531,173 @@ mod tests {
             receiver.try_recv(),
             Ok(Event::Menu(MenuAction::Fold))
         ));
+    }
+
+    #[test]
+    fn the_settings_menu() {
+        let lines = settings_lines(laptop());
+        // The settings themselves (the second level).
+        let top: Vec<&str> = lines
+            .iter()
+            .filter(|line| line.starts_with("  ") && !line.starts_with("    "))
+            .map(|line| line.trim())
+            .collect();
+        assert_eq!(
+            top,
+            [
+                "Auto-pause: on >",
+                "GPU threshold: 8% >",
+                "Pause after: 5 s >",
+                "Resume after: 30 s >",
+                "Ignored programs: 1 >",
+                "---",
+                "Pause/resume notifications: on >",
+                "Debug log: off >",
+                "Start the tray at login: on >",
+                "---",
+                "Open settings file",
+                "Reset to defaults…"
+            ]
+        );
+
+        // One number setting in full.
+        let start = lines
+            .iter()
+            .position(|l| l == "  GPU threshold: 8% >")
+            .unwrap();
+        assert_eq!(
+            lines[start + 1..start + 12],
+            [
+                "    ~ A program counts as using the GPU when it keeps the GPU busier than this.",
+                "    ---",
+                "    ( ) 3%",
+                "    ( ) 5%",
+                "    ( ) 6%",
+                "    (•) 8%",
+                "    ( ) 10%",
+                "    ( ) 15%",
+                "    ( ) 20%",
+                "    ---",
+                "    Custom…",
+            ]
+        );
+        let has = |line: &str| lines.iter().any(|l| l == line);
+        assert!(has("    [x] Auto-pause"));
+        assert!(has("    ( ) 2 min"));
+        assert!(has("    ~ Click a name to remove it:"));
+        assert!(has("    obs*"));
+        assert!(has("      steam (12%)"));
+        assert!(has("    Add by name…"));
+        assert!(has("    [ ] Debug log"));
+        assert!(!lines.iter().any(|l| l.contains("Open debug log")));
+    }
+
+    #[test]
+    fn custom_values_and_the_debug_log() {
+        let mut view = laptop();
+        view.config.gpu_threshold_percent = 12;
+        view.config.debug = true;
+        view.using_gpu.clear();
+        let lines = settings_lines(view);
+        let has = |line: &str| lines.iter().any(|l| l == line);
+        assert!(has("  GPU threshold: 12% >"));
+        assert!(has("    (•) 12% (custom)"));
+        assert!(has("    Open debug log"));
+        assert!(has("      ~ None in the last GPU reading"));
+    }
+
+    #[test]
+    fn without_an_nvidia_gpu() {
+        let mut view = laptop();
+        view.auto_pause_unavailable = Some("no NVIDIA GPU found".to_string());
+        let lines = settings_lines(view);
+        let has = |line: &str| lines.iter().any(|l| l == line);
+        for name in [
+            "Auto-pause",
+            "GPU threshold",
+            "Pause after",
+            "Resume after",
+            "Ignored programs",
+        ] {
+            assert!(has(&format!("  {name}: unavailable >")), "{name}");
+        }
+        assert!(has("    ~ Unavailable: no NVIDIA GPU found"));
+        // The rest still works.
+        assert!(has("  Pause/resume notifications: on >"));
+        assert!(has("    [x] Pause/resume notifications"));
+    }
+
+    #[test]
+    fn with_a_mistake_in_the_settings_file() {
+        let mut view = laptop();
+        view.file_problem = Some("line 2: invalid type".to_string());
+        let lines = settings_lines(view);
+        assert_eq!(
+            lines[..6],
+            [
+                "Settings >",
+                "  ~ The settings file has a mistake, so the defaults are in use:",
+                "  ~ line 2: invalid type",
+                "  Open settings file",
+                "  Reset to defaults…",
+                "  ---",
+            ]
+        );
+        assert!(lines.contains(&"  ~ GPU threshold: 8% >".to_string()));
+        assert!(lines.contains(&"  Start the tray at login: on >".to_string()));
+    }
+
+    #[test]
+    fn clicking_in_the_settings_menu() {
+        let (sender, receiver) = mpsc::channel();
+        let mut tray = FahTray::new(sender);
+        tray.view.settings = laptop();
+        let menu = [settings_menu(&tray.view.settings)];
+        let mut sent = Vec::new();
+
+        // The radio button "20%" (the 7th choice).
+        let MenuItem::RadioGroup(group) = &find(&menu, "GPU threshold")[2] else {
+            panic!("expected the choices")
+        };
+        (group.select)(&mut tray, 6);
+        sent.push(receiver.try_recv().unwrap());
+
+        // The Auto-pause checkbox, ticked now.
+        let MenuItem::Checkmark(checkbox) = &find(&menu, "Auto-pause")[2] else {
+            panic!("expected a checkbox")
+        };
+        (checkbox.activate)(&mut tray);
+        sent.push(receiver.try_recv().unwrap());
+
+        // "obs*" in the ignore list, and Steam from the GPU reading.
+        let ignore = find(&menu, "Ignored programs");
+        let MenuItem::Standard(obs) = &ignore[3] else {
+            panic!("expected obs*")
+        };
+        (obs.activate)(&mut tray);
+        sent.push(receiver.try_recv().unwrap());
+        let MenuItem::Standard(steam) = &find(&menu, "Add a program using")[0] else {
+            panic!("expected steam")
+        };
+        (steam.activate)(&mut tray);
+        sent.push(receiver.try_recv().unwrap());
+
+        let changes: Vec<Change> = sent
+            .into_iter()
+            .map(|event| match event {
+                Event::Menu(MenuAction::Change(change)) => change,
+                other => panic!("unexpected {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            changes,
+            [
+                Change::Number(Number::Threshold, 20),
+                Change::Switch(Switch::AutoPause, false),
+                Change::RemoveIgnored("obs*".to_string()),
+                Change::AddIgnored("steam".to_string()),
+            ]
+        );
     }
 
     #[test]

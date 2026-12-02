@@ -2,19 +2,21 @@
 //! the tray should show.
 
 use std::path::PathBuf;
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::{self, Sender};
+use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::autopause::{AutoPause, Decision, Holding, Settings, should_read_gpu};
+use crate::autopause::{self, AutoPause, Decision, Holding, Settings, should_read_gpu};
 use crate::client::{Command, FoldState};
-use crate::config::Config;
+use crate::config::{self, Config, Paths};
 use crate::debuglog::DebugLog;
-use crate::desktop;
+use crate::desktop::{self, Dialog};
 use crate::event::{Event, MenuAction, ServiceAction};
-use crate::gpu::GpuProcess;
+use crate::gpu::{self, GpuProcess};
 use crate::pause_file::{self, SavedGroup, SavedPause, SavedUnit};
+use crate::settings::{Change, Switch};
 use crate::state::{ClientState, Status, Summary};
-use crate::tray::View;
+use crate::tray::{SettingsView, View};
 
 /// Used when the client has not told us its web control address.
 const DEFAULT_WEB_URL: &str = "https://v8-5.foldingathome.org/";
@@ -28,6 +30,19 @@ const BATTERY_MARKER: &str = "/run/fah-cachyos-client/stopped-on-battery";
 const RESUME_RETRY: Duration = Duration::from_secs(10);
 /// ...and ask at most this many times in all.
 const RESUME_ATTEMPTS: u32 = 3;
+
+/// How long a note such as "Auto-pause turned off" stays in the tooltip.
+const NOTE_TIME: Duration = Duration::from_secs(60);
+
+/// The GPU monitor thread (gpu.rs), as the main loop sees it.
+pub enum GpuMonitor {
+    /// There is no NVIDIA GPU, so auto-pause cannot work.
+    NoNvidiaGpu,
+    /// There is one, but auto-pause has been off so far: no thread yet.
+    NotStarted,
+    /// Running; this switches its readings on and off.
+    Running(Sender<bool>),
+}
 
 /// Whether the main loop should keep going.
 #[derive(Debug, PartialEq, Eq)]
@@ -68,9 +83,10 @@ pub struct App {
     gpu_problem: Option<String>,
     /// What is wrong with the config file, if anything (config::load).
     config_problem: Option<String>,
-    /// Switches the GPU monitor's readings on and off (`None` when there is
-    /// no GPU monitor: auto-pause is off, or there is no NVIDIA GPU).
-    gpu_control: Option<Sender<bool>>,
+    /// The GPU monitor thread, started once auto-pause is on.
+    gpu: GpuMonitor,
+    /// The last GPU reading, for "Add a program using the GPU now".
+    last_reading: Vec<GpuProcess>,
     /// What we last told the GPU monitor.
     reading_gpu: bool,
     /// See BATTERY_MARKER; a field so tests can use another file.
@@ -95,6 +111,13 @@ pub struct App {
     now: Instant,
     /// Off unless the config says `debug = true`.
     log: DebugLog,
+    /// Where the tray keeps its files.
+    paths: Paths,
+    /// The tray starts at login (desktop::autostart_enabled).
+    autostart: bool,
+    /// A short note for the tooltip and when it was made, e.g. "Auto-pause
+    /// turned off: folding again". Shown for NOTE_TIME.
+    note: Option<(String, Instant)>,
     /// Commands for the WebSocket thread.
     commands: Sender<Command>,
     /// Handed to the systemctl threads so they can report back.
@@ -102,18 +125,21 @@ pub struct App {
     /// Shows a notification. A plain function stored in a field, so tests
     /// can swap in one that does nothing.
     notify: fn(&str, &str, &str),
+    /// Asks something in a dialog window (desktop::ask); swapped in tests
+    /// like `notify`.
+    ask: fn(Dialog, Sender<Event>),
 }
 
 impl App {
-    /// Sets up the main loop's state from the config. `gpu_control` talks to
-    /// the GPU monitor thread, if there is one (see main.rs). `state_dir` is
-    /// where the tray keeps its pause file (`None`: nowhere).
+    /// Sets up the main loop's state from the config. `gpu` says whether
+    /// there is an NVIDIA GPU to watch (see main.rs), and `paths` where the
+    /// tray keeps its files.
     pub fn new(
         config: Config,
         commands: Sender<Command>,
         events: Sender<Event>,
-        gpu_control: Option<Sender<bool>>,
-        state_dir: Option<PathBuf>,
+        gpu: GpuMonitor,
+        paths: Paths,
     ) -> App {
         let auto_pause = if config.auto_pause {
             Some(AutoPause::new(Settings::from_config(&config)))
@@ -122,12 +148,8 @@ impl App {
         };
         // Auto-pause is on but there is nothing to watch: say so once, in
         // the tooltip, and never look again.
-        let gpu_problem = if config.auto_pause && gpu_control.is_none() {
-            Some("no NVIDIA GPU found".to_string())
-        } else {
-            None
-        };
-        let log = DebugLog::new(state_dir.clone(), config.debug);
+        let gpu_problem = no_gpu_problem(&config, &gpu);
+        let log = DebugLog::new(paths.state_dir.clone(), config.debug);
         log.write(&format!(
             "fah-tray {} started; auto-pause: {}",
             env!("CARGO_PKG_VERSION"),
@@ -142,28 +164,53 @@ impl App {
                 ),
             }
         ));
-        App {
+        let autostart = paths
+            .autostart_file
+            .as_deref()
+            .is_some_and(desktop::autostart_enabled);
+        let mut app = App {
             config,
             connected: false,
             state: ClientState::new(),
             auto_pause,
             gpu_problem,
             config_problem: None,
-            gpu_control,
+            gpu,
+            last_reading: Vec::new(),
             reading_gpu: false,
             battery_marker: PathBuf::from(BATTERY_MARKER),
             paused_groups: Vec::new(),
             paused_at: 0,
             resuming: None,
             resume_failed: false,
-            pause_file: state_dir.map(|dir| dir.join("pause.json")),
+            pause_file: paths.state_dir.as_ref().map(|dir| dir.join("pause.json")),
             saved_pause: None,
             pause_file_checked: false,
             now: Instant::now(),
             log,
+            paths,
+            autostart,
+            note: None,
             commands,
             events,
             notify: desktop::notify,
+            ask: desktop::ask,
+        };
+        if app.config.auto_pause {
+            app.start_gpu_monitor();
+        }
+        app
+    }
+
+    /// Starts the GPU monitor thread, if there is an NVIDIA GPU and it is
+    /// not running yet. It stays idle until readings are switched on.
+    fn start_gpu_monitor(&mut self) {
+        if let GpuMonitor::NotStarted = self.gpu {
+            let (control, control_receiver) = mpsc::channel::<bool>();
+            let events = self.events.clone();
+            thread::spawn(move || gpu::monitor(events, control_receiver));
+            self.gpu = GpuMonitor::Running(control);
+            self.log.write("GPU monitor started");
         }
     }
 
@@ -332,7 +379,7 @@ impl App {
             })
             .collect();
         // Without a GPU monitor we could never see the GPU free again.
-        let can_watch = self.gpu_control.is_some();
+        let can_watch = matches!(self.gpu, GpuMonitor::Running(_));
         match self.auto_pause.as_mut() {
             Some(auto_pause) if !groups.is_empty() && can_watch => {
                 self.log.write(&format!(
@@ -491,11 +538,14 @@ impl App {
             .auto_pause
             .as_ref()
             .is_some_and(|auto_pause| auto_pause.holding_pause());
-        let wanted = should_read_gpu(self.summary().as_ref(), holding_pause);
+        // Never while auto-pause is off (it can be switched off in the
+        // Settings menu while the monitor runs).
+        let wanted =
+            self.auto_pause.is_some() && should_read_gpu(self.summary().as_ref(), holding_pause);
         if wanted == self.reading_gpu {
             return;
         }
-        let Some(control) = &self.gpu_control else {
+        let GpuMonitor::Running(control) = &self.gpu else {
             return;
         };
         // Fails only if the monitor thread has died; nothing to do then.
@@ -529,6 +579,7 @@ impl App {
         let processes = match reading {
             Ok(list) => {
                 self.gpu_problem = None;
+                self.last_reading = list.clone();
                 list
             }
             Err(problem) => {
@@ -553,7 +604,7 @@ impl App {
 
         match (decision, summary) {
             (Decision::Pause(programs), Some(summary)) => self.pause_for(&programs, &summary),
-            (Decision::Resume, _) => self.resume(),
+            (Decision::Resume, _) => self.resume("The GPU is free again."),
             _ => {}
         }
     }
@@ -588,12 +639,20 @@ impl App {
             programs.join(", "),
             self.config.resume_delay_seconds
         );
-        (self.notify)("Folding paused", &body, "fah-tray-paused");
+        self.notify_pause_or_resume("Folding paused", &body, "fah-tray-paused");
+    }
+
+    /// Shows a pause or resume notification, unless they are turned off in
+    /// the settings. (Errors always show; they call `notify` directly.)
+    fn notify_pause_or_resume(&self, title: &str, body: &str, icon: &str) {
+        if self.config.notifications {
+            (self.notify)(title, body, icon);
+        }
     }
 
     /// Folds again in exactly the groups auto-pause paused. check_resume
-    /// then makes sure the client does.
-    fn resume(&mut self) {
+    /// then makes sure the client does. `why` goes in the notification.
+    fn resume(&mut self, why: &str) {
         // `take` moves the list out and leaves an empty one behind.
         let mut groups = std::mem::take(&mut self.paused_groups);
         // Folding clears "finish" too, so a group set to Finish during our
@@ -617,11 +676,7 @@ impl App {
             sent_at: self.now,
             attempts: 1,
         });
-        (self.notify)(
-            "Folding resumed",
-            "The GPU is free again.",
-            "fah-tray-folding",
-        );
+        self.notify_pause_or_resume("Folding resumed", why, "fah-tray-folding");
     }
 
     /// Sends Fold to each group, then Finish to those set to finish.
@@ -678,8 +733,172 @@ impl App {
             }
             MenuAction::QuitAndStop => desktop::systemctl(ServiceAction::Stop, self.events.clone()),
             MenuAction::CloseTray => return Flow::Quit,
+            MenuAction::Change(change) => self.change_setting(change),
+            MenuAction::AskNumber(number) => {
+                let current = number.get(&self.config);
+                (self.ask)(Dialog::Number(number, current), self.events.clone());
+            }
+            MenuAction::AskProgramName => (self.ask)(Dialog::ProgramName, self.events.clone()),
+            MenuAction::AskReset => (self.ask)(Dialog::Reset, self.events.clone()),
+            MenuAction::OpenSettingsFile => {
+                if let Some(path) = &self.paths.config_file {
+                    desktop::open_url(&path.display().to_string());
+                }
+            }
+            MenuAction::OpenDebugLog => {
+                if let Some(dir) = &self.paths.state_dir {
+                    self.log.write("opening the debug log");
+                    desktop::open_url(&dir.join("debug.log").display().to_string());
+                }
+            }
         }
         Flow::Continue
+    }
+
+    // --- Settings ---------------------------------------------------------
+
+    /// A setting was changed in the Settings menu (or a dialog): use it now
+    /// and save it.
+    fn change_setting(&mut self, change: Change) {
+        // With a broken settings file, saving would throw away what is in
+        // it. Only "Reset to defaults" may replace it (the menu greys out
+        // everything else, so this is just a safety net).
+        if self.config_problem.is_some() && change != Change::ResetToDefaults {
+            self.log
+                .write("not changed: the settings file has a mistake; fix or reset it first");
+            return;
+        }
+        let mut config = self.config.clone();
+        match change {
+            Change::Switch(Switch::Autostart, on) => return self.set_autostart(on),
+            Change::Switch(switch, on) => switch.set(&mut config, on),
+            Change::Number(number, value) => number.set(&mut config, value),
+            Change::AddIgnored(name) => {
+                if !config.ignore.contains(&name) {
+                    config.ignore.push(name);
+                }
+            }
+            Change::RemoveIgnored(name) => config.ignore.retain(|ignored| *ignored != name),
+            Change::ResetToDefaults => {
+                config = Config::default();
+                self.config_problem = None;
+            }
+        }
+        self.use_config(config);
+        self.save_config();
+    }
+
+    /// Starts using `config`. Only what changed takes effect, and a pause
+    /// that auto-pause holds goes on under the new settings, unless
+    /// auto-pause was switched off.
+    fn use_config(&mut self, config: Config) {
+        // `replace` puts the new config in and hands back the old one.
+        let old = std::mem::replace(&mut self.config, config);
+        let new_settings = Settings::from_config(&self.config);
+
+        if old.auto_pause && !self.config.auto_pause {
+            // Off: give back a pause it holds right away, then stop.
+            let holding = self
+                .auto_pause
+                .as_ref()
+                .is_some_and(AutoPause::holding_pause);
+            if holding {
+                self.resume("Auto-pause was turned off.");
+                self.note = Some(("Auto-pause turned off: folding again".to_string(), self.now));
+            }
+            self.auto_pause = None;
+            self.log.write("auto-pause turned off");
+        } else if !old.auto_pause && self.config.auto_pause {
+            // On: start watching, starting the GPU monitor if it never ran.
+            self.auto_pause = Some(AutoPause::new(new_settings.clone()));
+            self.start_gpu_monitor();
+            self.note = None;
+            self.log.write("auto-pause turned on");
+        } else if let Some(auto_pause) = self.auto_pause.as_mut()
+            && Settings::from_config(&old) != new_settings
+        {
+            // Still on, with new numbers or ignore list.
+            auto_pause.set_settings(new_settings);
+        }
+        self.gpu_problem = match no_gpu_problem(&self.config, &self.gpu) {
+            Some(problem) => Some(problem),
+            // A problem reading the GPU no longer matters once it is off.
+            None if !self.config.auto_pause => None,
+            None => self.gpu_problem.take(),
+        };
+
+        if old.debug != self.config.debug {
+            self.log = DebugLog::new(self.paths.state_dir.clone(), self.config.debug);
+            self.log.write("debug log turned on");
+        }
+    }
+
+    /// Writes the settings file. A failure is shown as a notification.
+    fn save_config(&mut self) {
+        let Some(path) = &self.paths.config_file else {
+            return;
+        };
+        match config::save(&self.config, path) {
+            Ok(()) => self.log.write("settings saved"),
+            Err(error) => {
+                self.log
+                    .write(&format!("cannot save the settings: {error}"));
+                (self.notify)(
+                    "Settings not saved",
+                    &format!("{}: {error}", path.display()),
+                    "fah-tray-error",
+                );
+            }
+        }
+    }
+
+    /// Turns starting at login on or off (desktop::set_autostart).
+    fn set_autostart(&mut self, on: bool) {
+        let Some(path) = &self.paths.autostart_file else {
+            return;
+        };
+        if let Err(error) = desktop::set_autostart(path, on) {
+            (self.notify)(
+                "Start at login not changed",
+                &format!("{}: {error}", path.display()),
+                "fah-tray-error",
+            );
+        }
+        self.autostart = desktop::autostart_enabled(path);
+        self.log.write(&format!(
+            "start at login: {}",
+            if self.autostart { "on" } else { "off" }
+        ));
+    }
+
+    /// What the Settings submenu shows.
+    fn settings_view(&self) -> SettingsView {
+        // The programs in the last reading that auto-pause does not ignore
+        // yet, busiest first, each name once.
+        let mut using_gpu: Vec<(String, u32)> = Vec::new();
+        for process in &self.last_reading {
+            if autopause::is_ignored(&process.name, &self.config.ignore) {
+                continue;
+            }
+            match using_gpu.iter_mut().find(|(name, _)| *name == process.name) {
+                Some((_, percent)) => *percent = (*percent).max(process.percent),
+                None => using_gpu.push((process.name.clone(), process.percent)),
+            }
+        }
+        // `Reverse` sorts from the biggest percentage down.
+        using_gpu.sort_by_key(|(_, percent)| std::cmp::Reverse(*percent));
+
+        let auto_pause_unavailable = match self.gpu {
+            GpuMonitor::NoNvidiaGpu => Some("no NVIDIA GPU found".to_string()),
+            _ => None,
+        };
+        SettingsView {
+            config: self.config.clone(),
+            auto_pause_unavailable,
+            file_problem: self.config_problem.clone(),
+            using_gpu,
+            autostart: self.autostart,
+        }
     }
 
     /// systemctl finished. A successful stop ends the tray; failures (often
@@ -734,10 +953,16 @@ impl App {
     /// What the tray should show right now.
     pub fn view(&self) -> View {
         let mut view = self.client_view();
+        if let Some((note, at)) = &self.note
+            && self.now.duration_since(*at) < NOTE_TIME
+        {
+            view.lines.push(note.clone());
+        }
         if let Some(problem) = &self.config_problem {
             view.lines
                 .push(format!("Settings not used, defaults instead ({problem})"));
         }
+        view.settings = self.settings_view();
         view
     }
 
@@ -756,6 +981,7 @@ impl App {
             return View {
                 status: Status::NotRunning,
                 lines,
+                settings: SettingsView::default(),
             };
         };
 
@@ -808,6 +1034,7 @@ impl App {
         View {
             status: summary.status,
             lines,
+            settings: SettingsView::default(),
         }
     }
 }
@@ -826,6 +1053,14 @@ fn group_name(name: &str) -> String {
 fn names_of<'a>(names: impl Iterator<Item = &'a String>) -> String {
     let names: Vec<String> = names.map(|name| group_name(name)).collect();
     names.join(", ")
+}
+
+/// "no NVIDIA GPU found" while auto-pause is on but has no GPU to watch.
+fn no_gpu_problem(config: &Config, gpu: &GpuMonitor) -> Option<String> {
+    match gpu {
+        GpuMonitor::NoNvidiaGpu if config.auto_pause => Some("no NVIDIA GPU found".to_string()),
+        _ => None,
+    }
 }
 
 /// The work units of one group as the pause file stores them, sorted by
@@ -886,6 +1121,7 @@ fn with_commas(number: u64) -> String {
 mod tests {
     use super::*;
     use crate::pause_file::{SavedGroup, SavedUnit};
+    use crate::settings::Number;
     use serde_json::json;
     use std::path::Path;
     use std::sync::mpsc::{self, Receiver};
@@ -895,6 +1131,9 @@ mod tests {
 
     /// A notification function that shows nothing.
     fn no_notification(_title: &str, _body: &str, _icon: &str) {}
+
+    /// A dialog function that shows nothing.
+    fn no_dialog(_dialog: Dialog, _events: Sender<Event>) {}
 
     /// An App connected to a client in the state the recording reaches after
     /// `steps` steps, with auto-pause acting on the first reading (sustain
@@ -948,12 +1187,22 @@ mod tests {
         config: Config,
         state_dir: Option<&Path>,
     ) -> (App, Receiver<Command>, Receiver<bool>) {
+        let paths = Paths {
+            state_dir: state_dir.map(Path::to_path_buf),
+            ..Paths::default()
+        };
+        new_app_with(config, paths)
+    }
+
+    /// Like `new_app`, keeping every file where `paths` says.
+    fn new_app_with(config: Config, paths: Paths) -> (App, Receiver<Command>, Receiver<bool>) {
         let (commands, command_receiver) = mpsc::channel();
         let (events, _event_receiver) = mpsc::channel();
         let (gpu_control, gpu_control_receiver) = mpsc::channel();
-        let state_dir = state_dir.map(Path::to_path_buf);
-        let mut app = App::new(config, commands, events, Some(gpu_control), state_dir);
+        let gpu = GpuMonitor::Running(gpu_control);
+        let mut app = App::new(config, commands, events, gpu, paths);
         app.notify = no_notification;
+        app.ask = no_dialog;
         (app, command_receiver, gpu_control_receiver)
     }
 
@@ -1262,7 +1511,8 @@ mod tests {
     fn no_nvidia_gpu_switches_auto_pause_off() {
         let (commands, _command_receiver) = mpsc::channel();
         let (events, _event_receiver) = mpsc::channel();
-        let mut app = App::new(Config::default(), commands, events, None, None);
+        let gpu = GpuMonitor::NoNvidiaGpu;
+        let mut app = App::new(Config::default(), commands, events, gpu, Paths::default());
         app.handle(Event::ClientConnected);
         let recording: serde_json::Value = serde_json::from_str(RECORDING).unwrap();
         app.handle(Event::ClientMessage(recording["initial"].clone()));
@@ -1279,7 +1529,8 @@ mod tests {
         };
         let (commands, _command_receiver) = mpsc::channel();
         let (events, _event_receiver) = mpsc::channel();
-        let mut app = App::new(config, commands, events, None, None);
+        let gpu = GpuMonitor::NoNvidiaGpu;
+        let mut app = App::new(config, commands, events, gpu, Paths::default());
         app.handle(Event::ClientConnected);
         app.handle(Event::ClientMessage(recording["initial"].clone()));
         assert_eq!(app.view().lines, vec!["Paused"]);
@@ -1485,7 +1736,7 @@ mod tests {
             app.handle(gpu(&[("steam", 50)]));
             pause_takes_effect(&mut app);
             assert!(saved_in(&dir).is_some());
-            app.handle(Event::Menu(action));
+            app.handle(Event::Menu(action.clone()));
             assert_eq!(saved_in(&dir), None, "{action:?}");
         }
     }
@@ -1644,6 +1895,7 @@ mod tests {
         let dir = TempDir::new("debug");
         let config = Config {
             debug: true,
+            gpu_threshold_percent: 10,
             sustain_seconds: 4,
             resume_delay_seconds: 6,
             ..Config::default()
@@ -1704,6 +1956,299 @@ mod tests {
                 "Settings not used, defaults instead (line 2: invalid type)"
             ]
         );
+    }
+
+    // --- The Settings menu ---------------------------------------------------
+
+    /// Every file in `dir`: the settings file, the state directory (pause
+    /// file, debug log) and the autostart file.
+    fn paths_in(dir: &TempDir) -> Paths {
+        Paths {
+            config_file: Some(dir.0.join("config/fah-tray/config.toml")),
+            state_dir: Some(dir.0.join("state")),
+            autostart_file: Some(dir.0.join("config/autostart/fah-tray.desktop")),
+        }
+    }
+
+    /// An App folding on the NVIDIA GPU, keeping its files in `dir`.
+    fn app_with_files(config: Config, dir: &TempDir) -> (App, Receiver<Command>, Receiver<bool>) {
+        let (mut app, commands, control) = new_app_with(config, paths_in(dir));
+        let recording: serde_json::Value = serde_json::from_str(RECORDING).unwrap();
+        connect(&mut app, recording["initial"].clone());
+        for message in recording["steps"][0]["received"].as_array().unwrap() {
+            app.handle(Event::ClientMessage(message.clone()));
+        }
+        move_unit_to_nvidia(&mut app);
+        app.handle(gpu(&[])); // the user just folded: one free reading first
+        (app, commands, control)
+    }
+
+    /// A settings change, as the menu or a dialog sends it.
+    fn setting(change: Change) -> Event {
+        Event::Menu(MenuAction::Change(change))
+    }
+
+    /// What the settings file in `dir` says now.
+    fn saved_config(dir: &TempDir) -> Config {
+        let text = std::fs::read_to_string(paths_in(dir).config_file.unwrap()).unwrap();
+        config::parse(&text).unwrap()
+    }
+
+    thread_local! {
+        /// The titles of the notifications shown by `record_notification`.
+        static SHOWN: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+        /// The dialogs asked by `record_dialog`.
+        static ASKED: std::cell::RefCell<Vec<Dialog>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    fn record_notification(title: &str, _body: &str, _icon: &str) {
+        SHOWN.with(|shown| shown.borrow_mut().push(title.to_string()));
+    }
+
+    fn record_dialog(dialog: Dialog, _events: Sender<Event>) {
+        ASKED.with(|asked| asked.borrow_mut().push(dialog));
+    }
+
+    /// The notifications shown since the last call.
+    fn shown() -> Vec<String> {
+        SHOWN.with(|shown| shown.take())
+    }
+
+    #[test]
+    fn a_new_threshold_applies_to_a_pause_in_progress_and_is_saved() {
+        let dir = TempDir::new("threshold");
+        let (mut app, commands, _control) = app_with_files(quick_config(), &dir);
+        app.handle(gpu(&[("steam", 50)]));
+        pause_takes_effect(&mut app);
+        assert_eq!(sent(&commands), vec![command(FoldState::Pause, "")]);
+
+        // 50% no longer counts at a 60% threshold: the pause ends.
+        app.handle(setting(Change::Number(Number::Threshold, 60)));
+        assert!(
+            app.view()
+                .lines
+                .iter()
+                .any(|l| l.starts_with("Auto-paused"))
+        );
+        app.handle(gpu(&[("steam", 50)]));
+        assert_eq!(sent(&commands), vec![command(FoldState::Fold, "")]);
+        assert_eq!(saved_config(&dir).gpu_threshold_percent, 60);
+        assert_eq!(app.view().settings.config.gpu_threshold_percent, 60);
+    }
+
+    #[test]
+    fn ignoring_the_program_that_holds_the_pause() {
+        let dir = TempDir::new("ignore");
+        let (mut app, commands, _control) = app_with_files(quick_config(), &dir);
+        app.handle(gpu(&[("steam", 50), ("vlc", 3)]));
+        pause_takes_effect(&mut app);
+        // "Add a program using the GPU now" lists the last reading.
+        assert_eq!(
+            app.view().settings.using_gpu,
+            vec![("steam".to_string(), 50), ("vlc".to_string(), 3)]
+        );
+        app.handle(setting(Change::AddIgnored("steam".to_string())));
+        assert_eq!(app.view().settings.using_gpu, vec![("vlc".to_string(), 3)]);
+        app.handle(gpu(&[("steam", 50)]));
+        assert_eq!(
+            sent(&commands),
+            vec![command(FoldState::Pause, ""), command(FoldState::Fold, "")]
+        );
+        assert_eq!(saved_config(&dir).ignore, vec!["steam"]);
+        app.handle(setting(Change::RemoveIgnored("steam".to_string())));
+        assert!(saved_config(&dir).ignore.is_empty());
+    }
+
+    #[test]
+    fn turning_auto_pause_off_folds_again_right_away() {
+        let dir = TempDir::new("off");
+        let t = Instant::now();
+        let (mut app, commands, control) = app_with_files(quick_config(), &dir);
+        app.handle_at(gpu(&[("steam", 50)]), t);
+        pause_takes_effect(&mut app);
+        let _ = sent(&commands);
+        let _ = control.try_iter().count();
+
+        app.handle_at(
+            setting(Change::Switch(Switch::AutoPause, false)),
+            t + secs(2),
+        );
+        assert_eq!(sent(&commands), vec![command(FoldState::Fold, "")]);
+        assert!(
+            app.view()
+                .lines
+                .contains(&"Auto-pause turned off: folding again".to_string())
+        );
+        assert_eq!(control.try_iter().collect::<Vec<_>>(), vec![false]);
+        assert!(!saved_config(&dir).auto_pause);
+
+        // The client folds on the NVIDIA GPU again: the GPU is left alone,
+        // and a reading still on its way changes nothing.
+        change(&mut app, json!(["groups", "", "config", "paused", false]));
+        change(&mut app, json!(["units", 0, "pause_reason", null]));
+        assert_eq!(control.try_iter().count(), 0);
+        app.handle_at(gpu(&[("steam", 90)]), t + secs(4));
+        assert!(sent(&commands).is_empty());
+        // The note goes away after a minute.
+        app.handle_at(Event::Tick, t + secs(70));
+        assert!(!app.view().lines.iter().any(|l| l.contains("turned off")));
+    }
+
+    #[test]
+    fn turning_auto_pause_on_starts_the_gpu_monitor() {
+        // Off at start: no GPU monitor thread yet.
+        let config = Config {
+            auto_pause: false,
+            ..quick_config()
+        };
+        let (commands, _command_receiver) = mpsc::channel();
+        let (events, event_receiver) = mpsc::channel();
+        let mut app = App::new(
+            config,
+            commands,
+            events,
+            GpuMonitor::NotStarted,
+            Paths::default(),
+        );
+        app.notify = no_notification;
+        let recording: serde_json::Value = serde_json::from_str(RECORDING).unwrap();
+        connect(&mut app, recording["initial"].clone());
+        for message in recording["steps"][0]["received"].as_array().unwrap() {
+            app.handle(Event::ClientMessage(message.clone()));
+        }
+        move_unit_to_nvidia(&mut app);
+        assert!(matches!(app.gpu, GpuMonitor::NotStarted));
+
+        app.handle(setting(Change::Switch(Switch::AutoPause, true)));
+        assert!(matches!(app.gpu, GpuMonitor::Running(_)));
+        // The real monitor now reads the GPU (on a machine without an NVIDIA
+        // GPU the reading is an error, but a reading all the same).
+        let reading = event_receiver.recv_timeout(Duration::from_secs(5));
+        assert!(matches!(reading, Ok(Event::Gpu(_))), "{reading:?}");
+    }
+
+    #[test]
+    fn notifications_off_silences_only_pause_and_resume() {
+        let t = Instant::now();
+        let (mut app, _commands, _control) = app_with_gpu_control(1);
+        app.notify = record_notification;
+        app.handle_at(gpu(&[("steam", 50)]), t);
+        pause_takes_effect(&mut app);
+        app.handle_at(gpu(&[]), t + secs(1));
+        assert_eq!(shown(), ["Folding paused", "Folding resumed"]);
+        change(&mut app, json!(["groups", "", "config", "paused", false]));
+
+        app.handle_at(
+            setting(Change::Switch(Switch::Notifications, false)),
+            t + secs(2),
+        );
+        app.handle_at(gpu(&[("steam", 50)]), t + secs(3));
+        pause_takes_effect(&mut app);
+        app.handle_at(gpu(&[]), t + secs(4));
+        assert!(shown().is_empty());
+        // The client never folds: the error still shows.
+        for second in 5..40 {
+            app.handle_at(Event::Tick, t + secs(second));
+        }
+        assert_eq!(shown(), ["Folding did not resume"]);
+    }
+
+    #[test]
+    fn debug_log_and_start_at_login_from_the_menu() {
+        let dir = TempDir::new("debug-autostart");
+        let (mut app, _commands, _control) = app_with_files(quick_config(), &dir);
+        let log = dir.0.join("state/debug.log");
+        assert!(!log.exists());
+        app.handle(setting(Change::Switch(Switch::Debug, true)));
+        assert!(
+            std::fs::read_to_string(&log)
+                .unwrap()
+                .contains("debug log turned on")
+        );
+        assert!(saved_config(&dir).debug);
+
+        assert!(app.view().settings.autostart);
+        app.handle(setting(Change::Switch(Switch::Autostart, false)));
+        assert!(!app.view().settings.autostart);
+        let autostart = paths_in(&dir).autostart_file.unwrap();
+        assert!(
+            std::fs::read_to_string(&autostart)
+                .unwrap()
+                .contains("Hidden=true")
+        );
+        app.handle(setting(Change::Switch(Switch::Autostart, true)));
+        assert!(app.view().settings.autostart);
+        assert!(!autostart.exists());
+    }
+
+    #[test]
+    fn a_broken_settings_file_is_only_replaced_by_reset() {
+        let dir = TempDir::new("reset");
+        let (mut app, _commands, _control) = app_with_files(quick_config(), &dir);
+        let file = paths_in(&dir).config_file.unwrap();
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, "gpu_threshold_percent = 8.5\n").unwrap();
+        app.set_config_problem(Some("line 1: invalid type".to_string()));
+        assert_eq!(
+            app.view().settings.file_problem,
+            Some("line 1: invalid type".to_string())
+        );
+
+        // Other changes would throw the file away: refused.
+        app.handle(setting(Change::Number(Number::Sustain, 10)));
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "gpu_threshold_percent = 8.5\n"
+        );
+        assert_eq!(app.view().settings.config.sustain_seconds, 0);
+
+        app.handle(setting(Change::ResetToDefaults));
+        assert_eq!(saved_config(&dir), Config::default());
+        assert_eq!(app.view().settings.config, Config::default());
+        assert_eq!(app.view().settings.file_problem, None);
+        assert!(
+            !app.view()
+                .lines
+                .iter()
+                .any(|l| l.starts_with("Settings not used"))
+        );
+    }
+
+    #[test]
+    fn dialogs_are_asked_with_the_current_value() {
+        let (mut app, _commands) = app_after(1);
+        app.ask = record_dialog;
+        app.handle(Event::Menu(MenuAction::AskNumber(Number::ResumeDelay)));
+        app.handle(Event::Menu(MenuAction::AskProgramName));
+        app.handle(Event::Menu(MenuAction::AskReset));
+        let asked = ASKED.with(|asked| asked.take());
+        assert_eq!(
+            asked,
+            [
+                Dialog::Number(Number::ResumeDelay, 0),
+                Dialog::ProgramName,
+                Dialog::Reset
+            ]
+        );
+    }
+
+    #[test]
+    fn the_settings_menu_works_without_a_client_or_a_gpu() {
+        let (commands, _command_receiver) = mpsc::channel();
+        let (events, _event_receiver) = mpsc::channel();
+        let gpu = GpuMonitor::NoNvidiaGpu;
+        let mut app = App::new(Config::default(), commands, events, gpu, Paths::default());
+        app.notify = no_notification;
+        app.handle(Event::ClientDisconnected);
+        let settings = app.view().settings;
+        assert_eq!(settings.config, Config::default());
+        assert_eq!(
+            settings.auto_pause_unavailable,
+            Some("no NVIDIA GPU found".to_string())
+        );
+        // Settings that do not need the GPU still change.
+        app.handle(setting(Change::Switch(Switch::Notifications, false)));
+        assert!(!app.view().settings.config.notifications);
     }
 
     #[test]

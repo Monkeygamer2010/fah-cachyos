@@ -29,6 +29,10 @@ MARKER = STATE_DIR + "/stopped-on-battery"
 # "ac" or "battery": the power source the last check acted on.
 LAST_POWER = STATE_DIR + "/power"
 SERVICE = "fah-client.service"
+# This script's own service, started again by a timer to retry (see check).
+BATTERY_SERVICE = "fah-client-battery.service"
+# How long to wait before looking again at a client that did not answer.
+RETRY_SECONDS = 120
 CLIENT_URL = "ws://127.0.0.1:7396/api/websocket"
 # How long to wait for a client that has just started to accept connections.
 CLIENT_WAIT_SECONDS = 60
@@ -86,14 +90,15 @@ def folding_allowed_on_battery(state):
     return any(answers)
 
 
-def decide(power, last_power, client_running, marker, allowed):
-    """What to do now: "stop", "start" or "nothing".
+def decide(power, last_power, client_running, marker, allowed, answered=True):
+    """What to do now: "stop", "start", "retry" or "nothing".
 
     power           "ac" or "battery", right now
     last_power      what the previous check acted on ("ac", "battery", None)
     client_running  fah-client.service is active
     marker          we stopped the client earlier because of the battery
     allowed         folding_allowed_on_battery() (True, False or None)
+    answered        the running client answered when asked for its settings
     """
     if power == "ac":
         # Only restart a client that we stopped; never one the user stopped.
@@ -102,15 +107,22 @@ def decide(power, last_power, client_running, marker, allowed):
     # client the user starts by hand on battery keeps running.
     if last_power == "battery" or not client_running:
         return "nothing"
+    if not answered:
+        # It did not answer in time (busy starting, say): look again later
+        # instead of giving up until the next time the charger is plugged.
+        return "retry"
     if allowed is False:
         return "stop"
     return "nothing"  # some group folds on battery, or the setting is unknown
 
 
-def power_to_remember(power, client_running):
+def power_to_remember(power, client_running, action="nothing"):
     """What to store as the last power state after a check, or None to leave
     it. On battery we only remember it once a running client has been looked
-    at; otherwise a client that starts later during boot would be skipped."""
+    at (and has answered); otherwise a client that starts later during boot,
+    or answers later, would be skipped."""
+    if action == "retry":
+        return None
     if power == "ac" or client_running:
         return power
     return None
@@ -182,6 +194,26 @@ def read_client_state():
             time.sleep(2)
 
 
+def retry_later():
+    """Starts this check again in RETRY_SECONDS, with a one-off systemd
+    timer for fah-client-battery.service. If one is already waiting, that
+    is fine: systemd-run then fails and nothing changes."""
+    result = subprocess.run(
+        [
+            "systemd-run",
+            f"--on-active={RETRY_SECONDS}",
+            # Remove the timer once it has fired, so the next retry can
+            # create it again.
+            "--timer-property=RemainAfterElapse=no",
+            f"--unit={BATTERY_SERVICE}",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode != 0:
+        print(f"no new retry timer: {result.stderr.strip()}")
+
+
 def current_power():
     """ "battery" or "ac", right now."""
     return "battery" if on_battery() else "ac"
@@ -200,11 +232,14 @@ def check():
         marker = os.path.exists(MARKER)
 
         allowed = None
+        answered = True
         if power == "battery" and last_power != "battery" and running:
-            allowed = folding_allowed_on_battery(read_client_state())
+            state = read_client_state()
+            answered = state is not None
+            allowed = folding_allowed_on_battery(state)
 
-        action = decide(power, last_power, running, marker, allowed)
-        remember = power_to_remember(power, running)
+        action = decide(power, last_power, running, marker, allowed, answered)
+        remember = power_to_remember(power, running, action)
         if remember:
             write_text(LAST_POWER, remember)
 
@@ -216,6 +251,9 @@ def check():
             print("back on AC power: starting fah-client again")
             remove(MARKER)
             systemctl("start", "--no-block", SERVICE)
+        elif action == "retry":
+            print(f"fah-client did not answer: checking again in {RETRY_SECONDS} s")
+            retry_later()
 
         if current_power() == power:
             return

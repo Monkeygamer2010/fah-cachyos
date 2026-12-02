@@ -29,6 +29,11 @@ const URL: &str = "ws://127.0.0.1:7396/api/websocket";
 const RETRY_DELAY: Duration = Duration::from_secs(1);
 /// How long one read may block, so queued commands are sent promptly.
 const READ_TIMEOUT: Duration = Duration::from_millis(200);
+/// How long the WebSocket handshake, or sending one command, may take. The
+/// client is on the same computer and answers at once; without a limit, a
+/// client that accepts the connection but never answers (hung, say) would
+/// block this thread for good, and the tray would never reconnect.
+const STALL_LIMIT: Duration = Duration::from_secs(5);
 /// The client sends at least a "ping" every 15 s; silence longer than this
 /// means the connection is dead even if the socket has not noticed.
 const SILENCE_LIMIT: Duration = Duration::from_secs(40);
@@ -124,6 +129,11 @@ fn connect() -> Result<WebSocket<TcpStream>, String> {
     let address: SocketAddr = ADDRESS.parse().map_err(|_| "bad address".to_string())?;
     let stream =
         TcpStream::connect_timeout(&address, Duration::from_secs(2)).map_err(|e| e.to_string())?;
+    // Limits for the handshake below; sends keep this write limit.
+    stream
+        .set_read_timeout(Some(STALL_LIMIT))
+        .and_then(|()| stream.set_write_timeout(Some(STALL_LIMIT)))
+        .map_err(|e| e.to_string())?;
 
     // Given just a URL, tungstenite sends only the five headers a WebSocket
     // handshake needs (Host, Connection, Upgrade, Sec-WebSocket-Version,
@@ -279,6 +289,20 @@ mod tests {
             parsed,
             serde_json::json!({"cmd": "state", "state": "finish", "group": "gpu"})
         );
+    }
+
+    #[test]
+    fn a_client_that_never_answers_does_not_block_forever() {
+        // Something listens on a port but never answers the handshake.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let stream = TcpStream::connect(address).unwrap();
+        stream.set_read_timeout(Some(STALL_LIMIT)).unwrap();
+        let start = Instant::now();
+        let result = tungstenite::client("ws://127.0.0.1/api/websocket", stream);
+        assert!(result.is_err());
+        assert!(start.elapsed() < STALL_LIMIT + Duration::from_secs(2));
+        drop(listener);
     }
 
     #[test]
