@@ -102,6 +102,11 @@ impl App {
 
     /// Handles one event. Returns `Flow::Quit` when the tray should exit.
     pub fn handle(&mut self, event: Event) -> Flow {
+        self.handle_at(event, Instant::now())
+    }
+
+    /// `handle` with the time passed in, so tests can pretend time passes.
+    pub fn handle_at(&mut self, event: Event, now: Instant) -> Flow {
         let flow = match event {
             Event::ClientConnected | Event::ClientDisconnected => {
                 self.connected = matches!(event, Event::ClientConnected);
@@ -116,7 +121,7 @@ impl App {
                 Flow::Continue
             }
             Event::Gpu(reading) => {
-                self.on_gpu(reading);
+                self.on_gpu(reading, now);
                 Flow::Continue
             }
             Event::Menu(action) => self.on_menu(action),
@@ -169,7 +174,7 @@ impl App {
     }
 
     /// A new GPU reading: let auto-pause decide, then act on its decision.
-    fn on_gpu(&mut self, reading: Result<Vec<GpuProcess>, String>) {
+    fn on_gpu(&mut self, reading: Result<Vec<GpuProcess>, String>, now: Instant) {
         let processes = match reading {
             Ok(list) => {
                 self.gpu_problem = None;
@@ -188,7 +193,7 @@ impl App {
         let summary = self.summary();
         let client_paused = summary.as_ref().map(|s| s.all_paused());
         let decision = match self.auto_pause.as_mut() {
-            Some(auto_pause) => auto_pause.update(&processes, client_paused, Instant::now()),
+            Some(auto_pause) => auto_pause.update(&processes, client_paused, now),
             None => return,
         };
 
@@ -401,7 +406,10 @@ fn with_commas(number: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+    use std::path::Path;
     use std::sync::mpsc::{self, Receiver};
+    use std::time::Duration;
 
     const RECORDING: &str = include_str!("testdata/fah-client-8.5.6.json");
 
@@ -419,20 +427,29 @@ mod tests {
     /// Like `app_after`, and also returns what the App tells the GPU
     /// monitor (`true`: start reading, `false`: stop).
     fn app_with_gpu_control(steps: usize) -> (App, Receiver<Command>, Receiver<bool>) {
-        let config = Config {
+        app_in(quick_config(), None, steps)
+    }
+
+    /// Auto-pause acts on the first reading (sustain 0 s) and resumes on
+    /// the first free reading (delay 0 s).
+    fn quick_config() -> Config {
+        Config {
             sustain_seconds: 0,
             resume_delay_seconds: 0,
             ..Config::default()
-        };
-        let (commands, command_receiver) = mpsc::channel();
-        let (events, _event_receiver) = mpsc::channel();
-        let (gpu_control, gpu_control_receiver) = mpsc::channel();
-        let mut app = App::new(config, commands, events, Some(gpu_control));
-        app.notify = no_notification;
+        }
+    }
 
+    /// Like `app_with_gpu_control`, with any config, keeping its files in
+    /// `state_dir` (`None`: nowhere).
+    fn app_in(
+        config: Config,
+        state_dir: Option<&Path>,
+        steps: usize,
+    ) -> (App, Receiver<Command>, Receiver<bool>) {
+        let (mut app, commands, control) = new_app(config, state_dir);
         let recording: serde_json::Value = serde_json::from_str(RECORDING).unwrap();
-        app.handle(Event::ClientConnected);
-        app.handle(Event::ClientMessage(recording["initial"].clone()));
+        connect(&mut app, recording["initial"].clone());
         for step in recording["steps"].as_array().unwrap().iter().take(steps) {
             for message in step["received"].as_array().unwrap() {
                 app.handle(Event::ClientMessage(message.clone()));
@@ -442,7 +459,78 @@ mod tests {
         // a client the user just started folding alone until one GPU reading
         // shows the GPU free, so give it that reading.
         app.handle(gpu(&[]));
+        (app, commands, control)
+    }
+
+    /// A new App, not connected yet. Also returns what it sends to the
+    /// client and to the GPU monitor.
+    fn new_app(
+        config: Config,
+        state_dir: Option<&Path>,
+    ) -> (App, Receiver<Command>, Receiver<bool>) {
+        let _ = state_dir; // the App keeps no files yet
+        let (commands, command_receiver) = mpsc::channel();
+        let (events, _event_receiver) = mpsc::channel();
+        let (gpu_control, gpu_control_receiver) = mpsc::channel();
+        let mut app = App::new(config, commands, events, Some(gpu_control));
+        app.notify = no_notification;
         (app, command_receiver, gpu_control_receiver)
+    }
+
+    /// Connects the App to a client whose whole state is `state`.
+    fn connect(app: &mut App, state: serde_json::Value) {
+        app.handle(Event::ClientConnected);
+        app.handle(Event::ClientMessage(state));
+    }
+
+    /// An empty directory for one test, deleted again when it is dropped.
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(name: &str) -> TempDir {
+            let path =
+                std::env::temp_dir().join(format!("fah-tray-test-{}-{name}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).unwrap();
+            TempDir(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn secs(seconds: u64) -> Duration {
+        Duration::from_secs(seconds)
+    }
+
+    /// A state command for one group.
+    fn command(state: FoldState, group: &str) -> Command {
+        Command {
+            state,
+            group: Some(group.to_string()),
+        }
+    }
+
+    /// The client's keep-alive message.
+    fn ping() -> Event {
+        Event::ClientMessage(json!("ping"))
+    }
+
+    /// What the real client sends when the default group pauses.
+    fn pause_takes_effect(app: &mut App) {
+        change(app, json!(["groups", "", "config", "paused", true]));
+        change(app, json!(["units", 0, "pause_reason", "Paused"]));
+        change(app, json!(["units", 0, "run_time", 18]));
+    }
+
+    /// The tooltip line about auto-pause, or "" if there is none.
+    fn auto_pause_line(app: &App) -> String {
+        let lines = app.view().lines;
+        let line = lines.iter().find(|line| line.starts_with("Auto-pause"));
+        line.cloned().unwrap_or_default()
     }
 
     /// Feeds the App one change message from the client.
@@ -715,6 +803,160 @@ mod tests {
         app.handle(Event::ClientConnected);
         app.handle(Event::ClientMessage(recording["initial"].clone()));
         assert_eq!(app.view().lines, vec!["Paused"]);
+    }
+
+    // --- Folding that never resumed (hypotheses A to E) -----------------------
+
+    #[test]
+    fn a_restarted_tray_resumes_the_pause_it_made() {
+        // A: the tray is restarted (pkill, a crash, a reboot) while
+        // auto-pause holds a pause. The client stays paused, and the new
+        // tray took that for a pause the user made.
+        let dir = TempDir::new("restart");
+        let t = Instant::now();
+        let (mut app, commands, _control) = app_in(quick_config(), Some(&dir.0), 1);
+        move_unit_to_nvidia(&mut app);
+        app.handle_at(gpu(&[("steam", 50)]), t);
+        pause_takes_effect(&mut app);
+        assert_eq!(sent(&commands), vec![command(FoldState::Pause, "")]);
+        let client = app.state.to_json();
+        drop(app);
+
+        let (mut app, commands, control) = new_app(quick_config(), Some(&dir.0));
+        connect(&mut app, client);
+        // The new tray watches the GPU to see when the game ends...
+        assert_eq!(control.try_iter().collect::<Vec<_>>(), vec![true]);
+        app.handle_at(gpu(&[("steam", 50)]), t + secs(30));
+        assert!(sent(&commands).is_empty());
+        // ...and folds once it has.
+        app.handle_at(gpu(&[]), t + secs(32));
+        assert_eq!(sent(&commands), vec![command(FoldState::Fold, "")]);
+    }
+
+    #[test]
+    fn the_tooltip_says_what_holds_the_pause() {
+        // B: the tooltip kept naming the game until folding resumed, even
+        // after the game had quit, and showed no countdown.
+        let config = Config {
+            sustain_seconds: 10,
+            resume_delay_seconds: 30,
+            ..Config::default()
+        };
+        let t = Instant::now();
+        let (mut app, commands, _control) = app_in(config, None, 1);
+        move_unit_to_nvidia(&mut app);
+        for second in (0..=10).step_by(2) {
+            app.handle_at(gpu(&[("hl2_linux", 34)]), t + secs(second));
+        }
+        pause_takes_effect(&mut app);
+        app.handle_at(gpu(&[("hl2_linux", 33)]), t + secs(12));
+        assert_eq!(
+            auto_pause_line(&app),
+            "Auto-paused: GPU in use by hl2_linux (33%)"
+        );
+
+        // The game quits at 14 s.
+        app.handle_at(gpu(&[]), t + secs(14));
+        assert_eq!(
+            auto_pause_line(&app),
+            "Auto-paused: GPU free, folding again in 30 s"
+        );
+        app.handle_at(gpu(&[]), t + secs(16));
+        app.handle_at(gpu(&[]), t + secs(18));
+        // One short spike from another program does not restart the countdown.
+        app.handle_at(gpu(&[("steamwebhelper", 20)]), t + secs(20));
+        assert_eq!(
+            auto_pause_line(&app),
+            "Auto-paused: GPU free, folding again in 24 s"
+        );
+        for second in (22..=42).step_by(2) {
+            app.handle_at(gpu(&[]), t + secs(second));
+        }
+        assert_eq!(sent(&commands), vec![command(FoldState::Pause, "")]);
+        app.handle_at(gpu(&[]), t + secs(44));
+        assert_eq!(sent(&commands), vec![command(FoldState::Fold, "")]);
+    }
+
+    #[test]
+    fn a_lost_fold_is_sent_again() {
+        // C: the client never acts on our Fold (the connection dropped just
+        // then, or the client ignored it because of its clock rule, see
+        // client.rs). Nothing checked, so folding stayed paused.
+        let t = Instant::now();
+        let (mut app, commands, _control) = app_with_gpu_control(1);
+        move_unit_to_nvidia(&mut app);
+        app.handle_at(gpu(&[("steam", 50)]), t);
+        pause_takes_effect(&mut app);
+        app.handle_at(gpu(&[]), t + secs(2)); // free: fold (delay 0 s)
+        assert_eq!(
+            sent(&commands),
+            vec![command(FoldState::Pause, ""), command(FoldState::Fold, "")]
+        );
+        // The client still says paused. Ten seconds later, try again.
+        app.handle_at(ping(), t + secs(8));
+        assert!(sent(&commands).is_empty());
+        app.handle_at(ping(), t + secs(13));
+        assert_eq!(sent(&commands), vec![command(FoldState::Fold, "")]);
+        app.handle_at(ping(), t + secs(14));
+        assert!(sent(&commands).is_empty(), "not again right away");
+        // This time it worked: nothing more is sent.
+        change(&mut app, json!(["groups", "", "config", "paused", false]));
+        app.handle_at(ping(), t + secs(40));
+        assert!(sent(&commands).is_empty());
+    }
+
+    #[test]
+    fn readings_come_back_when_the_client_reconnects() {
+        // D: GPU readings stop while the client is away. They must start
+        // again when it is back and our pause is still held.
+        let t = Instant::now();
+        let (mut app, commands, control) = app_with_gpu_control(1);
+        move_unit_to_nvidia(&mut app);
+        app.handle_at(gpu(&[("steam", 50)]), t);
+        pause_takes_effect(&mut app);
+        let client = app.state.to_json();
+        app.handle(Event::ClientDisconnected);
+        connect(&mut app, client);
+        assert_eq!(
+            control.try_iter().collect::<Vec<_>>(),
+            vec![true, false, true]
+        );
+        app.handle_at(gpu(&[]), t + secs(4));
+        assert_eq!(
+            sent(&commands),
+            vec![command(FoldState::Pause, ""), command(FoldState::Fold, "")]
+        );
+    }
+
+    #[test]
+    fn folding_one_group_by_hand_does_not_strand_the_others() {
+        // E, with two resource groups: auto-pause pauses both, then the user
+        // folds one of them in the web control. That looked like "the user
+        // folded", so auto-pause let go, and the other group stayed paused.
+        let t = Instant::now();
+        let (mut app, commands, _control) = app_with_gpu_control(1);
+        change(
+            &mut app,
+            json!(["groups", "gpu", {"config": {"paused": false, "finish": false}}]),
+        );
+        app.handle_at(gpu(&[("steam", 50)]), t);
+        assert_eq!(
+            sent(&commands),
+            vec![
+                command(FoldState::Pause, ""),
+                command(FoldState::Pause, "gpu")
+            ]
+        );
+        change(&mut app, json!(["groups", "", "config", "paused", true]));
+        change(&mut app, json!(["groups", "gpu", "config", "paused", true]));
+        app.handle_at(gpu(&[("steam", 50)]), t + secs(2));
+        // The user folds the default group while the game runs.
+        change(&mut app, json!(["groups", "", "config", "paused", false]));
+        app.handle_at(gpu(&[("steam", 50)]), t + secs(4));
+        assert!(sent(&commands).is_empty());
+        // The game ends: the "gpu" group folds again.
+        app.handle_at(gpu(&[]), t + secs(6));
+        assert_eq!(sent(&commands), vec![command(FoldState::Fold, "gpu")]);
     }
 
     #[test]

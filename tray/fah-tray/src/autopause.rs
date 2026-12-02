@@ -688,6 +688,34 @@ mod tests {
         );
     }
 
+    // --- Bugs seen on a laptop ----------------------------------------------
+
+    #[test]
+    fn short_spikes_after_the_game_do_not_hold_the_pause_forever() {
+        // Hypothesis B: after the game quits, another program (a browser, or
+        // Steam's web view) goes above the threshold for one reading every
+        // 10 s. Each spike used to restart the 30 s countdown, so folding
+        // never resumed.
+        let mut auto = auto_pause();
+        let t = Instant::now();
+        play(&mut auto, t, 0, 10, &[("GameThread.exe", 55)], false);
+        play(&mut auto, t, 12, 100, &[("GameThread.exe", 55)], true);
+        // The game quits at 102 s.
+        let mut decisions = Vec::new();
+        for second in (102..=200).step_by(2) {
+            let list: &[(&str, u32)] = if second % 10 == 0 {
+                &[("steamwebhelper", 20)]
+            } else {
+                &[]
+            };
+            let decision = auto.update(&reading(list), Some(true), t + Duration::from_secs(second));
+            if decision != Decision::Nothing {
+                decisions.push((second, decision));
+            }
+        }
+        assert_eq!(decisions, vec![(132, Decision::Resume)]);
+    }
+
     #[test]
     fn name_patterns() {
         assert!(name_matches("FahCore_*", "FahCore_22"));

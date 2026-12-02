@@ -108,6 +108,13 @@ impl ClientState {
         }
     }
 
+    /// The whole state as JSON, as the client would send it to a new
+    /// connection. Tests use it to start a second tray.
+    #[cfg(test)]
+    pub fn to_json(&self) -> Value {
+        self.data.clone()
+    }
+
     /// Boils the JSON down to a `Summary`. Returns `None` before the first
     /// state message.
     pub fn summary(&self) -> Option<Summary> {
