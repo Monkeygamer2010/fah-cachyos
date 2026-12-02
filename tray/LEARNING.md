@@ -50,10 +50,15 @@ made of the files `app.rs`, `autopause.rs` and so on. Inside a file, items
 marked `pub` can be used from other files, e.g. `crate::state::Status`.
 [Modules](https://doc.rust-lang.org/book/ch07-02-defining-modules-to-control-scope-and-privacy.html)
 
-**Variables.** `let config = config::load();` creates a variable. Variables
-cannot change unless declared `let mut`, as `app` is further down.
+**Variables.** `let mut app = App::new(...)` creates a variable. Variables
+cannot change unless declared `let mut`.
 [Variables and
 Mutability](https://doc.rust-lang.org/book/ch03-01-variables-and-mutability.html)
+
+**Tuples.** `let (config, config_problem) = config::load();` takes apart a
+*tuple*: `load()` returns two values at once, the settings and what was
+wrong with the file (if anything), and this line names both.
+[The Tuple Type](https://doc.rust-lang.org/book/ch03-02-data-types.html#the-tuple-type)
 
 **Channels.** `mpsc::channel::<Event>()` returns a pair: a `Sender` and a
 `Receiver`. Whatever is sent into the sender comes out of the receiver, in
@@ -89,14 +94,21 @@ let...else](https://doc.rust-lang.org/book/ch06-03-if-let.html)
 `Ok(handle)` or `Err(error)`. The `match` handles both cases, and Rust refuses
 to compile if one is forgotten. [match](https://doc.rust-lang.org/book/ch06-02-match.html)
 
-**The main loop.** `while let Ok(event) = event_receiver.recv()` waits for
-the next event and stops if the channel closes (it never does here, because
-`app` keeps a sender). Each event goes to `app.handle(event)`, and the new
-`view` goes to the tray with `handle.update(|tray| tray.view = view)`.
+**The main loop.** `event_receiver.recv_timeout(Duration::from_secs(1))`
+waits for the next event, but at most one second. The `match` turns its
+three possible results into an event: a real one, `Event::Tick` when the
+second ran out with nothing happening (so time-based checks still run, see
+section 10), or leaving the loop if the channel closed (it never does here,
+because `app` keeps a sender). Each event goes to `app.handle(event)`, and
+the new `view` goes to the tray with `handle.update(|tray| tray.view =
+view)`, but only if it differs from the one shown (`shown`), so Plasma is
+not asked to redraw for nothing.
 
 `single_instance_lock` shows **`Option`**: a function that may have nothing
 to return gives `Option<T>`, either `Some(value)` or `None`. `.ok()?` turns
-an error into `None` and returns it early (more on `?` in section 3).
+an error into `None` and returns it early (more on `?` in section 3). Its
+`for _ in 0..20` loop tries again 20 times, 100 ms apart: `0..20` is a
+*range*, and `_` says the loop does not need the number.
 
 ## 2. `src/event.rs`: the messages
 
@@ -169,11 +181,14 @@ is how to do two things on one thread without `async`.
 =>` matches only when the `if` also holds.
 [Match guards](https://doc.rust-lang.org/book/ch19-03-pattern-syntax.html#adding-conditionals-with-match-guards)
 
-**References.** `send(&mut socket, &command, &mut last_state_command)`
+**References.** `talk(socket, &events, &commands, &mut last_state_command)`
 passes *references*: `&x` lets the function read `x`, and `&mut x` lets it
-change `x`, without taking ownership. The caller keeps the values. Rust allows
-either many `&` references or one `&mut` at a time, so two parts of the code
-can never change the same thing at once.
+change `x`, without taking ownership. The caller keeps the values. Here
+`run()` owns `last_state_command` (when the last command was sent) and lends
+it to each connection in turn, so the 1.1 s gap between commands holds even
+across reconnections. Rust allows either many `&` references or one `&mut`
+at a time, so two parts of the code can never change the same thing at
+once.
 [References and
 Borrowing](https://doc.rust-lang.org/book/ch04-02-references-and-borrowing.html)
 
@@ -259,6 +274,19 @@ means the main loop has gone, so the thread ends. One `match` on the result
 covers all three cases. [Message
 passing](https://doc.rust-lang.org/book/ch16-02-message-passing.html)
 
+**Functions as arguments.** `monitor()` only calls `monitor_with(events,
+control, gpu_processes)`: the function that reads the GPU is passed in, as a
+value of type `fn() -> Result<...>`. The test passes a fake one instead.
+
+**Panics.** When Rust code hits a bug it cannot handle, it *panics*: the
+thread stops. Here that would end the GPU monitor for good, and a pause of
+ours would never end. `std::panic::catch_unwind(read)` runs `read` and turns
+a panic into an `Err`, so the thread carries on. This is not for ordinary
+errors (those are `Result`s); it is a safety net around code we do not
+control, here NVIDIA's library.
+[Unrecoverable Errors with
+panic!](https://doc.rust-lang.org/book/ch09-01-unrecoverable-errors-with-panic.html)
+
 ## 6. `src/autopause.rs`: the rules
 
 Read the comment at the top, then the tests at the bottom. The tests tell the
@@ -293,6 +321,23 @@ you press Fold while nobody looks at the GPU. And `forget_readings` throws
 away busy-since times once readings stop, so old readings can never trigger
 a pause later.
 
+**A short memory.** `recent` keeps the programs above the threshold in each
+reading of the last 10 seconds: every update pushes the new reading and
+`retain` drops the old ones. `keeps_pause` counts in how many of them a
+program was busy. That is the whole "steady use" rule, and the comment above
+`keeps_pause` explains why it is fair.
+
+**An enum for the tooltip.** `holding()` returns `Option<Holding>`: `None`
+when there is no pause of ours, otherwise one of `InUse(programs)`,
+`ResumingIn(seconds)` or `Waiting`. app.rs turns each into a line of text.
+Keeping the *decision* here and the *wording* in app.rs means the tests of
+each can be short.
+
+**Notes for the debug log.** `AutoPause` does not write files. It pushes
+sentences onto `notes`, and app.rs collects them with `take_notes()`, which
+uses `std::mem::take` (see section 10) to hand over the list and leave an
+empty one behind.
+
 ## 7. `src/config.rs`: the settings file
 
 **Traits.** `impl Default for Config` implements the standard `Default` trait,
@@ -306,15 +351,60 @@ settings.
 **Raw strings.** `r#"..."#` is a string in which `"` needs no escaping;
 `DEFAULT_FILE` uses one.
 
-**Never failing.** `load()` returns a `Config`, not a `Result`. Any problem
-is printed and the defaults are used, because a tray icon that refuses to
-start over a typo is worse than one that starts with defaults.
+**Never failing.** `load()` returns a `Config` and an `Option<String>`, not a
+`Result`. On a problem the defaults are used, because a tray icon that
+refuses to start over a typo is worse than one that starts with defaults.
+The `Option` carries a one-line description of the mistake
+(`short_problem`) for the tooltip.
 
-## 8. `src/app.rs`: what to do with each event
+**Two `match` arms with conditions.** In `config_path` and `state_dir`,
+`Some(dir) if !dir.is_empty() => ...` uses an environment variable only if
+it is set *and* not empty; the `_` arm covers everything else.
 
-`App::handle` is one big `match` over `Event`. Each arm is short and calls a
-method for the details. Read `on_gpu` (ask auto-pause, then act), `pause_for`
-and `resume`, then `on_menu`.
+## 8. `src/pause_file.rs`: remembering a pause
+
+When the tray restarts, everything in memory is gone. This file is how
+auto-pause remembers a pause it made: `~/.local/state/fah-tray/pause.json`.
+
+**serde both ways.** `#[derive(Serialize, Deserialize)]` lets `serde_json`
+turn a `SavedPause` into JSON text (`to_string_pretty`) and back
+(`from_str`). The structs *are* the file format; there is no parsing code to
+write. Nested structs (`SavedGroup` inside `SavedPause`) become nested JSON.
+
+**Writing safely.** `save` writes a temporary file and then renames it over
+the real one. A rename is all-or-nothing, so a crash halfway leaves either
+the old file or the new one, never half of one.
+
+**Errors you expect.** `delete` treats "the file is not there" as success:
+`Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error)` passes
+on every other error, and `_ => Ok(())` covers the rest.
+
+## 9. `src/debuglog.rs`: an optional log
+
+**Appending to a file.** `OpenOptions::new().create(true).append(true)`
+opens the log for adding lines at the end, creating it if needed.
+`writeln!(file, ...)` works like `println!` but writes to the file. The
+file is opened for each line and closed again (when `file` goes out of
+scope), so nothing stays open.
+
+**Dates without a crate.** The standard library has no calendar. `utc_time`
+turns seconds since 1970 into a date with whole-number arithmetic.
+`div_euclid` is division that rounds down even for negative numbers, which
+the formula needs. Its test checks a leap day and the year 2099.
+
+**Ignoring errors on purpose.** `let _ = fs::rename(...)` throws a `Result`
+away. Normally Rust warns about that; `let _ =` says "I know, and I do not
+care": a log must never get in the tray's way.
+
+## 10. `src/app.rs`: what to do with each event
+
+`App::handle_at` is one big `match` over `Event`. Each arm is short and calls
+a method for the details. Read `on_gpu` (ask auto-pause, then act),
+`pause_for` and `resume`, then `on_menu`.
+
+**Time as an argument, again.** `handle(event)` only calls
+`handle_at(event, Instant::now())`. The tests call `handle_at` with made-up
+times, so "ten seconds later" takes no time at all.
 
 **Function pointers.** The field `notify: fn(&str, &str, &str)` holds a
 *function*. Normally it is `desktop::notify`; the tests store a function that
@@ -324,10 +414,25 @@ does nothing, so running the tests does not pop up notifications.
 **`std::mem::take`** moves a value out of a field and leaves an empty one
 behind. `resume` uses it to take the list of paused groups.
 
-**After every event.** `handle` ends with `switch_gpu_readings()`, which asks
-`should_read_gpu` and tells the GPU monitor when the answer changes. It uses a
-match guard (`Some(auto_pause) if !wanted => ...`) to forget old readings
-only when switching off.
+**After every event.** `handle_at` ends with the same few calls, whatever the
+event was:
+- `check_resume` makes sure the client folds after our Fold, and sends it
+  again if not (`Resuming` counts the tries);
+- `let_go_if_auto_pause_did` forgets our groups once auto-pause has let go;
+- `update_pause_file` builds what the pause file *should* hold and compares
+  it with what it holds (`==` works because the structs derive
+  `PartialEq`); only a difference is written or deleted;
+- `switch_gpu_readings` asks `should_read_gpu` and tells the GPU monitor when
+  the answer changes. It uses a match guard (`Some(auto_pause) if !wanted =>
+  ...`) to forget old readings only when switching off.
+
+Doing these after *every* event, instead of in each place that might need
+them, means none can be forgotten.
+
+**`retain_mut`.** `follow_our_groups` goes through the groups we paused and
+decides for each whether to keep it, and may change it on the way
+(`ours.seen_paused = true`). `retain` only lets the closure look; `retain_mut`
+lets it change the item too.
 
 **A file as a signal.** While the client package has stopped the client
 because of the battery, it leaves the file
@@ -340,7 +445,7 @@ because of the battery, it leaves the file
 code that writes code at compile time. Use them like functions.
 [Macros](https://doc.rust-lang.org/book/ch20-05-macros.html)
 
-## 9. `src/tray.rs`: the icon and menu
+## 11. `src/tray.rs`: the icon and menu
 
 **Implementing someone else's trait.** The ksni crate defines a trait
 `ksni::Tray` with methods such as `icon_name`, `tool_tip` and `menu`.
@@ -365,7 +470,7 @@ runtime (tokio) inside. All this program sees is a normal `handle` with
 normal methods. No `async` keyword appears anywhere in our code. The same is
 true of `tungstenite`: it is a plain, blocking WebSocket library.
 
-## 10. `src/desktop.rs`: running other programs
+## 12. `src/desktop.rs`: running other programs
 
 `std::process::Command::new("systemctl").arg("stop").arg(SERVICE).status()`
 runs a program and waits for it to finish. Waiting would freeze the main

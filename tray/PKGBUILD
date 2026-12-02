@@ -10,7 +10,7 @@
 # project here would keep its code in that same ./src.
 
 pkgname=fah-cachyos-tray
-pkgver=0.1.1
+pkgver=0.1.2
 pkgrel=1
 pkgdesc='KDE Plasma system tray icon for the Folding@home client, with auto-pause while other programs use the GPU'
 arch=(x86_64)
