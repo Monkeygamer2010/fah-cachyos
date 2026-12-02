@@ -1,0 +1,434 @@
+# Installing Folding@home on Arch Linux or CachyOS
+
+This guide takes you from nothing to Folding@home running in the background,
+with its icon in KDE Plasma's system tray. Every command works in both the
+fish shell (CachyOS's default) and bash. Type them in a terminal (for example
+Konsole).
+
+1. [What you need](#1-what-you-need)
+2. [Get the files](#2-get-the-files)
+3. [Install the client](#3-install-the-client)
+4. [Install the tray icon](#4-install-the-tray-icon)
+5. [First-time setup in Web Control](#5-first-time-setup-in-web-control)
+6. [Using the tray](#6-using-the-tray)
+7. [Laptops](#7-laptops)
+8. [Updating](#8-updating)
+9. [Uninstalling](#9-uninstalling)
+10. [Troubleshooting](#10-troubleshooting)
+
+For the details behind each part, see [client/README.md](../client/README.md)
+and [tray/README.md](../tray/README.md).
+
+## 1. What you need
+
+- **Arch Linux or CachyOS** on a 64-bit PC (x86_64).
+- **The tools to build packages:**
+
+  ```bash
+  sudo pacman -S --needed base-devel git
+  ```
+
+- **KDE Plasma** for the tray icon. The client itself works on any desktop,
+  or none.
+- **A GPU driver**, if you want to fold on your graphics card (folding on
+  the CPU needs nothing extra):
+  - **NVIDIA:** the proprietary driver (`nvidia-utils`; CachyOS usually installs
+    it for you on NVIDIA machines) plus OpenCL:
+
+    ```bash
+    sudo pacman -S --needed opencl-nvidia ocl-icd
+    ```
+
+    CUDA comes with `nvidia-utils`; nothing more to install.
+  - **AMD:** an OpenCL driver such as `rocm-opencl-runtime`, plus `ocl-icd`.
+    The client can also use AMD's HIP (part of ROCm) when that is installed.
+    This project has not been tested on AMD.
+  - **Intel:** with an OpenCL driver (`intel-compute-runtime` and `ocl-icd`)
+    the client can see the GPU, but Folding@home decides which GPUs get work.
+    Web Control shows whether yours is supported. This project has not been
+    tested on Intel GPUs.
+  - Auto-pause (pausing folding for games) works with **NVIDIA GPUs only**,
+    because it asks NVIDIA's driver how busy the GPU is.
+- **The tray needs this repository's client package**, `fah-cachyos-client`.
+  It cannot be used with the AUR `foldingathome` package. Installing
+  `fah-cachyos-client` replaces that package and keeps your settings (see
+  [Migrating from the AUR package](../client/README.md#migrating-from-the-aur-foldingathome-package)).
+
+## 2. Get the files
+
+```bash
+git clone https://github.com/Monkeygamer2010/fah-cachyos.git
+```
+
+```bash
+cd fah-cachyos
+```
+
+Stay on the `main` branch. The tray package is built from the last commit of
+whatever branch is checked out.
+
+## 3. Install the client
+
+```bash
+cd client
+```
+
+```bash
+makepkg -si
+```
+
+What this does:
+
+- It downloads the source code of Folding@home's client and of cbang (the
+  library it is built on), at the exact commits of the official 8.5.6
+  release, and checks them against checksums.
+- `-s` installs what is needed to build (`scons`) and to run (for example
+  `python-websocket-client` for the `fahctl` command).
+- It compiles the client (this takes a few minutes), runs a few checks, and
+  then `-i` installs the package. pacman asks for your password.
+- If the AUR `foldingathome` package is installed, pacman asks whether to
+  remove it. Answer yes.
+
+The package does not start anything by itself. Start the client now and at
+every boot:
+
+```bash
+sudo systemctl enable --now fah-client
+```
+
+Check that it runs:
+
+```bash
+fahctl state
+```
+
+It prints the client's whole state as one long block of text (JSON). That
+means it is running. The text includes your settings, and your passkey once
+you have set one, so don't paste it anywhere public. If it says "Connection
+refused" instead, the client is still starting; try again a few seconds
+later.
+
+## 4. Install the tray icon
+
+From the `client` folder:
+
+```bash
+cd ../tray
+```
+
+```bash
+makepkg -si
+```
+
+This builds the tray from this repository (`-s` installs `cargo` to build
+it, and `kdialog`, which the Settings menu uses) and installs it.
+
+Start it now, either from the application launcher ("Folding@home Tray") or
+with:
+
+```bash
+setsid -f fah-tray >/dev/null 2>&1
+```
+
+From now on it starts by itself when you log in to Plasma. You can turn that
+off later in its Settings menu.
+
+## 5. First-time setup in Web Control
+
+Folding@home's settings live in **Web Control**, a web page that talks to the
+client on your computer. Click the tray icon and choose **Web Control**. It
+opens https://v8-5.foldingathome.org/ in your browser. Do this on the same
+computer the first time.
+
+If the browser asks whether the page may connect to devices on your local
+network, allow it: that is how the page reaches the client. If the page does
+not find your machine, see [Troubleshooting](#10-troubleshooting).
+
+Then set it up. The exact names of buttons and fields can differ a little
+between Folding@home versions.
+
+1. **Who gets the credit.** Either:
+   - **Sign in** with a Folding@home account, or create one. While you are
+     signed in, Web Control links this machine to your account, so you can
+     check on it later from any browser; or
+   - **set a name, team and passkey** in the machine's settings. The name is
+     shown in Folding@home's public statistics. The team is a number (0 means
+     no team). A passkey is a secret code that ties your work to your name;
+     request your own with "Get Passkey" on Folding@home's
+     statistics site (https://stats.foldingathome.org/tools; it is e-mailed
+     to you), type it in yourself, and never post it anywhere.
+2. **The GPU.** In the machine's settings, Web Control lists the GPUs the
+   client found and whether Folding@home supports them. Turn on the ones you
+   want to fold on. If your GPU is missing, see
+   [GPU not detected](#the-gpu-is-not-detected).
+3. **On battery** (laptops). Each resource group (most machines have only
+   one) has an option to fold on battery. Turn it off, in every group, if you
+   do not want folding on battery: the client package then stops the client
+   when you unplug and starts it again when you plug in (see
+   [Laptops](#7-laptops)).
+4. **Cause.** Choose the kind of research you would like to support, or leave
+   it at "any".
+5. Press **Fold**.
+
+Your choices are saved by the client in `/var/lib/fah-client/client.db`.
+`/etc/fah-client/config.xml` stays empty and does not need editing.
+
+## 6. Using the tray
+
+| Icon | Meaning |
+| --- | --- |
+| Green | Folding |
+| Amber | Paused, or not folding yet (waiting for work, on battery, …) |
+| Red | A work unit failed and is being retried, or the client gave up on a group after too many failures |
+| Grey | The client is not running |
+
+Hover over the icon to see what it is doing: the state, each work unit's
+progress, points per day, and why auto-pause paused (for example "Auto-paused:
+GPU in use by hl2_linux (34%)").
+
+Click it (left or right) for the menu:
+
+- **Web Control** opens Web Control.
+- **Fold**, **Pause** and **Finish** (finish the current work, then stop).
+- **Settings** (see below).
+- **About** shows the versions.
+- **Quit and stop folding** stops the client (KDE asks for your password) and
+  closes the tray. **Close tray only** closes just the tray.
+- While the client is stopped, **Start folding** starts it.
+
+**Auto-pause:** when a game or any other program keeps the NVIDIA GPU busier
+than 8% for 5 seconds, folding pauses, and it resumes 30 seconds after the
+GPU is free again (these are the defaults; change them in Settings). It only undoes pauses it made itself; when you pause,
+folding stays paused.
+
+**The Settings menu** changes settings at once, without a restart, and keeps
+them in `~/.config/fah-tray/config.toml`:
+
+- **Auto-pause** on or off.
+- **GPU threshold**, **Pause after** and **Resume after**: pick a value, or
+  choose **Custom…** to type one.
+- **Ignored programs**: programs that never pause folding. Remove one with a
+  click, add one that is using the GPU right now, or add one by name.
+- **Pause/resume notifications**, **Debug log** (with **Open debug log**) and
+  **Start the tray at login**.
+- **Open settings file** and **Reset to defaults…**.
+
+Every setting is explained in the menu itself and in
+[tray/README.md](../tray/README.md#the-settings-menu).
+
+## 7. Laptops
+
+**Hybrid graphics.** Many laptops have two GPUs: a small one built into the
+processor (Intel or AMD), which runs the desktop, and an NVIDIA GPU. The
+NVIDIA GPU can switch itself off completely when nothing uses it, which saves
+a lot of battery. Folding@home folds on the NVIDIA GPU.
+
+**Games and the NVIDIA GPU.** On such a laptop, native Linux games run on the
+built-in GPU unless you set the Steam launch option `prime-run %command%`
+(right-click the game → Properties → General → Launch options). Proton
+(Windows) games pick the NVIDIA GPU on their own. `prime-run` comes from the
+`nvidia-prime` package:
+
+```bash
+sudo pacman -S --needed nvidia-prime
+```
+
+Auto-pause only sees, and only needs to see, games that run on the NVIDIA
+GPU; a game on the built-in GPU does not slow folding down.
+
+**On battery.** While the client runs, even when paused, it keeps the NVIDIA
+GPU awake. So if you turned off folding on battery in Web Control (see
+[First-time setup](#5-first-time-setup-in-web-control)), the client package
+stops the client when you unplug and starts it again when you plug in. The
+tray's tooltip then says "Stopped on battery". If you start the client
+yourself while on battery (for example with **Start folding**), it keeps
+running until the next time you unplug. Details:
+[client/README.md](../client/README.md#on-battery).
+
+**Letting the GPU sleep.** The tray never wakes the NVIDIA GPU by itself: it
+only asks how busy it is while auto-pause needs to know, and first checks
+whether the GPU is asleep. To check whether something else keeps it awake,
+see [The NVIDIA GPU never sleeps](#the-nvidia-gpu-never-sleeps).
+
+## 8. Updating
+
+In the folder you cloned:
+
+```bash
+git pull
+```
+
+Then rebuild and reinstall both packages:
+
+```bash
+cd client
+```
+
+```bash
+makepkg -si
+```
+
+```bash
+sudo systemctl try-restart fah-client
+```
+
+```bash
+cd ../tray
+```
+
+```bash
+makepkg -si
+```
+
+```bash
+pkill -x fah-tray; setsid -f fah-tray >/dev/null 2>&1
+```
+
+If makepkg says "A package has already been built, installing existing
+package", that package has not changed version, and installing it again is
+harmless. To build it again anyway, use `makepkg -sif`. See
+[CHANGELOG.md](../CHANGELOG.md) for what changed.
+
+## 9. Uninstalling
+
+```bash
+pkill -x fah-tray
+```
+
+```bash
+sudo systemctl disable --now fah-client
+```
+
+```bash
+sudo pacman -R fah-cachyos-tray fah-cachyos-client
+```
+
+pacman leaves your data behind. Delete what you no longer want:
+
+| Folder or file | What it holds | Delete with |
+| --- | --- | --- |
+| `/var/lib/fah-client` | The client's settings and identity, work in progress, downloaded science cores | `sudo rm -rf /var/lib/fah-client` |
+| `/var/log/fah-client` | The client's logs | `sudo rm -rf /var/log/fah-client` |
+| `~/.config/fah-tray` | The tray's settings | `rm -rf ~/.config/fah-tray` |
+| `~/.local/state/fah-tray` | The tray's pause file and debug log | `rm -rf ~/.local/state/fah-tray` |
+| `~/.config/autostart/fah-tray.desktop` | Only there if you turned "Start the tray at login" off | `rm -f ~/.config/autostart/fah-tray.desktop` |
+
+Deleting `/var/lib/fah-client` also deletes the machine's identity: if you
+install again later, it shows up as a new machine. The `fah-client` system
+user is also left in place, which is usual on Arch and harmless.
+
+## 10. Troubleshooting
+
+### Web Control does not show my machine
+
+- **Is the client running?** `systemctl status fah-client` should say
+  "active (running)" (press `q` to leave).
+- **The browser may block it.** Web Control reaches the client at
+  `127.0.0.1` on your own computer. Some browsers ask first whether the page
+  may access devices on your local network: allow it (in the site settings,
+  if you said no before). Ad blockers can block it too; for example uBlock
+  Origin's filter list "Block Outsider Intrusion into LAN" does. Allow
+  `v8-5.foldingathome.org` in your blocker.
+- **A brand-new machine** shows up in your Folding@home account only after a
+  signed-in Web Control page on that computer has reached it once.
+- **Right after booting** it can take a minute, longer if your Wi-Fi only
+  connects after you log in. See
+  [How fast Web Control sees changes](../client/README.md#how-fast-web-control-sees-changes).
+
+### A red "HTTP_SERVICE_UNAVAILABLE ... Please wait (503)" line in the log
+
+A Folding@home server is busy and asks the client to try again later. The
+client does that by itself. Nothing is wrong on your computer.
+
+### "Connection refused" right after starting the client
+
+The client needs a second or two after `systemctl start` before it accepts
+connections. Wait a moment and try again.
+
+### The GPU is not detected
+
+- On NVIDIA, install OpenCL (`sudo pacman -S --needed opencl-nvidia
+  ocl-icd`), then restart the client: `sudo systemctl restart fah-client`.
+- In Web Control, check that the GPU is listed, supported, and turned on.
+- The client's log says what it found:
+
+  ```bash
+  grep -i gpu /var/log/fah-client/log.txt
+  ```
+
+### The NVIDIA GPU never sleeps
+
+- **The client itself keeps it awake** while it runs, even when paused.
+  Only stopping the client lets the GPU sleep. That is what the battery
+  feature does (see [Laptops](#7-laptops)).
+- **Find out what holds the GPU:**
+
+  ```bash
+  sudo fuser -v /dev/nvidia*
+  ```
+
+  This lists every program that has the NVIDIA GPU open: besides
+  `fah-client` and `FahCore_*`, often local AI apps, video tools, or a
+  browser or game running on the NVIDIA GPU.
+- **Check whether it is asleep** without waking it (don't use `nvidia-smi`
+  for this: it wakes the GPU). First find the GPU:
+
+  ```bash
+  grep -l 0x10de /sys/bus/pci/devices/*.0/vendor
+  ```
+
+  It prints something like `/sys/bus/pci/devices/0000:01:00.0/vendor`. Use
+  that folder:
+
+  ```bash
+  cat /sys/bus/pci/devices/0000:01:00.0/power/runtime_status
+  ```
+
+  `suspended` means asleep, `active` means awake.
+
+### Auto-pause does not pause for a game
+
+- **Is folding running on the NVIDIA GPU?** Auto-pause only watches the GPU
+  while a work unit folds on it.
+- **Is the game on the NVIDIA GPU?** Native Linux games need
+  `prime-run %command%` (see [Laptops](#7-laptops)).
+- **Is the threshold too high?** Some games keep the GPU only 12-14% busy in
+  quiet scenes. Lower **Settings → GPU threshold** if needed.
+- **Is the game in Settings → Ignored programs?**
+- Turn on **Settings → Debug log**, play for a minute, and look for lines
+  starting with "GPU above":
+
+  ```bash
+  tail -n 50 ~/.local/state/fah-tray/debug.log
+  ```
+
+### Folding does not resume after a game
+
+Hover over the tray icon: it says what keeps the pause going. If it is not a
+game, add it in **Settings → Ignored programs → Add a program using the GPU
+now**. If the tooltip says "Auto-pause could not restart folding", choose
+**Fold** in the menu.
+
+### The tray icon does not appear
+
+- The tray is made for KDE Plasma.
+- Start it from the application launcher, or run `fah-tray` in a terminal to
+  see its messages. "fah-tray is already running" means one is running
+  already.
+
+### "Cannot show the settings dialog: kdialog is not installed"
+
+```bash
+sudo pacman -S --needed kdialog
+```
+
+### More help
+
+- [client/README.md](../client/README.md): how the client package works,
+  battery handling, Web Control timing.
+- [tray/README.md](../tray/README.md): every tray feature, its debug log and
+  known limits.
+- Still stuck?
+  [Open an issue](https://github.com/Monkeygamer2010/fah-cachyos/issues).
+  Please leave out your passkey, and anything else private, from logs and
+  screenshots.

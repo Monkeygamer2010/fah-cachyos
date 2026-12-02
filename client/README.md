@@ -16,8 +16,11 @@ against a checksum:
 | [cauldrondevelopmentllc/cbang](https://github.com/cauldrondevelopmentllc/cbang) (C++ library the client is built on) | `20224041bbf5e5f1ed6a3e4cd1a9e10dd08b1f1d` | `bastet-v8.5.6` |
 | [foldingathome/fah-client-bastet](https://github.com/foldingathome/fah-client-bastet) (the client) | `93b96817a82ade9769fba3571ac697788f13357a` | `v8.5.6` |
 
-The other three files (`fah-client.sysusers`, `fah-client.tmpfiles` and
-`fah-client.install`) are in this directory.
+Everything else the package installs is in this directory: the sysusers.d
+and tmpfiles.d files, `fah-client.install` (messages only), the systemd
+drop-ins and the battery service, udev rule and script. So are the battery
+script's tests (`test_fah_client_battery.py`) and the recording of a real
+client they use (`fah-client-8.5.6.json`).
 
 For a `#commit=` git source, makepkg's checksum is the sha256 of
 `git archive` of that commit. You can reproduce the two values from any clone:
@@ -389,11 +392,13 @@ hand if you want them gone.
    `check()` fails the build if the binary does not report the new version,
    or if it links a library missing from `depends`. If the new release links
    a new library on purpose, add it to both `depends` and the list in
-   `check()`. namcap shows the same thing from the package side. Expect four
+   `check()`. namcap shows the same thing from the package side. Expect these
    harmless namcap warnings:
    - "Missing Maintainer tag"
    - `var/lib/fah-client` is empty (it is shipped empty on purpose)
    - `var/log/fah-client` is empty (likewise)
+   - `var/lib/fah-client` does not have the world readable and world
+     executable bits set (it is `0750` on purpose, see above)
    - `python3` is an "uninstalled dependency" (`/usr/bin/python3` belongs to
      `python`)
 
