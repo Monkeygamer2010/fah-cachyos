@@ -22,13 +22,22 @@ failure). The icons are original drawings, not Folding@home's logo.
 
 Hover over the icon for the tooltip:
 - the state, for example "Folding" or "Pausing on battery"
-- "Auto-paused: *program* is using the GPU", while auto-pause holds a pause
+- while auto-pause holds a pause, what it is waiting for:
+  - "Auto-paused: GPU in use by hl2_linux (34%)": the programs that keep
+    the pause going right now, with how busy each keeps the GPU
+  - "Auto-paused: GPU free, folding again in 25 s": the countdown
+  - "Auto-paused: checking the GPU": no reading yet (just after the tray
+    or the client started)
+- "Auto-pause could not restart folding: choose Fold" if the client did not
+  follow auto-pause's Fold (see [Resuming](#auto-pause))
 - progress of each work unit ("CPU work unit: 42.4%")
 - points per day, when the client reports them
 - "Stopped on battery" while the client package has stopped the client
   because the laptop runs on battery (see the client's README); it starts
   again when you plug in. This is only shown in the tooltip, never as a
   notification.
+- "Settings not used, defaults instead (line 2: ...)" if the settings file
+  has a mistake; see [Settings](#settings)
 
 ## The menu
 
@@ -71,13 +80,37 @@ auto-pause has nothing to do.
   never pauses folding.
 - **Pausing:** the tray pauses the groups that are folding, and a
   notification and the tooltip name the program that caused it.
-- **Resuming:** once nothing is above the threshold, it waits 30 seconds and
-  folds again. It only resumes pauses that it made itself; a pause you made
+- **What keeps the pause going:** the program that caused the pause, every
+  time it goes above the threshold again; any other program only if it is
+  busy steadily, that is above the threshold in at least half of the
+  readings of the last 10 seconds. Either one starts the 30-second countdown
+  again. A single short spike from a browser or Steam's web view does not.
+  (Before 0.1.2 any single spike did, which could keep folding paused for
+  good.) The trade-off: a game in a quiet scene still holds the pause,
+  because it caused it; another program that is busy only now and then
+  does not, and it could not have caused a pause either.
+- **Resuming:** once nothing keeps the pause going for 30 seconds, it folds
+  again. It only resumes pauses that it made itself; a pause you made
   (tray, web control or `fahctl`) is never undone.
+- **Checking that it worked:** after resuming, the tray watches for the
+  client to fold. If it has not after 10 seconds, it sends Fold again, three
+  times in all; then it tells you once (a notification and the tooltip) to
+  choose Fold yourself.
+- **Restarts:** while it holds a pause, the tray remembers it in
+  `~/.local/state/fah-tray/pause.json`. If the tray is restarted, crashes or
+  the computer reboots, the next tray takes the pause over and resumes it as
+  usual. It does so only for groups that the client still shows paused and
+  whose work units have not run since (the client adds to a unit's run time
+  whenever it stops running); if someone folded in between, the pause is
+  theirs and left alone. The file is deleted once folding resumes, or when
+  you pause or fold from the tray.
+- **Several resource groups:** auto-pause keeps track of each group it
+  paused. If you fold one of them yourself, it still resumes the others.
 - **Your choice wins:** if you fold while a game is running, the tray accepts
   that and does not pause again until the GPU has been free once.
-- **"Finish" survives:** a group that was set to Finish is set to Finish
-  again when it resumes. The client clears that flag on every pause.
+- **"Finish" survives:** a group that was set to Finish, before the pause
+  or during it (in the web control), is set to Finish again when it
+  resumes. The client clears that flag on every pause and every fold.
 - **Laptop battery:** see [Leaving the GPU alone](#leaving-the-gpu-alone).
 - Pausing on battery is a client setting (each group's `on_battery`, changed
   in the web control); the tray does not duplicate it.
@@ -108,7 +141,6 @@ client package can stop the client on battery (see the client's README).
 ### Settings
 
 `~/.config/fah-tray/config.toml` is created with these defaults on first run.
-Restart the tray after editing it.
 
 ```toml
 auto_pause = true
@@ -116,12 +148,61 @@ gpu_threshold_percent = 10   # busier than this...
 sustain_seconds = 10         # ...for this long counts as "needs the GPU"
 resume_delay_seconds = 30    # fold again this long after the GPU is free
 ignore = []                  # e.g. ["obs*", "blender"]
+debug = false                # see "Debug log" below
 ```
 
 Names in `ignore` are process names as `ps -o comm= -p <pid>` shows them (at
 most 15 characters). A trailing `*` matches every name that starts with the
-rest. A misspelt setting is reported when the tray starts (run `fah-tray` in
-a terminal to see it), and the defaults are used.
+rest. Numbers must be whole numbers (`8`, not `8.5`).
+
+If the file has a mistake, the tray uses all the defaults and its tooltip
+says where the mistake is, e.g. "Settings not used, defaults instead (line
+2: invalid type: floating point `8.5`, expected u32)".
+
+Restart the tray after editing the file. This works in fish and in bash:
+
+```bash
+pkill -x fah-tray; setsid -f fah-tray >/dev/null 2>&1
+```
+
+A pause that auto-pause holds survives the restart (see "Restarts" above).
+
+### Debug log
+
+To find out why auto-pause paused, or did not resume, set `debug = true` in
+the settings and restart the tray. It then writes one line per event to
+`~/.local/state/fah-tray/debug.log`, each starting with the time in UTC:
+
+- programs above the threshold, with their percentages
+- pausing and why; spikes that were not counted, and why; the countdown
+  starting, restarting (and which program restarted it) and running out
+- Pause and Fold sent, the client confirming them, retries
+- the pause file written, deleted, found and taken over (or not)
+- GPU readings switched on and off, the client coming and going
+
+To read the last lines (fish and bash):
+
+```bash
+tail -n 50 ~/.local/state/fah-tray/debug.log
+```
+
+or `tail -f ~/.local/state/fah-tray/debug.log` to watch it live (Ctrl+C
+stops). Above 1 MB the log is renamed to `debug.log.old` and a new one is
+started, so the two never take more than about 2 MB. It holds program names,
+resource group names and what the tray did, nothing else. Program names can
+say what you run, so look through it before you share it. Set `debug =
+false` again when you are done.
+
+### Files
+
+| Path | What |
+| --- | --- |
+| `~/.config/fah-tray/config.toml` | Settings |
+| `~/.local/state/fah-tray/pause.json` | Only while auto-pause holds a pause |
+| `~/.local/state/fah-tray/debug.log`, `debug.log.old` | Only with `debug = true` |
+
+`$XDG_CONFIG_HOME` and `$XDG_STATE_HOME` replace `~/.config` and
+`~/.local/state` when they are set.
 
 ## Install
 
@@ -183,8 +264,9 @@ as read from the fah-client 8.5.6 source and the official web control:
 - Commands are what fahctl sends: `{"cmd": "state", "state": "fold"}`
   (`pause`, `finish`), with `"group": "<name>"` to target one group.
 - The client ignores a `state` command whose time, in whole seconds, is not
-  later than the previous one's. The tray therefore keeps state commands at
-  least 1.1 seconds apart.
+  later than the previous one's, and remembers that time even across
+  restarts. The tray therefore keeps state commands at least 1.1 seconds
+  apart, also across reconnections.
 
 If the client is not running or restarts, the tray tries again every second,
 so it shows the client again within a second or two of it starting. A
@@ -216,8 +298,12 @@ cargo test
 ```
 
 runs the unit tests: message parsing against a recording of real 8.5.6
-messages (`src/testdata/fah-client-8.5.6.json`), the auto-pause rules with
-fake GPU readings, the config file, the menu and tooltip.
+messages (`src/testdata/fah-client-8.5.6.json`, made in a test container,
+with the values that identify that client replaced by placeholders), the
+auto-pause rules with fake GPU readings and a pretend clock, the pause
+file, the debug log, the config file, the menu and tooltip. One test makes
+the GPU reader crash on purpose and prints a "panicked" message; that is
+expected.
 
 With a running client,
 
@@ -239,11 +325,18 @@ show once they are installed under `/usr/share/icons` (or copied to
 ## Known limits
 
 - If you pause from the web control or `fahctl` *while* auto-pause already
-  holds a pause, the tray cannot tell (the client was already paused) and
-  will resume when the GPU is free. Pausing from the tray menu is fine.
-- Auto-pause forgets its pause if the tray is restarted while it holds one;
-  fold by hand in that case.
+  holds a pause (or while it is still sending Fold again because the client
+  did not follow the first one), the tray cannot tell (the client was
+  already paused) and will resume when the GPU is free. Pausing from the
+  tray menu is fine.
+- If someone folds and pauses a group again while no tray is running, a new
+  tray can only tell from the work units' run times. A unit that never
+  started running in between (still downloading, say) does not change its
+  run time, so that pause would be taken for auto-pause's and resumed.
 - In rare cases a command is dropped. For example, if the web control set the
-  state within the same second on a computer whose clock is ahead, the client
-  ignores the tray's command. Auto-pause notices that its pause did not
-  happen and tries again 10 seconds later.
+  state on a computer whose clock is ahead, the client ignores the tray's
+  commands until that time has passed. Auto-pause notices: it tries a pause
+  again 10 seconds later, and a Fold up to three times, 10 seconds apart.
+- The tooltip's countdown counts from the first free reading, and readings
+  come every 2 seconds, so folding can resume up to 2 seconds later than the
+  countdown says.

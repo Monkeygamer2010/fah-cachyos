@@ -1,5 +1,5 @@
 {
- "_about": "Real messages from fah-client 8.5.6 (93b9681) on ws://127.0.0.1:7396/api/websocket, recorded 2026-12-01. \"initial\" is the first message after connecting; each step lists the command sent and every message received afterwards.",
+ "_about": "Real messages from fah-client 8.5.6 (93b9681) on ws://127.0.0.1:7396/api/websocket, recorded 2026-12-01 in a throwaway test container. Values that identify that client or its work (client id, host name, CPU model, work unit id, server names and addresses) were replaced with placeholders. \"initial\" is the first message after connecting; each step lists the command sent and every message received afterwards.",
  "initial": {
   "info": {
    "version": "8.5.6",
@@ -7,18 +7,18 @@
    "os": "linux",
    "os_version": "6.18",
    "cpu": "amd64",
-   "cpu_brand": "Intel(R) Xeon(R) Processor @ 2.10GHz",
+   "cpu_brand": "Example CPU @ 2.10GHz",
    "cpus": 4,
    "gpus": {},
-   "mach_name": "vm",
-   "hostname": "vm",
+   "mach_name": "example-host",
+   "hostname": "example-host",
    "pid": 5114,
    "cwd": "/var/lib/fah-client",
    "mode": "Release",
    "revision": "93b96817a82ade9769fba3571ac697788f13357a",
    "has_battery": false,
    "on_battery": false,
-   "id": "WU53iXg99mQmMC7QTNt6I6EsUzMtZ87lVLLGBfbQUM4",
+   "id": "EXAMPLE-CLIENT-ID",
    "account": ""
   },
   "config": {
@@ -99,7 +99,7 @@
      "units",
      0,
      "id",
-     "ZclzEBRaPxXawfGtvOmdohUTEv29fB2O_nL1epSP0yc"
+     "EXAMPLE-WORK-UNIT-ID"
     ],
     [
      "units",
@@ -239,7 +239,7 @@
      "assignment",
      {
       "time": "2026-12-01T03:13:28Z",
-      "ws": "vav17.fah.temple.edu",
+      "ws": "ws.example.org",
       "project": 15503,
       "deadline": 302400,
       "timeout": 172800,
@@ -261,29 +261,15 @@
      {
       "time": "2026-12-01T03:13:28Z",
       "cs": [
-       "129.32.209.201",
-       "129.32.209.203",
-       "129.32.209.204",
-       "129.32.209.205",
-       "129.32.209.206",
-       "129.32.209.207",
-       "highland3.seas.upenn.edu",
-       "vav22.fah.temple.edu",
-       "vav23.fah.temple.edu",
-       "vav24.fah.temple.edu",
-       "vav16.ocis.temple.edu",
-       "vav21.fah.temple.edu",
-       "vav20.fah.temple.edu",
-       "ds01.scs.illinois.edu",
-       "highland2.seas.upenn.edu",
-       "ds03.scs.illinois.edu"
+       "192.0.2.1",
+       "cs.example.org"
       ],
-      "server": 2166411720,
+      "server": 3221225985,
       "run": 2,
       "clone": 11,
       "gen": 72,
       "compression": "none",
-      "sha256": "X9ySZaG1DFRpJGZsh+A9FxrI07iUg9S7/Qnl4t3xf5A="
+      "sha256": "EXAMPLE-WORK-UNIT-HASH"
      }
     ],
     [
@@ -390,7 +376,7 @@
   {
    "sent": {
     "cmd": "dump",
-    "unit": "ZclzEBRaPxXawfGtvOmdohUTEv29fB2O_nL1epSP0yc"
+    "unit": "EXAMPLE-WORK-UNIT-ID"
    },
    "received": [
     [

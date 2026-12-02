@@ -50,6 +50,13 @@ pub struct Unit {
     pub active: bool,
     /// True if one of its GPUs is an NVIDIA GPU.
     pub uses_nvidia: bool,
+    /// The resource group it belongs to.
+    pub group: String,
+    /// The client's number for it (1, 2, 3...).
+    pub number: u64,
+    /// Seconds it has run, up to the last time it stopped. The client adds
+    /// to it whenever the unit stops running (pause_file.rs uses that).
+    pub run_time: u64,
 }
 
 /// Everything the rest of the program needs to know about the client.
@@ -106,6 +113,13 @@ impl ClientState {
             // anything unexpected: nothing to do.
             _ => {}
         }
+    }
+
+    /// The whole state as JSON, as the client would send it to a new
+    /// connection. Tests use it to start a second tray.
+    #[cfg(test)]
+    pub fn to_json(&self) -> Value {
+        self.data.clone()
     }
 
     /// Boils the JSON down to a `Summary`. Returns `None` before the first
@@ -265,6 +279,9 @@ fn read_units(units: &Value, gpus_info: &Value) -> Vec<Unit> {
                 // The client adds "pause_reason" whenever a unit may not run.
                 active: unit.get("pause_reason").is_none(),
                 uses_nvidia,
+                group: text(&unit["group"]),
+                number: unit["number"].as_u64().unwrap_or(0),
+                run_time: unit["run_time"].as_u64().unwrap_or(0),
             });
         }
     }

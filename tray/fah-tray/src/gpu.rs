@@ -35,6 +35,16 @@ const PCI_DEVICES: &str = "/sys/bus/pci/devices";
 /// `control` (see `should_read_gpu` in autopause.rs). Stops when the main
 /// loop is gone.
 pub fn monitor(events: Sender<Event>, control: Receiver<bool>) {
+    monitor_with(events, control, gpu_processes);
+}
+
+/// `monitor`, with the function that reads the GPU passed in, so a test can
+/// pass a fake one.
+fn monitor_with(
+    events: Sender<Event>,
+    control: Receiver<bool>,
+    read: fn() -> Result<Vec<GpuProcess>, String>,
+) {
     let mut reading = false;
     loop {
         // Wait for the next reading, or for the main loop to change its mind.
@@ -43,7 +53,16 @@ pub fn monitor(events: Sender<Event>, control: Receiver<bool>) {
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return,
         }
-        if reading && events.send(Event::Gpu(gpu_processes())).is_err() {
+        if !reading {
+            continue;
+        }
+        // A bug in NVML or in the library around it can "panic" (crash this
+        // thread). catch_unwind turns that into an error, so this thread
+        // keeps running and auto-pause keeps working; otherwise readings
+        // would stop for good, and a pause of ours would never end.
+        let result = std::panic::catch_unwind(read)
+            .unwrap_or_else(|_| Err("reading the GPU failed unexpectedly".to_string()));
+        if events.send(Event::Gpu(result)).is_err() {
             return;
         }
     }
@@ -266,8 +285,8 @@ mod tests {
         let quiet = POLL_INTERVAL + Duration::from_millis(500);
         assert!(readings.recv_timeout(quiet).is_err());
 
-        // On: a reading comes at once (an error here, as this test machine
-        // has no NVIDIA GPU, but a reading all the same).
+        // On: a reading comes at once (an error on a machine without an
+        // NVIDIA GPU, a list on one with, but a reading either way).
         control.send(true).unwrap();
         let first = readings.recv_timeout(Duration::from_secs(1));
         assert!(matches!(first, Ok(Event::Gpu(_))));
@@ -276,6 +295,28 @@ mod tests {
         control.send(false).unwrap();
         while readings.try_recv().is_ok() {} // a reading that was on its way
         assert!(readings.recv_timeout(quiet).is_err());
+    }
+
+    /// Panics the first time it is called, then finds nothing.
+    fn crashes_once() -> Result<Vec<GpuProcess>, String> {
+        static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        if CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+            panic!("a bug in the GPU library (this panic is part of a test)");
+        }
+        Ok(Vec::new())
+    }
+
+    #[test]
+    fn the_monitor_survives_a_crash_while_reading() {
+        let (events, readings) = mpsc::channel();
+        let (control, control_receiver) = mpsc::channel();
+        std::thread::spawn(move || monitor_with(events, control_receiver, crashes_once));
+        control.send(true).unwrap();
+        let wait = POLL_INTERVAL + Duration::from_secs(1);
+        let first = readings.recv_timeout(wait);
+        assert!(matches!(first, Ok(Event::Gpu(Err(_)))), "{first:?}");
+        let second = readings.recv_timeout(wait);
+        assert!(matches!(second, Ok(Event::Gpu(Ok(_)))), "{second:?}");
     }
 
     #[test]
