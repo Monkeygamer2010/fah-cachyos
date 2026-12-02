@@ -50,6 +50,11 @@ auditable.
 | `/usr/bin/fah-client` | The client, built from `fah-client-bastet` with `cbang` linked statically |
 | `/usr/bin/fahctl` | Upstream's `scripts/fahctl`, a command-line remote (`fahctl fold`, `pause`, `finish`, `state`, `groups`) |
 | `/usr/lib/systemd/system/fah-client.service` | Upstream's `install/lin/fah-client.service`, unchanged. Runs as `fah-client`. |
+| `/usr/lib/systemd/system/fah-client.service.d/10-network-online.conf` | Starts the client after the network is up (see [Web Control](#how-fast-web-control-sees-changes)) |
+| `/usr/lib/systemd/system/fah-client.service.d/20-battery.conf` | Runs the battery check when the client starts (see [On battery](#on-battery)) |
+| `/usr/lib/systemd/system/fah-client-battery.service` | Root one-shot service that stops or starts the client for the battery |
+| `/usr/lib/udev/rules.d/90-fah-client-battery.rules` | Starts that service when the charger is plugged in or out |
+| `/usr/lib/fah-cachyos-client/fah-client-battery` | The Python script that decides (`check`, `starting`, `status`) |
 | `/usr/share/polkit-1/rules.d/10-fah-client.rules` | Upstream's `install/lin/10-fah-client.rules`. Lets `fah-client` block sleep while folding. |
 | `/usr/lib/sysusers.d/fah-client.conf` | Creates the `fah-client` system user and group, and adds the user to `video` and `render` |
 | `/usr/lib/tmpfiles.d/fah-client.conf` | Makes `fah-client` the owner of `/var/lib/fah-client` and `/var/log/fah-client` |
@@ -112,6 +117,11 @@ sign in and configure folding. `fahctl` works too:
 fahctl state
 ```
 
+Right after the service starts, `fahctl` may say "Connection refused" for a
+second or two. `systemctl start` returns as soon as the program is launched,
+and the client only starts listening on port 7396 once it has opened its
+database and loaded its settings. Try again a moment later.
+
 ### GPU folding
 
 GPU folding needs an OpenCL driver (the `opencl-driver` optional dependency)
@@ -122,8 +132,9 @@ plus the OpenCL loader `ocl-icd`. The client `dlopen`s `libOpenCL.so.1`, and
 sudo pacman -S --needed opencl-nvidia ocl-icd
 ```
 
-The `fah-client` user is already in the `video` and `render` groups, so it
-can open the GPU device nodes. Restart the client after installing the driver.
+CUDA needs nothing extra: `libcuda.so` comes with `nvidia-utils`. The
+`fah-client` user is already in the `video` and `render` groups, so it can
+open the GPU device nodes. Restart the client after installing the driver.
 
 ### Notes on the build
 
@@ -156,6 +167,119 @@ can open the GPU device nodes. Restart the client after installing the driver.
     guards against libraries that cbang finds on your machine.
 
   Don't skip it with `--nocheck`.
+
+### On battery
+
+**Why:** while the client runs, even when paused, it keeps the NVIDIA GPU's
+device files (`/dev/nvidia0`, `nvidiactl`, `nvidia-uvm`) open. It opens CUDA
+and OpenCL at start-up to find GPUs and keeps them until it exits, so a
+laptop's GPU never powers down while the client runs. Pausing does not help;
+only stopping the client does. This package therefore stops the client on
+battery when the client's own setting says not to fold on battery.
+
+**The setting:** each resource group has an "on battery" option in Web
+Control (`groups.<name>.config.on_battery` in the client's state). A fresh
+client allows folding on battery. To use this feature, turn it off for every
+group.
+
+**What happens:**
+
+- **You unplug the charger** while the client runs, and no group allows
+  folding on battery: the client is stopped, and a marker
+  `/run/fah-cachyos-client/stopped-on-battery` records that this package
+  stopped it. If any group allows folding on battery, or the setting cannot be
+  read, nothing happens.
+- **You plug the charger back in:** if the marker is there, it is removed and
+  the client is started again. A client you stopped yourself is never
+  started.
+- **The laptop boots on battery:** the same check runs once the client has
+  started, and stops it if no group allows battery.
+- **You start the client yourself** while on battery (`systemctl start`, the
+  tray's "Start folding"): your choice wins. The marker is removed and the
+  client keeps running until the next time you unplug.
+
+AC versus battery is decided exactly as the client decides it (cbang's
+`LinPowerManagement`). There must be a power supply of type `Battery`, and the
+first one of type `Mains` must report `online` = 0. A desktop without a Mains
+supply is never on battery, so nothing happens there.
+
+**How it works:** a udev rule runs `systemctl --no-block start
+fah-client-battery.service` when a Mains supply changes, and so does the
+client's service once it has started. That root one-shot service runs
+`fah-client-battery check`, which reads the setting from
+`ws://127.0.0.1:7396/api/websocket` (like `fahctl`). It only acts on a
+*switch* to battery, never on repeated events, and remembers the last power
+source in `/run/fah-cachyos-client/power`. Just before the client starts,
+`fah-client-battery starting` tells a start by a person from a start at boot
+(`systemctl is-system-running` says `starting` during boot). There are no
+polkit rules, and nothing skips a password.
+
+See what it sees (no root needed):
+
+```bash
+/usr/lib/fah-cachyos-client/fah-client-battery status
+```
+
+See what it did:
+
+```bash
+journalctl -u fah-client-battery
+```
+
+Turn it off:
+
+```bash
+sudo systemctl mask fah-client-battery.service
+```
+
+### How fast Web Control sees changes
+
+Web Control (https://v8-5.foldingathome.org) reaches your client in two
+ways. Both are from reading the client and Web Control source:
+
+1. **Directly**, from the browser to `ws://127.0.0.1:7396` on the same
+   machine. Web Control tries this whenever the page is open, and after a
+   lost connection it tries again every second. Pause and Fold from the tray,
+   `fahctl` or the page show up at once this way, and a restarted client
+   reappears about a second after it starts listening. Whether the browser
+   lets a web page talk to `127.0.0.1` is up to the browser; if it blocks or
+   asks about "local network access", only the second way is left.
+2. **Through your Folding@home account.** The client logs in to an account
+   server ("node") over the internet, and Web Control shows every machine
+   linked to your account, even on other computers. Changes travel over this
+   connection within a second as well. The catch is at start-up: if the
+   client cannot reach the account servers, it waits 15 s, then 22 s, 34 s,
+   51 s and so on, up to 4 minutes, before trying again. A client that
+   started before the network was up can therefore take minutes to appear.
+
+Upstream's service only waits for `network.target`, which does not mean the
+network is connected. This package adds a drop-in that waits for
+`network-online.target` instead, so at boot the first account login normally
+works. What it cannot fix:
+
+- **Wi-Fi that only connects after you log in.** If the Wi-Fi password is
+  stored "for this user only" (in KWallet), there is no network until you log
+  in, and the client's first attempts at boot still fail. Check a connection
+  (use its name from `nmcli connection show`); an empty value means it
+  connects for all users at boot:
+
+  ```bash
+  nmcli -g connection.permissions connection show "My Wi-Fi"
+  ```
+
+- **Waking from sleep or changing networks.** The account connection drops
+  and the client starts again at the 15 s retry, so the machine can be gone
+  from the account view for up to about a minute.
+- **A brand-new client.** It is not linked to your account until a Web
+  Control page that is signed in connects to it directly and links it
+  ("Auto-linking client").
+
+To see when your client reached the account servers, compare the times of
+these lines with when it started:
+
+```bash
+grep -E "Opening Database|Logging into node account|Account websocket closed" /var/log/fah-client/log.txt
+```
 
 ### Migrating from the AUR `foldingathome` package
 

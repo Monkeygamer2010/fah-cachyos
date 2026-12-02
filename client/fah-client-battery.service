@@ -1,0 +1,18 @@
+# Stops the Folding@home client on battery when its "on battery" setting says
+# not to fold, and starts it again on AC power (installed as
+# /usr/lib/systemd/system/fah-client-battery.service).
+#
+# Started by /usr/lib/udev/rules.d/90-fah-client-battery.rules when the
+# charger is plugged in or out, and by fah-client.service once it is up
+# (fah-client.service.d/20-battery.conf), which covers booting on battery.
+# It is not enabled and has no [Install] section. To turn the feature off:
+#   sudo systemctl mask fah-client-battery.service
+
+[Unit]
+Description=Stop or start the Folding@home client when the power source changes
+# When both are starting (at boot), look at the client once it has started.
+After=fah-client.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/fah-cachyos-client/fah-client-battery check

@@ -48,6 +48,8 @@ pub struct Unit {
     pub ppd: u64,
     /// True while the unit is allowed to run (it has no "pause_reason").
     pub active: bool,
+    /// True if one of its GPUs is an NVIDIA GPU.
+    pub uses_nvidia: bool,
 }
 
 /// Everything the rest of the program needs to know about the client.
@@ -60,6 +62,9 @@ pub struct Summary {
     pub units: Vec<Unit>,
     /// Total points per day of the units that are running.
     pub ppd: u64,
+    /// A work unit is running (or about to) on an NVIDIA GPU. Only then
+    /// can auto-pause need to look at the GPU.
+    pub nvidia_unit_active: bool,
     pub version: String,
     pub web_url: String,
 }
@@ -111,8 +116,9 @@ impl ClientState {
         }
 
         let groups = read_groups(&self.data["groups"]);
-        let units = read_units(&self.data["units"]);
+        let units = read_units(&self.data["units"], &self.data["info"]["gpus"]);
         let ppd = units.iter().filter(|u| u.active).map(|u| u.ppd).sum();
+        let nvidia_unit_active = units.iter().any(|u| u.active && u.uses_nvidia);
 
         // Same order of checks as the Windows tray: failure first, then
         // "is anything active".
@@ -130,6 +136,7 @@ impl ClientState {
             groups,
             units,
             ppd,
+            nvidia_unit_active,
             version: text(&self.data["info"]["version"]),
             web_url: text(&self.data["info"]["url"]),
         })
@@ -240,23 +247,35 @@ fn read_groups(groups: &Value) -> Vec<Group> {
     result
 }
 
-/// Reads the `units` list.
-fn read_units(units: &Value) -> Vec<Unit> {
+/// Reads the `units` list. `gpus_info` is `info.gpus`, the client's list of
+/// GPUs (GPU id -> details); a unit's `gpus` holds ids from it.
+fn read_units(units: &Value, gpus_info: &Value) -> Vec<Unit> {
     let mut result = Vec::new();
     if let Some(list) = units.as_array() {
         for unit in list {
-            // A unit with GPUs assigned is a GPU unit.
-            let uses_gpu = unit["gpus"].as_array().is_some_and(|gpus| !gpus.is_empty());
+            let gpu_ids = unit["gpus"].as_array().cloned().unwrap_or_default();
+            let uses_nvidia = gpu_ids
+                .iter()
+                .any(|id| id.as_str().is_some_and(|id| is_nvidia(&gpus_info[id])));
             result.push(Unit {
-                kind: if uses_gpu { "GPU" } else { "CPU" },
+                // A unit with GPUs assigned is a GPU unit.
+                kind: if gpu_ids.is_empty() { "CPU" } else { "GPU" },
                 percent: unit["wu_progress"].as_f64().unwrap_or(0.0) * 100.0,
                 ppd: unit["ppd"].as_f64().unwrap_or(0.0).round() as u64,
                 // The client adds "pause_reason" whenever a unit may not run.
                 active: unit.get("pause_reason").is_none(),
+                uses_nvidia,
             });
         }
     }
     result
+}
+
+/// True if a GPU from `info.gpus` is made by NVIDIA. The client sets
+/// "type" to "nvidia" and "vendor" to the PCI vendor id 0x10de (4318);
+/// either is enough (both 8.5.6 and the newer client set them).
+fn is_nvidia(gpu: &Value) -> bool {
+    gpu["type"].as_str() == Some("nvidia") || gpu["vendor"].as_u64() == Some(0x10de)
 }
 
 /// True if folding has failed. The Windows tray checks for work units with
@@ -423,6 +442,54 @@ mod tests {
         assert_eq!(summary.units[0].percent, 42.5);
         assert_eq!(summary.units[1].kind, "GPU");
         assert_eq!(summary.ppd, 19935 + 2_500_000);
+    }
+
+    /// A client folding on one NVIDIA and one AMD GPU, in the format of
+    /// info.gpus (GPUResource.cpp): id -> type, vendor, description...
+    fn state_with_gpus() -> ClientState {
+        let mut state = state_after(1);
+        state.apply(serde_json::json!(["info", "gpus", "gpu:01:00.0",
+            {"type": "nvidia", "vendor": 4318, "device": 10400, "supported": true,
+             "description": "AD107M [GeForce RTX 4060 Max-Q / Mobile]"}]));
+        state.apply(serde_json::json!(["info", "gpus", "gpu:03:00.0",
+            {"type": "amd", "vendor": 4098, "supported": true}]));
+        state
+    }
+
+    #[test]
+    fn the_recorded_cpu_unit_is_not_on_an_nvidia_gpu() {
+        let summary = state_after(1).summary().unwrap();
+        assert!(!summary.units[0].uses_nvidia);
+        assert!(!summary.nvidia_unit_active);
+    }
+
+    #[test]
+    fn a_running_unit_on_the_nvidia_gpu() {
+        let mut state = state_with_gpus();
+        state.apply(serde_json::json!(["units", 1, {"state": "RUN", "gpus": ["gpu:01:00.0"]}]));
+        let summary = state.summary().unwrap();
+        assert!(summary.units[1].uses_nvidia);
+        assert!(summary.nvidia_unit_active);
+
+        // Paused (it gets a pause_reason): no longer active.
+        state.apply(serde_json::json!(["units", 1, "pause_reason", "Paused"]));
+        assert!(!state.summary().unwrap().nvidia_unit_active);
+    }
+
+    #[test]
+    fn other_gpus_and_vendor_only_entries() {
+        let mut state = state_with_gpus();
+        state.apply(serde_json::json!(["units", 1, {"state": "RUN", "gpus": ["gpu:03:00.0"]}]));
+        assert!(!state.summary().unwrap().nvidia_unit_active, "AMD only");
+
+        // An entry with only the PCI vendor id still counts as NVIDIA.
+        state.apply(serde_json::json!(["info", "gpus", "gpu:04:00.0", {"vendor": 4318}]));
+        state.apply(serde_json::json!(["units", 1, "gpus", ["gpu:04:00.0"]]));
+        assert!(state.summary().unwrap().nvidia_unit_active);
+
+        // An id the client does not list (yet) does not count.
+        state.apply(serde_json::json!(["units", 1, "gpus", ["gpu:09:00.0"]]));
+        assert!(!state.summary().unwrap().nvidia_unit_active);
     }
 
     #[test]

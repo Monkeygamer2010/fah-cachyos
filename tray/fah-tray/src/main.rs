@@ -8,8 +8,9 @@
 //! ```text
 //!   client.rs  (WebSocket) --+
 //!   gpu.rs     (GPU monitor) +--> Event channel --> main loop (app.rs) --> tray (tray.rs)
-//!   tray.rs    (menu clicks) +                           |
-//!   desktop.rs (systemctl)  -+                           +--> Command channel --> client.rs
+//!   tray.rs    (menu clicks) +                         |  |
+//!   desktop.rs (systemctl)  -+                         |  +--> Command channel --> client.rs
+//!                                                      +-----> GPU control (on/off) --> gpu.rs
 //! ```
 
 mod app;
@@ -24,6 +25,7 @@ mod tray;
 
 use ksni::blocking::TrayMethods;
 use std::os::linux::net::SocketAddrExt;
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::{SocketAddr, UnixListener};
 use std::sync::mpsc;
 use std::thread;
@@ -42,7 +44,8 @@ fn main() {
 
     let config = config::load();
 
-    // Two channels. Many senders, one receiver each:
+    // Two channels here, and a third for the GPU monitor below. Many
+    // senders, one receiver each:
     //  events:   everything -> main loop
     //  commands: main loop  -> WebSocket thread
     let (event_sender, event_receiver) = mpsc::channel::<Event>();
@@ -52,11 +55,17 @@ fn main() {
     let sender = event_sender.clone();
     thread::spawn(move || client::run(sender, command_receiver));
 
-    // The GPU monitor thread, only if auto-pause is on.
-    if config.auto_pause {
+    // The GPU monitor thread, only if auto-pause is on and there is an
+    // NVIDIA GPU to watch. It starts idle; the main loop switches its
+    // readings on and off through the `gpu_control` channel.
+    let gpu_control = if config.auto_pause && gpu::nvidia_gpu_present() {
+        let (gpu_control, control_receiver) = mpsc::channel::<bool>();
         let sender = event_sender.clone();
-        thread::spawn(move || gpu::monitor(sender));
-    }
+        thread::spawn(move || gpu::monitor(sender, control_receiver));
+        Some(gpu_control)
+    } else {
+        None
+    };
 
     // The tray icon. assume_sni_available(true): at login we may start
     // before Plasma's system tray is ready; wait for it instead of failing.
@@ -70,7 +79,7 @@ fn main() {
     };
 
     // The main loop: handle one event at a time, then show the result.
-    let mut app = App::new(config, command_sender, event_sender);
+    let mut app = App::new(config, command_sender, event_sender, gpu_control);
     while let Ok(event) = event_receiver.recv() {
         let flow = app.handle(event);
         let view = app.view();
@@ -90,8 +99,10 @@ fn main() {
 /// file and is released automatically when the process exits. Returns
 /// `None` if another fah-tray holds the name.
 fn single_instance_lock() -> Option<UnixListener> {
-    let user = std::env::var("USER").unwrap_or_default();
-    let name = format!("fah-tray-{user}");
+    // The user id, from the owner of /proc/self (this process). Unlike $USER
+    // it is always set, and two users never share it.
+    let uid = std::fs::metadata("/proc/self").ok()?.uid();
+    let name = format!("fah-tray-{uid}");
     let address = SocketAddr::from_abstract_name(name.as_bytes()).ok()?;
     UnixListener::bind_addr(&address).ok()
 }
