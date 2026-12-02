@@ -34,7 +34,9 @@ const READ_TIMEOUT: Duration = Duration::from_millis(200);
 const SILENCE_LIMIT: Duration = Duration::from_secs(40);
 /// The client drops a "state" command whose timestamp (in whole seconds) is
 /// not newer than the previous one (App::validateChange), so two commands
-/// in the same second would lose the second. Keep them this far apart.
+/// in the same second would lose the second. Keep them this far apart,
+/// also across reconnections: the client remembers the last time even
+/// when it restarts.
 const STATE_COMMAND_GAP: Duration = Duration::from_millis(1100);
 
 /// The folding states the client understands.
@@ -79,12 +81,14 @@ pub fn command_json(command: &Command) -> String {
 /// and commands to the client, reconnect when the connection drops. Returns
 /// only when the main loop has gone away.
 pub fn run(events: Sender<Event>, commands: Receiver<Command>) {
+    // When the last state command was sent, on any connection.
+    let mut last_state_command: Option<Instant> = None;
     loop {
         if let Ok(socket) = connect() {
             if events.send(Event::ClientConnected).is_err() {
                 return;
             }
-            match talk(socket, &events, &commands) {
+            match talk(socket, &events, &commands, &mut last_state_command) {
                 Ended::MainLoopGone => return,
                 // Stopping or restarting the client ends the connection;
                 // that is normal and the tray icon already shows it.
@@ -150,16 +154,16 @@ fn talk(
     mut socket: WebSocket<TcpStream>,
     events: &Sender<Event>,
     commands: &Receiver<Command>,
+    last_state_command: &mut Option<Instant>,
 ) -> Ended {
     let mut last_heard = Instant::now();
-    let mut last_state_command: Option<Instant> = None;
 
     loop {
         // 1. Send every command that is waiting.
         loop {
             match commands.try_recv() {
                 Ok(command) => {
-                    if let Err(error) = send(&mut socket, &command, &mut last_state_command) {
+                    if let Err(error) = send(&mut socket, &command, last_state_command) {
                         return ended_by(error);
                     }
                 }

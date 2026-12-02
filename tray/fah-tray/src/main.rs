@@ -45,7 +45,7 @@ fn main() {
         return;
     };
 
-    let config = config::load();
+    let (config, config_problem) = config::load();
 
     // Two channels here, and a third for the GPU monitor below. Many
     // senders, one receiver each:
@@ -90,6 +90,7 @@ fn main() {
         gpu_control,
         config::state_dir(),
     );
+    app.set_config_problem(config_problem);
     let mut shown = None;
     loop {
         let event = match event_receiver.recv_timeout(Duration::from_secs(1)) {
@@ -124,5 +125,14 @@ fn single_instance_lock() -> Option<UnixListener> {
     let uid = std::fs::metadata("/proc/self").ok()?.uid();
     let name = format!("fah-tray-{uid}");
     let address = SocketAddr::from_abstract_name(name.as_bytes()).ok()?;
-    UnixListener::bind_addr(&address).ok()
+    // A tray that was just told to quit (`pkill -x fah-tray` and a new one
+    // started right after) can hold the name a moment longer. Try for up to
+    // 2 seconds before deciding that another tray is running.
+    for _ in 0..20 {
+        if let Ok(listener) = UnixListener::bind_addr(&address) {
+            return Some(listener);
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    None
 }

@@ -66,6 +66,8 @@ pub struct App {
     auto_pause: Option<AutoPause>,
     /// The last reason the GPU could not be read, if any.
     gpu_problem: Option<String>,
+    /// What is wrong with the config file, if anything (config::load).
+    config_problem: Option<String>,
     /// Switches the GPU monitor's readings on and off (`None` when there is
     /// no GPU monitor: auto-pause is off, or there is no NVIDIA GPU).
     gpu_control: Option<Sender<bool>>,
@@ -146,6 +148,7 @@ impl App {
             state: ClientState::new(),
             auto_pause,
             gpu_problem,
+            config_problem: None,
             gpu_control,
             reading_gpu: false,
             battery_marker: PathBuf::from(BATTERY_MARKER),
@@ -162,6 +165,15 @@ impl App {
             events,
             notify: desktop::notify,
         }
+    }
+
+    /// Shows `problem` (from config::load) in the tooltip.
+    pub fn set_config_problem(&mut self, problem: Option<String>) {
+        if let Some(problem) = &problem {
+            self.log
+                .write(&format!("the config file was not used: {problem}"));
+        }
+        self.config_problem = problem;
     }
 
     /// Handles one event. Returns `Flow::Quit` when the tray should exit.
@@ -719,6 +731,16 @@ impl App {
 
     /// What the tray should show right now.
     pub fn view(&self) -> View {
+        let mut view = self.client_view();
+        if let Some(problem) = &self.config_problem {
+            view.lines
+                .push(format!("Settings not used, defaults instead ({problem})"));
+        }
+        view
+    }
+
+    /// The view without the config problem line.
+    fn client_view(&self) -> View {
         let Some(summary) = self.summary() else {
             // The client package stopped it because the laptop is on battery.
             let lines = if self.battery_marker.exists() {
@@ -1612,6 +1634,24 @@ mod tests {
         ] {
             assert!(lines.contains(&expected), "{expected:?} missing in:\n{log}");
         }
+    }
+
+    #[test]
+    fn a_mistake_in_the_config_file_is_shown() {
+        let (mut app, _commands) = app_after(1);
+        app.set_config_problem(Some("line 2: invalid type".to_string()));
+        assert_eq!(
+            app.view().lines.last().unwrap(),
+            "Settings not used, defaults instead (line 2: invalid type)"
+        );
+        app.handle(Event::ClientDisconnected);
+        assert_eq!(
+            app.view().lines,
+            vec![
+                "The client is not running",
+                "Settings not used, defaults instead (line 2: invalid type)"
+            ]
+        );
     }
 
     #[test]

@@ -285,8 +285,8 @@ mod tests {
         let quiet = POLL_INTERVAL + Duration::from_millis(500);
         assert!(readings.recv_timeout(quiet).is_err());
 
-        // On: a reading comes at once (an error here, as this test machine
-        // has no NVIDIA GPU, but a reading all the same).
+        // On: a reading comes at once (an error on a machine without an
+        // NVIDIA GPU, a list on one with, but a reading either way).
         control.send(true).unwrap();
         let first = readings.recv_timeout(Duration::from_secs(1));
         assert!(matches!(first, Ok(Event::Gpu(_))));

@@ -73,23 +73,25 @@ debug = false
 "#;
 
 /// Reads the config file, creating it with the defaults if it does not exist
-/// yet. Never fails: on any problem it prints why and uses the defaults, so
-/// the tray always starts.
-pub fn load() -> Config {
+/// yet. Never fails: on any problem it uses the defaults, so the tray always
+/// starts, and also returns a short description of the problem for the
+/// tooltip (the tray usually starts at login, where nobody sees what it
+/// prints).
+pub fn load() -> (Config, Option<String>) {
     let Some(path) = config_path() else {
         eprintln!("fah-tray: HOME is not set, using default settings");
-        return Config::default();
+        return (Config::default(), None);
     };
 
     match fs::read_to_string(&path) {
         Ok(text) => match parse(&text) {
-            Ok(config) => config,
+            Ok(config) => (config, None),
             Err(error) => {
                 eprintln!(
                     "fah-tray: {}: {error}; using default settings",
                     path.display()
                 );
-                Config::default()
+                (Config::default(), Some(short_problem(&error)))
             }
         },
         Err(_) => {
@@ -101,8 +103,24 @@ pub fn load() -> Config {
             if let Err(error) = written {
                 eprintln!("fah-tray: could not create {}: {error}", path.display());
             }
-            Config::default()
+            (Config::default(), None)
         }
+    }
+}
+
+/// Boils a TOML error message down to one line: "line 3: invalid type:
+/// floating point `8.5`, expected u32". The full message also draws the
+/// line with a marker under the mistake, which does not fit a tooltip.
+pub fn short_problem(error: &str) -> String {
+    let lines: Vec<&str> = error.lines().map(str::trim).collect();
+    let what = lines.iter().rev().find(|line| !line.is_empty());
+    let line_number = lines
+        .first()
+        .and_then(|first| first.split(" at line ").nth(1))
+        .and_then(|rest| rest.split(',').next());
+    match (line_number, what) {
+        (Some(number), Some(what)) => format!("line {number}: {what}"),
+        _ => what.unwrap_or(&"unreadable").to_string(),
     }
 }
 
@@ -153,5 +171,19 @@ mod tests {
     fn typos_are_reported() {
         assert!(parse("auto_paws = false").is_err());
         assert!(parse("gpu_threshold_percent = \"ten\"").is_err());
+    }
+
+    #[test]
+    fn problems_fit_on_one_line() {
+        let error = parse("auto_pause = true\ngpu_threshold_percent = 8.5").unwrap_err();
+        assert_eq!(
+            short_problem(&error),
+            "line 2: invalid type: floating point `8.5`, expected u32"
+        );
+        let error = parse("auto_paws = false").unwrap_err();
+        assert!(
+            short_problem(&error).starts_with("line 1: unknown field `auto_paws`"),
+            "{error}"
+        );
     }
 }
