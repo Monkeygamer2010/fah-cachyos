@@ -20,6 +20,7 @@ mod config;
 mod desktop;
 mod event;
 mod gpu;
+mod pause_file;
 mod state;
 mod tray;
 
@@ -27,8 +28,9 @@ use ksni::blocking::TrayMethods;
 use std::os::linux::net::SocketAddrExt;
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::{SocketAddr, UnixListener};
-use std::sync::mpsc;
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
+use std::time::Duration;
 
 use crate::app::{App, Flow};
 use crate::event::Event;
@@ -78,12 +80,29 @@ fn main() {
         }
     };
 
-    // The main loop: handle one event at a time, then show the result.
-    let mut app = App::new(config, command_sender, event_sender, gpu_control);
-    while let Ok(event) = event_receiver.recv() {
+    // The main loop: handle one event at a time, then show the result. If
+    // nothing happens for a second, handle a Tick instead.
+    let mut app = App::new(
+        config,
+        command_sender,
+        event_sender,
+        gpu_control,
+        config::state_dir(),
+    );
+    let mut shown = None;
+    loop {
+        let event = match event_receiver.recv_timeout(Duration::from_secs(1)) {
+            Ok(event) => event,
+            Err(RecvTimeoutError::Timeout) => Event::Tick,
+            Err(RecvTimeoutError::Disconnected) => break,
+        };
         let flow = app.handle(event);
+        // Only bother the tray (and Plasma) when something changed.
         let view = app.view();
-        handle.update(|tray| tray.view = view);
+        if shown.as_ref() != Some(&view) {
+            shown = Some(view.clone());
+            handle.update(|tray| tray.view = view);
+        }
         if flow == Flow::Quit {
             break;
         }

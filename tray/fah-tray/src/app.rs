@@ -3,14 +3,15 @@
 
 use std::path::PathBuf;
 use std::sync::mpsc::Sender;
-use std::time::Instant;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::autopause::{AutoPause, Decision, Settings, should_read_gpu};
+use crate::autopause::{AutoPause, Decision, Holding, Settings, should_read_gpu};
 use crate::client::{Command, FoldState};
 use crate::config::Config;
 use crate::desktop;
 use crate::event::{Event, MenuAction, ServiceAction};
 use crate::gpu::GpuProcess;
+use crate::pause_file::{self, SavedGroup, SavedPause, SavedUnit};
 use crate::state::{ClientState, Status, Summary};
 use crate::tray::View;
 
@@ -20,6 +21,12 @@ const DEFAULT_WEB_URL: &str = "https://v8-5.foldingathome.org/";
 /// Left by the client package while it has stopped the client because the
 /// laptop is on battery (client/fah_client_battery.py).
 const BATTERY_MARKER: &str = "/run/fah-cachyos-client/stopped-on-battery";
+
+/// After asking the client to fold again, wait this long for it to show
+/// folding before asking again...
+const RESUME_RETRY: Duration = Duration::from_secs(10);
+/// ...and ask at most this many times in all.
+const RESUME_ATTEMPTS: u32 = 3;
 
 /// Whether the main loop should keep going.
 #[derive(Debug, PartialEq, Eq)]
@@ -35,6 +42,18 @@ struct PausedGroup {
     /// It was set to "finish". Pausing clears that flag in the client
     /// (Config::setPaused), so we set it again when resuming.
     finishing: bool,
+    /// The client has shown this group paused. If it folds after that,
+    /// someone else made it fold, and the group is no longer ours.
+    seen_paused: bool,
+}
+
+/// Our Fold commands, until the client shows every group folding.
+struct Resuming {
+    /// The groups that still show paused.
+    groups: Vec<PausedGroup>,
+    /// When we last sent Fold, and how many times so far.
+    sent_at: Instant,
+    attempts: u32,
 }
 
 /// Everything the main loop knows.
@@ -53,7 +72,24 @@ pub struct App {
     reading_gpu: bool,
     /// See BATTERY_MARKER; a field so tests can use another file.
     battery_marker: PathBuf,
+    /// The groups auto-pause paused and has not resumed yet.
     paused_groups: Vec<PausedGroup>,
+    /// When that pause was made, in seconds since 1970 (for the file).
+    paused_at: u64,
+    /// Set while we wait for the client to follow our Fold.
+    resuming: Option<Resuming>,
+    /// The client did not follow our Fold; the tooltip says so.
+    resume_failed: bool,
+    /// Where we remember our pause between runs (see pause_file.rs), or
+    /// `None` for nowhere.
+    pause_file: Option<PathBuf>,
+    /// What that file holds now, as we wrote it.
+    saved_pause: Option<SavedPause>,
+    /// The file is read once, when the client's state first arrives.
+    pause_file_checked: bool,
+    /// The time of the event being handled (the tooltip's countdown uses
+    /// it). Tests set it through `handle_at`.
+    now: Instant,
     /// Commands for the WebSocket thread.
     commands: Sender<Command>,
     /// Handed to the systemctl threads so they can report back.
@@ -65,12 +101,14 @@ pub struct App {
 
 impl App {
     /// Sets up the main loop's state from the config. `gpu_control` talks to
-    /// the GPU monitor thread, if there is one (see main.rs).
+    /// the GPU monitor thread, if there is one (see main.rs). `state_dir` is
+    /// where the tray keeps its pause file (`None`: nowhere).
     pub fn new(
         config: Config,
         commands: Sender<Command>,
         events: Sender<Event>,
         gpu_control: Option<Sender<bool>>,
+        state_dir: Option<PathBuf>,
     ) -> App {
         let auto_pause = if config.auto_pause {
             Some(AutoPause::new(Settings::from_config(&config)))
@@ -94,6 +132,13 @@ impl App {
             reading_gpu: false,
             battery_marker: PathBuf::from(BATTERY_MARKER),
             paused_groups: Vec::new(),
+            paused_at: 0,
+            resuming: None,
+            resume_failed: false,
+            pause_file: state_dir.map(|dir| dir.join("pause.json")),
+            saved_pause: None,
+            pause_file_checked: false,
+            now: Instant::now(),
             commands,
             events,
             notify: desktop::notify,
@@ -107,37 +152,240 @@ impl App {
 
     /// `handle` with the time passed in, so tests can pretend time passes.
     pub fn handle_at(&mut self, event: Event, now: Instant) -> Flow {
+        self.now = now;
         let flow = match event {
             Event::ClientConnected | Event::ClientDisconnected => {
                 self.connected = matches!(event, Event::ClientConnected);
                 // Start over; a new connection begins with the full state.
                 self.state = ClientState::new();
-                self.tell_auto_pause_about_the_client();
+                self.after_client_change();
                 Flow::Continue
             }
             Event::ClientMessage(message) => {
                 self.state.apply(message);
-                self.tell_auto_pause_about_the_client();
+                self.after_client_change();
                 Flow::Continue
             }
             Event::Gpu(reading) => {
-                self.on_gpu(reading, now);
+                self.on_gpu(reading);
                 Flow::Continue
             }
+            // Only here so that the checks below run at least once a second.
+            Event::Tick => Flow::Continue,
             Event::Menu(action) => self.on_menu(action),
             Event::ServiceDone { action, success } => self.on_service_done(action, success),
         };
+        // After every event, whatever it was:
+        self.check_resume();
+        self.let_go_if_auto_pause_did();
+        self.update_pause_file();
         self.switch_gpu_readings();
         flow
     }
 
-    /// Lets auto-pause see every change of the client's paused state, also
-    /// between GPU readings (for example the user folding).
-    fn tell_auto_pause_about_the_client(&mut self) {
-        let client_paused = self.summary().map(|summary| summary.all_paused());
-        if let Some(auto_pause) = self.auto_pause.as_mut() {
-            auto_pause.client_changed(client_paused);
+    /// The client's state changed, or the connection did. Lets auto-pause
+    /// see every change of the paused state, also between GPU readings (for
+    /// example the user folding).
+    fn after_client_change(&mut self) {
+        let Some(summary) = self.summary() else {
+            return; // not connected: nothing to compare
+        };
+        if !self.pause_file_checked {
+            self.pause_file_checked = true;
+            self.adopt_saved_pause(&summary);
         }
+        self.follow_our_groups(&summary);
+        if !summary.all_paused() {
+            self.resume_failed = false;
+        }
+        let paused = self.client_paused(&summary);
+        if let Some(auto_pause) = self.auto_pause.as_mut() {
+            auto_pause.client_changed(Some(paused));
+        }
+    }
+
+    /// What auto-pause should take as "the client is paused". While we hold
+    /// a pause: are all the groups we paused still paused? Otherwise: is
+    /// every group paused? With several groups this matters: if you fold
+    /// one of the groups we paused, the others are still ours to resume.
+    fn client_paused(&self, summary: &Summary) -> bool {
+        if self.paused_groups.is_empty() {
+            return summary.all_paused();
+        }
+        self.paused_groups.iter().all(|ours| {
+            summary
+                .groups
+                .iter()
+                .any(|group| group.name == ours.name && group.paused)
+        })
+    }
+
+    /// Keeps track of the groups we paused: notes when the client shows
+    /// them paused, and lets go of a group that someone folded again after
+    /// that (or that was deleted).
+    fn follow_our_groups(&mut self, summary: &Summary) {
+        self.paused_groups.retain_mut(|ours| {
+            let group = summary.groups.iter().find(|group| group.name == ours.name);
+            match group {
+                None => false,
+                Some(group) if group.paused => {
+                    ours.seen_paused = true;
+                    true
+                }
+                // Folding: still ours only if our pause has not arrived yet.
+                Some(_) => !ours.seen_paused,
+            }
+        });
+    }
+
+    /// Reads the pause file an earlier run of the tray left (see
+    /// pause_file.rs) and takes over the groups that are still paused
+    /// exactly as it left them. Anything else in it is out of date.
+    fn adopt_saved_pause(&mut self, summary: &Summary) {
+        let Some(saved) = self.pause_file.as_deref().and_then(pause_file::load) else {
+            return;
+        };
+        let groups: Vec<PausedGroup> = saved
+            .groups
+            .iter()
+            .filter(|saved_group| {
+                let still_paused = summary
+                    .groups
+                    .iter()
+                    .any(|group| group.name == saved_group.name && group.paused);
+                still_paused && saved_group.units == units_of(summary, &saved_group.name)
+            })
+            .map(|saved_group| PausedGroup {
+                name: saved_group.name.clone(),
+                finishing: saved_group.finishing,
+                seen_paused: true,
+            })
+            .collect();
+        // Without a GPU monitor we could never see the GPU free again.
+        let can_watch = self.gpu_control.is_some();
+        match self.auto_pause.as_mut() {
+            Some(auto_pause) if !groups.is_empty() && can_watch => {
+                auto_pause.adopt(saved.programs.clone(), self.now);
+                self.paused_groups = groups;
+                self.paused_at = saved.paused_at;
+                self.saved_pause = Some(saved);
+            }
+            // Nothing left to take over (or auto-pause is off now): the
+            // file is out of date. update_pause_file deletes it.
+            _ => self.saved_pause = Some(saved),
+        }
+    }
+
+    /// If auto-pause let go of its pause (someone folded, or our pause never
+    /// showed up), the groups are no longer ours.
+    fn let_go_if_auto_pause_did(&mut self) {
+        let holding = self
+            .auto_pause
+            .as_ref()
+            .is_some_and(|auto_pause| auto_pause.holding_pause());
+        if !holding {
+            self.paused_groups.clear();
+        }
+    }
+
+    /// After we asked the client to fold again: checks that it did, asks
+    /// again every RESUME_RETRY if not, and gives up after RESUME_ATTEMPTS.
+    fn check_resume(&mut self) {
+        let Some(summary) = self.summary() else {
+            return; // not connected: ask again once it is back
+        };
+        let Some(resuming) = self.resuming.as_mut() else {
+            return;
+        };
+        // A group that folds is done, even if someone pauses it again later.
+        resuming.groups.retain(|ours| {
+            summary
+                .groups
+                .iter()
+                .any(|group| group.name == ours.name && group.paused)
+        });
+        if resuming.groups.is_empty() {
+            self.resuming = None;
+            return;
+        }
+        if self.now.duration_since(resuming.sent_at) < RESUME_RETRY {
+            return;
+        }
+        if resuming.attempts >= RESUME_ATTEMPTS {
+            // Something is wrong with the client; leave it to the user.
+            eprintln!("fah-tray: the client did not fold again; giving up");
+            self.resuming = None;
+            self.resume_failed = true;
+            if let Some(auto_pause) = self.auto_pause.as_mut() {
+                auto_pause.forget_resume();
+            }
+            (self.notify)(
+                "Folding did not resume",
+                "The client did not follow auto-pause. Choose Fold in the tray menu.",
+                "fah-tray-error",
+            );
+            return;
+        }
+        resuming.attempts += 1;
+        resuming.sent_at = self.now;
+        let groups = resuming.groups.clone();
+        self.send_fold(&groups);
+    }
+
+    /// Keeps the pause file in step with the pause we hold (or are
+    /// resuming): writes it when that changes, deletes it when there is
+    /// none. While the client is away it is left as it is.
+    fn update_pause_file(&mut self) {
+        let Some(path) = self.pause_file.clone() else {
+            return;
+        };
+        let wanted = match self.summary() {
+            Some(summary) => self.pause_to_save(&summary),
+            None => self.saved_pause.clone(),
+        };
+        if wanted == self.saved_pause {
+            return;
+        }
+        let result = match &wanted {
+            Some(saved) => pause_file::save(&path, saved),
+            None => pause_file::delete(&path),
+        };
+        if let Err(error) = result {
+            eprintln!("fah-tray: cannot update {}: {error}", path.display());
+        }
+        self.saved_pause = wanted;
+    }
+
+    /// What the pause file should hold now.
+    fn pause_to_save(&self, summary: &Summary) -> Option<SavedPause> {
+        let groups = match &self.resuming {
+            Some(resuming) if self.paused_groups.is_empty() => &resuming.groups,
+            _ => &self.paused_groups,
+        };
+        if groups.is_empty() {
+            return None;
+        }
+        // While resuming, auto-pause has already forgotten the programs.
+        let programs = match &self.auto_pause {
+            Some(auto_pause) if auto_pause.holding_pause() => auto_pause.culprits().to_vec(),
+            _ => self
+                .saved_pause
+                .as_ref()
+                .map(|saved| saved.programs.clone())
+                .unwrap_or_default(),
+        };
+        Some(SavedPause {
+            paused_at: self.paused_at,
+            programs,
+            groups: groups
+                .iter()
+                .map(|group| SavedGroup {
+                    name: group.name.clone(),
+                    finishing: group.finishing,
+                    units: units_of(summary, &group.name),
+                })
+                .collect(),
+        })
     }
 
     /// Switches the GPU monitor on or off according to `should_read_gpu`,
@@ -174,7 +422,7 @@ impl App {
     }
 
     /// A new GPU reading: let auto-pause decide, then act on its decision.
-    fn on_gpu(&mut self, reading: Result<Vec<GpuProcess>, String>, now: Instant) {
+    fn on_gpu(&mut self, reading: Result<Vec<GpuProcess>, String>) {
         let processes = match reading {
             Ok(list) => {
                 self.gpu_problem = None;
@@ -191,7 +439,8 @@ impl App {
         };
 
         let summary = self.summary();
-        let client_paused = summary.as_ref().map(|s| s.all_paused());
+        let client_paused = summary.as_ref().map(|s| self.client_paused(s));
+        let now = self.now;
         let decision = match self.auto_pause.as_mut() {
             Some(auto_pause) => auto_pause.update(&processes, client_paused, now),
             None => return,
@@ -213,11 +462,18 @@ impl App {
             .map(|group| PausedGroup {
                 name: group.name.clone(),
                 finishing: group.finishing,
+                seen_paused: false,
             })
             .collect();
         for group in self.paused_groups.clone() {
             self.send(FoldState::Pause, Some(group.name));
         }
+        // Groups we were still resuming are still paused: ours again.
+        if let Some(resuming) = self.resuming.take() {
+            self.paused_groups.extend(resuming.groups);
+        }
+        self.paused_at = seconds_since_1970();
+        self.resume_failed = false;
         let body = format!(
             "{} is using the GPU. Folding continues {} seconds after it stops.",
             programs.join(", "),
@@ -226,16 +482,28 @@ impl App {
         (self.notify)("Folding paused", &body, "fah-tray-paused");
     }
 
-    /// Folds again in exactly the groups auto-pause paused.
+    /// Folds again in exactly the groups auto-pause paused. check_resume
+    /// then makes sure the client does.
     fn resume(&mut self) {
         // `take` moves the list out and leaves an empty one behind.
-        let groups = std::mem::take(&mut self.paused_groups);
-        for group in &groups {
-            self.send(FoldState::Fold, Some(group.name.clone()));
+        let mut groups = std::mem::take(&mut self.paused_groups);
+        // Folding clears "finish" too, so a group set to Finish during our
+        // pause (in the web control) is set to Finish again as well.
+        if let Some(summary) = self.summary() {
+            for ours in &mut groups {
+                let finishing = summary
+                    .groups
+                    .iter()
+                    .any(|group| group.name == ours.name && group.finishing);
+                ours.finishing |= finishing;
+            }
         }
-        for group in groups.iter().filter(|group| group.finishing) {
-            self.send(FoldState::Finish, Some(group.name.clone()));
-        }
+        self.send_fold(&groups);
+        self.resuming = Some(Resuming {
+            groups,
+            sent_at: self.now,
+            attempts: 1,
+        });
         (self.notify)(
             "Folding resumed",
             "The GPU is free again.",
@@ -243,13 +511,26 @@ impl App {
         );
     }
 
+    /// Sends Fold to each group, then Finish to those set to finish.
+    fn send_fold(&self, groups: &[PausedGroup]) {
+        for group in groups {
+            self.send(FoldState::Fold, Some(group.name.clone()));
+        }
+        for group in groups.iter().filter(|group| group.finishing) {
+            self.send(FoldState::Finish, Some(group.name.clone()));
+        }
+    }
+
     /// A tray menu item was clicked.
     fn on_menu(&mut self, action: MenuAction) -> Flow {
         match action {
             MenuAction::WebControl => desktop::open_url(&self.web_url()),
             MenuAction::Fold => {
-                // Auto-pause notices on its own that folding resumed.
+                // Auto-pause notices on its own that folding resumed. Our
+                // pause (if any) is over: update_pause_file deletes the file.
                 self.paused_groups.clear();
+                self.resuming = None;
+                self.resume_failed = false;
                 self.send(FoldState::Fold, None);
             }
             MenuAction::Pause => {
@@ -258,6 +539,8 @@ impl App {
                     auto_pause.user_paused();
                 }
                 self.paused_groups.clear();
+                self.resuming = None;
+                self.resume_failed = false;
                 self.send(FoldState::Pause, None);
             }
             MenuAction::Finish => {
@@ -361,15 +644,29 @@ impl App {
             Status::Paused | Status::NotRunning => summary.reason.clone(),
         });
 
-        let culprits = match &self.auto_pause {
-            Some(auto_pause) => auto_pause.culprits(),
-            None => &[],
+        let holding = match &self.auto_pause {
+            Some(auto_pause) => auto_pause.holding(self.now),
+            None => None,
         };
-        if !culprits.is_empty() {
-            lines.push(format!(
-                "Auto-paused: {} is using the GPU",
-                culprits.join(", ")
-            ));
+        match holding {
+            Some(Holding::InUse(programs)) => {
+                let programs: Vec<String> = programs
+                    .iter()
+                    .map(|(name, percent)| format!("{name} ({percent}%)"))
+                    .collect();
+                lines.push(format!(
+                    "Auto-paused: GPU in use by {}",
+                    programs.join(", ")
+                ));
+            }
+            Some(Holding::ResumingIn(seconds)) => lines.push(format!(
+                "Auto-paused: GPU free, folding again in {seconds} s"
+            )),
+            Some(Holding::Waiting) => lines.push("Auto-paused: checking the GPU".to_string()),
+            None => {}
+        }
+        if self.resume_failed {
+            lines.push("Auto-pause could not restart folding: choose Fold".to_string());
         }
         for unit in &summary.units {
             lines.push(format!("{} work unit: {:.1}%", unit.kind, unit.percent));
@@ -386,6 +683,29 @@ impl App {
             lines,
         }
     }
+}
+
+/// The work units of one group as the pause file stores them, sorted by
+/// number.
+fn units_of(summary: &Summary, group: &str) -> Vec<SavedUnit> {
+    let mut units: Vec<SavedUnit> = summary
+        .units
+        .iter()
+        .filter(|unit| unit.group == group)
+        .map(|unit| SavedUnit {
+            number: unit.number,
+            run_time: unit.run_time,
+        })
+        .collect();
+    units.sort_by_key(|unit| unit.number);
+    units
+}
+
+/// The current time in seconds since 1970.
+fn seconds_since_1970() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |time| time.as_secs())
 }
 
 /// 1234567 -> "1,234,567".
@@ -406,6 +726,7 @@ fn with_commas(number: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pause_file::{SavedGroup, SavedUnit};
     use serde_json::json;
     use std::path::Path;
     use std::sync::mpsc::{self, Receiver};
@@ -468,11 +789,11 @@ mod tests {
         config: Config,
         state_dir: Option<&Path>,
     ) -> (App, Receiver<Command>, Receiver<bool>) {
-        let _ = state_dir; // the App keeps no files yet
         let (commands, command_receiver) = mpsc::channel();
         let (events, _event_receiver) = mpsc::channel();
         let (gpu_control, gpu_control_receiver) = mpsc::channel();
-        let mut app = App::new(config, commands, events, Some(gpu_control));
+        let state_dir = state_dir.map(Path::to_path_buf);
+        let mut app = App::new(config, commands, events, Some(gpu_control), state_dir);
         app.notify = no_notification;
         (app, command_receiver, gpu_control_receiver)
     }
@@ -590,7 +911,7 @@ mod tests {
         assert!(
             app.view()
                 .lines
-                .contains(&"Auto-paused: steam is using the GPU".to_string())
+                .contains(&"Auto-paused: GPU in use by steam (50%)".to_string())
         );
 
         app.handle(gpu(&[])); // GPU free; with a 0 s delay this resumes at once
@@ -782,7 +1103,7 @@ mod tests {
     fn no_nvidia_gpu_switches_auto_pause_off() {
         let (commands, _command_receiver) = mpsc::channel();
         let (events, _event_receiver) = mpsc::channel();
-        let mut app = App::new(Config::default(), commands, events, None);
+        let mut app = App::new(Config::default(), commands, events, None, None);
         app.handle(Event::ClientConnected);
         let recording: serde_json::Value = serde_json::from_str(RECORDING).unwrap();
         app.handle(Event::ClientMessage(recording["initial"].clone()));
@@ -799,7 +1120,7 @@ mod tests {
         };
         let (commands, _command_receiver) = mpsc::channel();
         let (events, _event_receiver) = mpsc::channel();
-        let mut app = App::new(config, commands, events, None);
+        let mut app = App::new(config, commands, events, None, None);
         app.handle(Event::ClientConnected);
         app.handle(Event::ClientMessage(recording["initial"].clone()));
         assert_eq!(app.view().lines, vec!["Paused"]);
@@ -957,6 +1278,172 @@ mod tests {
         // The game ends: the "gpu" group folds again.
         app.handle_at(gpu(&[]), t + secs(6));
         assert_eq!(sent(&commands), vec![command(FoldState::Fold, "gpu")]);
+    }
+
+    // --- The pause file and asking again -------------------------------------
+
+    /// What the pause file in `dir` holds, if anything.
+    fn saved_in(dir: &TempDir) -> Option<SavedPause> {
+        pause_file::load(&dir.0.join("pause.json"))
+    }
+
+    #[test]
+    fn the_pause_file_follows_our_pause() {
+        let dir = TempDir::new("file");
+        let t = Instant::now();
+        let (mut app, commands, _control) = app_in(quick_config(), Some(&dir.0), 1);
+        assert_eq!(saved_in(&dir), None);
+        app.handle_at(gpu(&[("steam", 50)]), t);
+        pause_takes_effect(&mut app);
+        let saved = saved_in(&dir).expect("written when pausing");
+        assert_eq!(saved.programs, vec!["steam"]);
+        assert_eq!(
+            saved.groups,
+            vec![SavedGroup {
+                name: String::new(),
+                finishing: false,
+                // The run time the client reported when the unit paused.
+                units: vec![SavedUnit {
+                    number: 1,
+                    run_time: 18
+                }],
+            }]
+        );
+
+        // Fold is sent, but the file stays until the client really folds.
+        app.handle_at(gpu(&[]), t + secs(2));
+        assert_eq!(sent(&commands).len(), 2);
+        assert!(saved_in(&dir).is_some());
+        change(&mut app, json!(["groups", "", "config", "paused", false]));
+        assert_eq!(saved_in(&dir), None);
+    }
+
+    #[test]
+    fn your_own_pause_or_fold_deletes_the_pause_file() {
+        for action in [MenuAction::Pause, MenuAction::Fold] {
+            let dir = TempDir::new("menu");
+            let (mut app, _commands, _control) = app_in(quick_config(), Some(&dir.0), 1);
+            app.handle(gpu(&[("steam", 50)]));
+            pause_takes_effect(&mut app);
+            assert!(saved_in(&dir).is_some());
+            app.handle(Event::Menu(action));
+            assert_eq!(saved_in(&dir), None, "{action:?}");
+        }
+    }
+
+    #[test]
+    fn a_restarted_tray_leaves_a_pause_alone_if_the_group_ran_since() {
+        // The tray was not running while someone folded and paused again
+        // (web control, fahctl): the unit's run time grew. That pause is
+        // theirs now.
+        let dir = TempDir::new("ran-since");
+        let t = Instant::now();
+        let (mut app, _commands, _control) = app_in(quick_config(), Some(&dir.0), 1);
+        app.handle_at(gpu(&[("steam", 50)]), t);
+        pause_takes_effect(&mut app);
+        let mut client = app.state.to_json();
+        drop(app);
+        client["units"][0]["run_time"] = json!(25);
+
+        let (mut app, commands, _control) = new_app(quick_config(), Some(&dir.0));
+        connect(&mut app, client);
+        assert_eq!(saved_in(&dir), None, "out of date: deleted");
+        app.handle_at(gpu(&[]), t + secs(30));
+        app.handle_at(gpu(&[]), t + secs(32));
+        assert!(sent(&commands).is_empty());
+        assert_eq!(auto_pause_line(&app), "");
+    }
+
+    #[test]
+    fn a_restarted_tray_leaves_a_folding_client_alone() {
+        // Someone folded while no tray was running: nothing to take over.
+        let dir = TempDir::new("folding");
+        let (mut app, _commands, _control) = app_in(quick_config(), Some(&dir.0), 1);
+        app.handle(gpu(&[("steam", 50)]));
+        pause_takes_effect(&mut app);
+        let mut client = app.state.to_json();
+        drop(app);
+        client["groups"][""]["config"]["paused"] = json!(false);
+
+        let (mut app, commands, _control) = new_app(quick_config(), Some(&dir.0));
+        connect(&mut app, client);
+        assert_eq!(saved_in(&dir), None);
+        assert!(sent(&commands).is_empty());
+    }
+
+    #[test]
+    fn a_restarted_tray_shows_it_is_checking_the_gpu() {
+        let dir = TempDir::new("checking");
+        let (mut app, _commands, _control) = app_in(quick_config(), Some(&dir.0), 1);
+        app.handle(gpu(&[("steam", 50)]));
+        pause_takes_effect(&mut app);
+        let client = app.state.to_json();
+        drop(app);
+
+        let (mut app, _commands, _control) = new_app(quick_config(), Some(&dir.0));
+        connect(&mut app, client);
+        assert_eq!(auto_pause_line(&app), "Auto-paused: checking the GPU");
+    }
+
+    #[test]
+    fn asking_again_stops_after_three_tries() {
+        let t = Instant::now();
+        let (mut app, commands, _control) = app_with_gpu_control(1);
+        app.handle_at(gpu(&[("steam", 50)]), t);
+        pause_takes_effect(&mut app);
+        app.handle_at(gpu(&[]), t + secs(2)); // Fold, first time
+        for second in 3..=60 {
+            app.handle_at(Event::Tick, t + secs(second));
+        }
+        let folds: Vec<Command> = sent(&commands)
+            .into_iter()
+            .filter(|command| command.state == FoldState::Fold)
+            .collect();
+        assert_eq!(folds.len(), 3, "at 2, 12 and 22 s");
+        assert_eq!(
+            auto_pause_line(&app),
+            "Auto-pause could not restart folding: choose Fold"
+        );
+
+        // When the user folds, the message goes away and folding goes on.
+        app.handle(Event::Menu(MenuAction::Fold));
+        change(&mut app, json!(["groups", "", "config", "paused", false]));
+        assert_eq!(auto_pause_line(&app), "");
+    }
+
+    #[test]
+    fn finish_set_during_our_pause_is_kept() {
+        // In the web control, someone chooses Finish while auto-pause holds
+        // its pause. Folding clears "finish", so the tray sets it again.
+        let (mut app, commands) = app_after(1);
+        app.handle(gpu(&[("steam", 50)]));
+        pause_takes_effect(&mut app);
+        change(&mut app, json!(["groups", "", "config", "finish", true]));
+        app.handle(gpu(&[]));
+        let states: Vec<FoldState> = sent(&commands).iter().map(|c| c.state).collect();
+        assert_eq!(
+            states,
+            vec![FoldState::Pause, FoldState::Fold, FoldState::Finish]
+        );
+    }
+
+    #[test]
+    fn a_new_group_during_our_pause_changes_nothing() {
+        // E: a group added in the web control (it starts folding) while
+        // auto-pause holds its pause.
+        let (mut app, commands) = app_after(1);
+        app.handle(gpu(&[("steam", 50)]));
+        pause_takes_effect(&mut app);
+        change(
+            &mut app,
+            json!(["groups", "gpu", {"config": {"paused": false, "finish": false}}]),
+        );
+        app.handle(gpu(&[("steam", 50)]));
+        app.handle(gpu(&[]));
+        assert_eq!(
+            sent(&commands),
+            vec![command(FoldState::Pause, ""), command(FoldState::Fold, "")]
+        );
     }
 
     #[test]

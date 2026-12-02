@@ -21,6 +21,10 @@ pub enum Event {
     ClientDisconnected,
     /// A fresh reading from the GPU monitor, or why it could not be read.
     Gpu(Result<Vec<GpuProcess>, String>),
+    /// Sent by the main loop itself when nothing else happened for a
+    /// second, so that time-based checks (asking the client again to fold,
+    /// the countdown in the tooltip) run even when all is quiet.
+    Tick,
     /// The user clicked a tray menu item.
     Menu(MenuAction),
     /// A `systemctl start/stop fah-client` we ran has finished.

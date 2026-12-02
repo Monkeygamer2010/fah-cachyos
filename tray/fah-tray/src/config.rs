@@ -103,6 +103,16 @@ pub fn parse(text: &str) -> Result<Config, String> {
     toml::from_str(text).map_err(|error| error.to_string())
 }
 
+/// ~/.local/state/fah-tray, honouring $XDG_STATE_HOME: where the tray keeps
+/// files that are not settings (pause_file.rs). `None` if HOME is not set.
+pub fn state_dir() -> Option<PathBuf> {
+    let base = match std::env::var_os("XDG_STATE_HOME") {
+        Some(dir) if !dir.is_empty() => PathBuf::from(dir),
+        _ => PathBuf::from(std::env::var_os("HOME")?).join(".local/state"),
+    };
+    Some(base.join("fah-tray"))
+}
+
 /// ~/.config/fah-tray/config.toml, honouring $XDG_CONFIG_HOME.
 fn config_path() -> Option<PathBuf> {
     let base = match std::env::var_os("XDG_CONFIG_HOME") {
