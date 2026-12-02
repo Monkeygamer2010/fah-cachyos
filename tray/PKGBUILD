@@ -20,6 +20,7 @@ depends=(
   fah-cachyos-client
   glibc
   hicolor-icon-theme  # the icon directory our icons go into
+  kdialog     # the Settings menu's dialogs ("Custom…", "Add by name…", "Reset")
   libgcc
   libnotify   # notify-send
   systemd     # systemctl

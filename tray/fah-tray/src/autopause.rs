@@ -68,7 +68,7 @@ pub fn should_read_gpu(summary: Option<&Summary>, holding_our_pause: bool) -> bo
 }
 
 /// The settings auto-pause needs, taken from the config file.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Settings {
     pub threshold_percent: u32,
     pub sustain: Duration,
@@ -212,6 +212,22 @@ impl AutoPause {
     /// asked. If it folds later, that is someone else's doing.
     pub fn forget_resume(&mut self) {
         self.resumed_by_us = false;
+    }
+
+    /// Takes new settings from the Settings menu. Everything else stays as
+    /// it is, so a pause in progress goes on under the new rules: a new
+    /// resume delay counts from when the GPU became free, a new threshold
+    /// or ignore list applies from the next reading.
+    pub fn set_settings(&mut self, settings: Settings) {
+        self.notes.push(format!(
+            "settings now: above {}% for {} s pauses, resumes {} s after the GPU is free, \
+             ignoring [{}]",
+            settings.threshold_percent,
+            settings.sustain.as_secs(),
+            settings.resume_delay.as_secs(),
+            settings.ignore.join(", ")
+        ));
+        self.settings = settings;
     }
 
     /// True while a pause that auto-pause made is in effect.
@@ -505,15 +521,7 @@ impl AutoPause {
 
     /// True if `name` is the folding core, the desktop or in the ignore list.
     fn is_ignored(&self, name: &str) -> bool {
-        let built_in = ALWAYS_IGNORED
-            .iter()
-            .any(|pattern| name_matches(pattern, name));
-        let configured = self
-            .settings
-            .ignore
-            .iter()
-            .any(|pattern| name_matches(pattern, name));
-        built_in || configured
+        is_ignored(name, &self.settings.ignore)
     }
 }
 
@@ -524,6 +532,16 @@ fn with_percents(programs: &[(String, u32)]) -> String {
         .map(|(name, percent)| format!("{name} {percent}%"))
         .collect();
     parts.join(", ")
+}
+
+/// True if `name` never counts: the folding core, the desktop, or a name in
+/// `ignore` (the ignore list from the settings).
+pub fn is_ignored(name: &str, ignore: &[String]) -> bool {
+    let built_in = ALWAYS_IGNORED
+        .iter()
+        .any(|pattern| name_matches(pattern, name));
+    let configured = ignore.iter().any(|pattern| name_matches(pattern, name));
+    built_in || configured
 }
 
 /// `"obs*"` matches every name starting with "obs"; any other pattern must
@@ -539,9 +557,19 @@ pub fn name_matches(pattern: &str, name: &str) -> bool {
 mod tests {
     use super::*;
 
-    /// Default settings: 10%, 10 s, 30 s, nothing extra ignored.
+    /// The settings these tests were written for: 10%, 10 s, 30 s, nothing
+    /// extra ignored. (The defaults are now 8% and 5 s.)
+    fn ten_ten_thirty() -> Config {
+        Config {
+            gpu_threshold_percent: 10,
+            sustain_seconds: 10,
+            resume_delay_seconds: 30,
+            ..Config::default()
+        }
+    }
+
     fn auto_pause() -> AutoPause {
-        AutoPause::new(Settings::from_config(&Config::default()))
+        AutoPause::new(Settings::from_config(&ten_ten_thirty()))
     }
 
     /// A fake GPU reading.
@@ -649,10 +677,10 @@ mod tests {
 
     #[test]
     fn configured_ignore_list() {
-        // `..Config::default()` fills in every field not listed.
+        // `..ten_ten_thirty()` fills in every field not listed.
         let config = Config {
             ignore: vec!["obs*".to_string(), "blender".to_string()],
-            ..Config::default()
+            ..ten_ten_thirty()
         };
         let mut auto = AutoPause::new(Settings::from_config(&config));
         let t = Instant::now();
@@ -1006,6 +1034,28 @@ mod tests {
         assert_eq!(
             play(&mut auto, t, 12, 60, &[], true),
             vec![(42, Decision::Resume)]
+        );
+    }
+
+    #[test]
+    fn new_settings_keep_a_pause_going() {
+        let mut auto = auto_pause();
+        let t = Instant::now();
+        play(&mut auto, t, 0, 10, &[("steam", 80)], false);
+        play(&mut auto, t, 12, 20, &[("steam", 80)], true);
+        // Steam is still busy, then the user ignores it in the Settings menu
+        // and shortens the resume delay: the pause goes on, and ends 10 s
+        // after the first reading that no longer counts Steam.
+        let config = Config {
+            ignore: vec!["steam".to_string()],
+            resume_delay_seconds: 10,
+            ..ten_ten_thirty()
+        };
+        auto.set_settings(Settings::from_config(&config));
+        assert!(auto.holding_pause());
+        assert_eq!(
+            play(&mut auto, t, 22, 40, &[("steam", 80)], true),
+            vec![(32, Decision::Resume)]
         );
     }
 

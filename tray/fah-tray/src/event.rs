@@ -8,6 +8,7 @@
 //! one thread ever touches the state, so no locks are needed.
 
 use crate::gpu::GpuProcess;
+use crate::settings::{Change, Number};
 
 /// Something that happened, sent to the main loop.
 #[derive(Debug)]
@@ -34,8 +35,8 @@ pub enum Event {
     },
 }
 
-/// The tray menu items. `Copy` lets every menu item keep its own copy.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// The tray menu items. `Clone` lets every menu item keep its own copy.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MenuAction {
     WebControl,
     Fold,
@@ -45,6 +46,16 @@ pub enum MenuAction {
     StartFolding,
     QuitAndStop,
     CloseTray,
+    /// Change a setting now (a menu choice, or the answer from a dialog).
+    Change(Change),
+    /// Ask for an exact value in a dialog ("Custom…").
+    AskNumber(Number),
+    /// Ask for the name of a program to ignore ("Add by name…").
+    AskProgramName,
+    /// Ask whether to reset every setting ("Reset to defaults…").
+    AskReset,
+    OpenSettingsFile,
+    OpenDebugLog,
 }
 
 /// What we asked systemd to do with the fah-client service.
