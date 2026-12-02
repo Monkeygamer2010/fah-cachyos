@@ -8,7 +8,7 @@
 
 pkgname=fah-cachyos-client
 pkgver=8.5.6
-pkgrel=3
+pkgrel=4
 pkgdesc='Folding@home v8 client (fah-client), built from official source'
 arch=(x86_64)
 url='https://foldingathome.org/'
@@ -70,11 +70,11 @@ sha256sums=('7f683cdf6e7b4710ddb00d3a8709b2e548ff71e85df98ad9ec1e4105914cefcf'
             '4a9017a33a1bde500a0b9544dcda2965b7e3165253c1958f7092bce199edab59'
             'c6fd64bde478f5dc3e61a79ae2490e3069518ba07c4d5bf070adad6c2f2f9d0b'
             '5051ab7f0f76038ace0518d82d61288e19d7b9256b8ee5a80ae939b71a5edb5f'
-            '34ce93459e26b5e692c200d57345cf9a49ad3a62a110ae0fe6047b2db9ebce96'
+            '6a551eb1d3a7937a75b4ef4ecb30e53af9a22a91b9ff2d34f81ff205022c0575'
             '3e8dac6d24472d6e1f0344ba7c9ee074c38826c413ea37714c34855855020887'
             'edc2faebf60eb7ac62ab44d030ae8b5333e2280d4fb51f3d04922246efc6f46c'
             '046220942b1b4bd7fd5a05f06eaae5229f0717b5d9d7f25a17b6a7bb3e4a77d2'
-            'c54e83b399d9ed65566eae8dd9c651be42091ededf15834c694476d38cb9b22b'
+            '5663a723155ac178e5be5a74b0b63e312b51ce776d0dbc97279301883b4ee98c'
             '08e32132700b9b4ddd7b5a6226648d8fdf83ac5bc09402dcfa5cc2ce7217325d')
 
 build() {

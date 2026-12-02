@@ -3,6 +3,7 @@
 //! what each setting means).
 
 use serde::Deserialize;
+use std::ffi::OsString;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -144,15 +145,48 @@ pub fn parse(text: &str) -> Result<Config, String> {
 /// $XDG_CONFIG_HOME), or `under_home` inside the home directory if it is
 /// not set. `None` if HOME is not set either.
 fn base_dir(variable: &str, under_home: &str) -> Option<PathBuf> {
-    match std::env::var_os(variable) {
-        Some(dir) if !dir.is_empty() => Some(PathBuf::from(dir)),
-        _ => Some(PathBuf::from(std::env::var_os("HOME")?).join(under_home)),
+    choose_dir(
+        std::env::var_os(variable),
+        std::env::var_os("HOME"),
+        under_home,
+    )
+}
+
+/// `base_dir` without reading the environment, so it can be tested. The
+/// XDG Base Directory rules say to ignore a relative path in these
+/// variables: it would depend on the folder the tray was started from.
+fn choose_dir(
+    value: Option<OsString>,
+    home: Option<OsString>,
+    under_home: &str,
+) -> Option<PathBuf> {
+    match value {
+        Some(dir) if Path::new(&dir).is_absolute() => Some(PathBuf::from(dir)),
+        _ => Some(PathBuf::from(home?).join(under_home)),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn xdg_directories() {
+        let home = || Some(OsString::from("/home/someone"));
+        let dir = |text: &str| Some(OsString::from(text));
+        assert_eq!(
+            choose_dir(dir("/data/config"), home(), ".config"),
+            Some(PathBuf::from("/data/config"))
+        );
+        // Not set, empty or relative: the usual place in the home directory.
+        for value in [None, dir(""), dir("config"), dir("./config")] {
+            assert_eq!(
+                choose_dir(value, home(), ".config"),
+                Some(PathBuf::from("/home/someone/.config"))
+            );
+        }
+        assert_eq!(choose_dir(None, None, ".config"), None);
+    }
 
     #[test]
     fn missing_settings_use_defaults() {
