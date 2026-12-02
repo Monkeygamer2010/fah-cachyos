@@ -390,4 +390,26 @@ mod tests {
             assert!(number.choices().contains(&number.get(&defaults)));
         }
     }
+
+    #[test]
+    fn the_readme_uses_the_same_descriptions() {
+        // Line breaks in README.md do not matter, only the words.
+        let words = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let readme = words(include_str!("../../README.md"));
+        let mut descriptions: Vec<&str> = Number::ALL.iter().map(|n| n.description()).collect();
+        let switches = [
+            Switch::AutoPause,
+            Switch::Notifications,
+            Switch::Debug,
+            Switch::Autostart,
+        ];
+        descriptions.extend(switches.iter().map(|s| s.description()));
+        descriptions.push(IGNORE_DESCRIPTION);
+        for description in descriptions {
+            assert!(
+                readme.contains(&words(description)),
+                "README.md lacks: {description}"
+            );
+        }
+    }
 }

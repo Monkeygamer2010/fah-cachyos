@@ -30,6 +30,8 @@ Hover over the icon for the tooltip:
     or the client started)
 - "Auto-pause could not restart folding: choose Fold" if the client did not
   follow auto-pause's Fold (see [Resuming](#auto-pause))
+- "Auto-pause turned off: folding again" for a minute after you turn
+  auto-pause off in the Settings menu while it holds a pause
 - progress of each work unit ("CPU work unit: 42.4%")
 - points per day, when the client reports them
 - "Stopped on battery" while the client package has stopped the client
@@ -37,7 +39,7 @@ Hover over the icon for the tooltip:
   again when you plug in. This is only shown in the tooltip, never as a
   notification.
 - "Settings not used, defaults instead (line 2: ...)" if the settings file
-  has a mistake; see [Settings](#settings)
+  has a mistake; see [The settings file](#the-settings-file)
 
 ## The menu
 
@@ -49,6 +51,7 @@ Left or right click opens it.
 | Fold | Folds in all resource groups (like `fahctl fold`) |
 | Pause | Pauses all groups (like `fahctl pause`) |
 | Finish | Finishes the current work units, then stops (like `fahctl finish`). On a paused client it sends Fold first, since "finish" alone does not unpause. |
+| Settings | Every setting, changed at once; see [The Settings menu](#the-settings-menu) |
 | About | A notification with the tray and client versions |
 | Quit and stop folding | Runs `systemctl stop fah-client` (KDE asks for your password), then closes the tray. If you cancel the password dialog, folding and the tray keep running. |
 | Close tray only | Closes the tray; folding keeps running |
@@ -70,9 +73,16 @@ free. Never while you have paused, the client is stopped or not connected,
 the client waits for work, or it folds on the CPU only. On a CPU-only setup
 auto-pause has nothing to do.
 
-- **What counts:** any process that keeps the GPU more than 10% busy for 10
-  seconds in a row. No list of games is needed, so Steam, Lutris, Heroic,
-  emulators and anything else are all covered.
+- **What counts:** any process that keeps the GPU more than 8% busy for 5
+  seconds in a row (the defaults; see [The Settings menu](#the-settings-menu)).
+  No list of games is needed, so Steam, Lutris, Heroic, emulators and
+  anything else are all covered. Quiet scenes in some games keep the GPU
+  only 12-14% busy, which is why the defaults are this low.
+- **Which GPU a game uses:** on a hybrid laptop, native Linux games run on
+  the Intel GPU unless you set the Steam launch option `prime-run %command%`
+  (game Properties → General → Launch options); Proton games pick the NVIDIA
+  GPU on their own. Auto-pause only sees, and only needs to see, games on
+  the NVIDIA GPU, since only those slow down folding.
 - **What never counts:** the folding cores (`FahCore_*`) and the desktop
   (`kwin_wayland`, `kwin_x11`, `Xwayland`, `Xorg`, `plasmashell`), plus
   anything in your ignore list. On a hybrid laptop the desktop moves onto
@@ -83,14 +93,14 @@ auto-pause has nothing to do.
 - **What keeps the pause going:** the program that caused the pause, every
   time it goes above the threshold again; any other program only if it is
   busy steadily, that is above the threshold in at least half of the
-  readings of the last 10 seconds. Either one starts the 30-second countdown
-  again. A single short spike from a browser or Steam's web view does not.
+  readings of the last 10 seconds. Either one starts the resume countdown
+  (30 seconds by default) again. A single short spike from a browser or Steam's web view does not.
   (Before 0.1.2 any single spike did, which could keep folding paused for
   good.) The trade-off: a game in a quiet scene still holds the pause,
   because it caused it; another program that is busy only now and then
   does not, and it could not have caused a pause either.
-- **Resuming:** once nothing keeps the pause going for 30 seconds, it folds
-  again. It only resumes pauses that it made itself; a pause you made
+- **Resuming:** once nothing keeps the pause going for the resume time (30
+  seconds by default), it folds again. It only resumes pauses that it made itself; a pause you made
   (tray, web control or `fahctl`) is never undone.
 - **Checking that it worked:** after resuming, the tray watches for the
   client to fold. If it has not after 10 seconds, it sends Fold again, three
@@ -108,6 +118,8 @@ auto-pause has nothing to do.
   paused. If you fold one of them yourself, it still resumes the others.
 - **Your choice wins:** if you fold while a game is running, the tray accepts
   that and does not pause again until the GPU has been free once.
+- **Turning it off** in the Settings menu while it holds a pause folds again
+  right away, and the tooltip says so.
 - **"Finish" survives:** a group that was set to Finish, before the pause
   or during it (in the web control), is set to Finish again when it
   resumes. The client clears that flag on every pause and every fold.
@@ -138,28 +150,74 @@ The folding client itself is a bigger factor: while it runs, even paused, it
 keeps the GPU's device files open, so the GPU cannot sleep. That is why the
 client package can stop the client on battery (see the client's README).
 
-### Settings
+## The Settings menu
 
-`~/.config/fah-tray/config.toml` is created with these defaults on first run.
+**Settings** in the tray menu, just above About, has one submenu per
+setting, titled with its name and current value, e.g. "GPU threshold: 8%".
+Each starts with a line saying what the setting does, then the choices. A
+change applies at once, without restarting the tray, and a pause in
+progress goes on under the new settings. It is also saved in
+`~/.config/fah-tray/config.toml`.
+
+| Setting | What it does | Choices |
+| --- | --- | --- |
+| Auto-pause | Pause folding while a game or another program needs the NVIDIA GPU, and fold again once it is done. | on (default), off |
+| GPU threshold | A program counts as using the GPU when it keeps the GPU busier than this. | 3, 5, 6, **8**, 10, 15, 20 %, or Custom… (1-100) |
+| Pause after | How long a program must stay above the threshold before folding pauses. | 2, 3, **5**, 10, 15 s, or Custom… (1-60) |
+| Resume after | How long the GPU must be free before folding starts again. | 10, **30**, 60 s, 2, 5 min, or Custom… (5-3600 s) |
+| Ignored programs | Programs that never pause folding; a name ending in * matches every name starting with the rest. | see below |
+| Pause/resume notifications | Show a notification when auto-pause pauses or resumes folding; error messages always show. | on (default), off |
+| Debug log | Write what auto-pause sees and does to a log file, to find out why it paused or did not resume. | off (default), on; "Open debug log" while on |
+| Start the tray at login | Start this tray icon when you log in to Plasma. | on (default), off |
+
+Defaults are in bold. Below them: **Open settings file** opens
+`config.toml` in your text editor, and **Reset to defaults…** asks first,
+then sets every setting above except "Start the tray at login" back to its
+default.
+
+- **Custom…** opens a small window (KDE's `kdialog`) that explains the
+  setting and asks for a whole number. A number outside the range, or
+  anything else, is refused with a message saying what is allowed. A
+  custom value then shows in the menu as e.g. "12% (custom)".
+- **Ignored programs** lists the names in the list; click one to remove it.
+  **Add a program using the GPU now** lists the programs in the last GPU
+  reading, with how busy each kept the GPU; click one to ignore it. The
+  menu never reads the GPU itself (that could wake it up), so this list is
+  only filled while a work unit folds on the NVIDIA GPU. **Add by name…**
+  asks for a process name as `ps -o comm= -p <pid>` shows it (at most 15
+  characters). The folding cores (`FahCore_*`) and the desktop
+  (`kwin_wayland`, `kwin_x11`, `Xwayland`, `Xorg`, `plasmashell`) are
+  always ignored.
+- **Auto-pause** off while it holds a pause: folding starts again right
+  away. On again when it was off at start: the GPU monitor starts then.
+- **Start the tray at login** off writes
+  `~/.config/autostart/fah-tray.desktop` with `Hidden=true`, which hides the
+  package's `/etc/xdg/autostart/fah-tray.desktop`. That is what System
+  Settings → Autostart does too, so the two always agree.
+- **Without an NVIDIA GPU** the auto-pause settings say "unavailable: no
+  NVIDIA GPU found"; the others work. The whole menu also works while the
+  client is stopped.
+
+### The settings file
+
+`~/.config/fah-tray/config.toml` is created on first run. Every change in
+the Settings menu rewrites it, with each setting explained in a comment, so
+an older file also gets the current explanations. It is written to a
+temporary file first and then renamed, so a crash never leaves half a file.
+Defaults (they only apply to a new file and to Reset to defaults):
 
 ```toml
 auto_pause = true
-gpu_threshold_percent = 10   # busier than this...
-sustain_seconds = 10         # ...for this long counts as "needs the GPU"
-resume_delay_seconds = 30    # fold again this long after the GPU is free
+gpu_threshold_percent = 8
+sustain_seconds = 5
+resume_delay_seconds = 30
 ignore = []                  # e.g. ["obs*", "blender"]
-debug = false                # see "Debug log" below
+notifications = true
+debug = false
 ```
 
-Names in `ignore` are process names as `ps -o comm= -p <pid>` shows them (at
-most 15 characters). A trailing `*` matches every name that starts with the
-rest. Numbers must be whole numbers (`8`, not `8.5`).
-
-If the file has a mistake, the tray uses all the defaults and its tooltip
-says where the mistake is, e.g. "Settings not used, defaults instead (line
-2: invalid type: floating point `8.5`, expected u32)".
-
-Restart the tray after editing the file. This works in fish and in bash:
+You can also edit it by hand. Numbers must be whole numbers (`8`, not
+`8.5`). Then restart the tray (fish and bash):
 
 ```bash
 pkill -x fah-tray; setsid -f fah-tray >/dev/null 2>&1
@@ -167,10 +225,17 @@ pkill -x fah-tray; setsid -f fah-tray >/dev/null 2>&1
 
 A pause that auto-pause holds survives the restart (see "Restarts" above).
 
+If the file has a mistake, the tray uses all the defaults, the tooltip says
+where the mistake is (e.g. "Settings not used, defaults instead (line 2:
+invalid type: floating point `8.5`, expected u32)"), and the Settings menu
+shows the same and offers only **Open settings file** and **Reset to
+defaults…**. That way a change in the menu never overwrites the file you
+are fixing.
+
 ### Debug log
 
-To find out why auto-pause paused, or did not resume, set `debug = true` in
-the settings and restart the tray. It then writes one line per event to
+To find out why auto-pause paused, or did not resume, turn on Settings →
+Debug log. The tray then writes one line per event to
 `~/.local/state/fah-tray/debug.log`, each starting with the time in UTC:
 
 - programs above the threshold, with their percentages
@@ -179,6 +244,7 @@ the settings and restart the tray. It then writes one line per event to
 - Pause and Fold sent, the client confirming them, retries
 - the pause file written, deleted, found and taken over (or not)
 - GPU readings switched on and off, the client coming and going
+- settings changed in the menu
 
 To read the last lines (fish and bash):
 
@@ -187,11 +253,11 @@ tail -n 50 ~/.local/state/fah-tray/debug.log
 ```
 
 or `tail -f ~/.local/state/fah-tray/debug.log` to watch it live (Ctrl+C
-stops). Above 1 MB the log is renamed to `debug.log.old` and a new one is
+stops), or choose Settings → Debug log → Open debug log. Above 1 MB the log is renamed to `debug.log.old` and a new one is
 started, so the two never take more than about 2 MB. It holds program names,
 resource group names and what the tray did, nothing else. Program names can
-say what you run, so look through it before you share it. Set `debug =
-false` again when you are done.
+say what you run, so look through it before you share it. Turn it off again
+when you are done.
 
 ### Files
 
@@ -199,10 +265,11 @@ false` again when you are done.
 | --- | --- |
 | `~/.config/fah-tray/config.toml` | Settings |
 | `~/.local/state/fah-tray/pause.json` | Only while auto-pause holds a pause |
-| `~/.local/state/fah-tray/debug.log`, `debug.log.old` | Only with `debug = true` |
+| `~/.local/state/fah-tray/debug.log`, `debug.log.old` | Only with the debug log on |
+| `~/.config/autostart/fah-tray.desktop` | Only while "Start the tray at login" is off |
 
 `$XDG_CONFIG_HOME` and `$XDG_STATE_HOME` replace `~/.config` and
-`~/.local/state` when they are set.
+`~/.local/state` when they are set to an absolute path.
 
 ## Install
 
@@ -226,9 +293,9 @@ fail. `namcap PKGBUILD` reports the same thing as
 - `Unused shared library .../ld-linux-x86-64.so.2`, which is normal for Rust
   programs
 - "Dependency included, but may not be needed" for `fah-cachyos-client`,
-  `libnotify`, `systemd` and `xdg-utils`. The tray starts their programs
-  (`systemctl`, `notify-send`, `xdg-open`) or talks to the client over the
-  network, which namcap cannot see.
+  `kdialog`, `libnotify`, `systemd` and `xdg-utils`. The tray starts their
+  programs (`kdialog`, `notify-send`, `systemctl`, `xdg-open`) or talks to
+  the client over the network, which namcap cannot see.
 
 The package installs:
 
@@ -241,8 +308,8 @@ The package installs:
 | `/usr/share/doc/fah-cachyos-tray/` | This README and LEARNING.md |
 
 The autostart entry has `OnlyShowIn=KDE;`, so it only starts in Plasma
-sessions. To turn it off, open System Settings → Autostart and disable
-"Folding@home Tray". Starting it twice is harmless; the second copy notices
+sessions. To turn it off, use Settings → Start the tray at login in the
+tray menu, or System Settings → Autostart. Starting it twice is harmless; the second copy notices
 the first and exits.
 
 ## Talking to the client
@@ -301,7 +368,9 @@ runs the unit tests: message parsing against a recording of real 8.5.6
 messages (`src/testdata/fah-client-8.5.6.json`, made in a test container,
 with the values that identify that client replaced by placeholders), the
 auto-pause rules with fake GPU readings and a pretend clock, the pause
-file, the debug log, the config file, the menu and tooltip. One test makes
+file, the debug log, the config file, the Settings menu (its contents, the
+value checks, the rewritten file, and changes applied live), the menu and
+tooltip. One test makes
 the GPU reader crash on purpose and prints a "panicked" message; that is
 expected.
 
@@ -322,6 +391,23 @@ show once they are installed under `/usr/share/icons` (or copied to
 
 [LEARNING.md](LEARNING.md) walks through the code for Rust beginners.
 
+## Troubleshooting
+
+- **A red line in the machine log** (Web Control → your machine → Log) like
+  `HTTP_SERVICE_UNAVAILABLE ... Please wait (503)`: a Folding@home server is
+  busy and asks the client to try again later. The client does that by
+  itself; nothing is wrong on your computer.
+- **"Cannot show the settings dialog: kdialog is not installed"**: install
+  the `kdialog` package (the tray package depends on it), or edit the
+  settings file instead.
+- **A game does not pause folding:** check that it runs on the NVIDIA GPU
+  (see "Which GPU a game uses" above), then turn on the debug log and look
+  for "GPU above" lines while you play. A quiet game may need a lower GPU
+  threshold.
+- **Folding does not resume:** the tooltip says what holds the pause. If it
+  is not a game, add the program in Settings → Ignored programs → Add a
+  program using the GPU now.
+
 ## Known limits
 
 - If you pause from the web control or `fahctl` *while* auto-pause already
@@ -340,3 +426,7 @@ show once they are installed under `/usr/share/icons` (or copied to
 - The tooltip's countdown counts from the first free reading, and readings
   come every 2 seconds, so folding can resume up to 2 seconds later than the
   countdown says.
+- The tray reads the settings file when it starts. If you edit it by hand
+  while the tray runs, restart the tray: a change in the Settings menu
+  rewrites the file from the settings in use, so hand edits made since the
+  tray started would be lost.

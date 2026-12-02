@@ -6,7 +6,7 @@
 //! rule "never undo a pause the user made" it leaves it paused for good.
 //!
 //! The file is `~/.local/state/fah-tray/pause.json` (see
-//! `config::state_dir`). It looks like this:
+//! `config::Paths`). It looks like this:
 //!
 //! ```json
 //! {
