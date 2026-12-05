@@ -109,8 +109,7 @@ troubleshooting.
 
 ## Credits
 
-- The code, the packaging and the analysis behind them were written by
-  Claude, Anthropic's AI model, working in Claude Code.
+- The code, the packaging and the analysis behind them were written by Claude (Opus 5.5) in Claude Code.
 - [Monkeygamer2010](https://github.com/Monkeygamer2010) directed the project
   and tested it on real hardware (a hybrid-graphics laptop with an NVIDIA
   GPU, running CachyOS and KDE Plasma).
