@@ -1,0 +1,119 @@
+# Changelog
+
+What changed in each version of the two packages, newest first.
+
+- **fah-cachyos-tray**: the tray icon. Its version is in `tray/PKGBUILD`.
+- **fah-cachyos-client**: the Folding@home client package. Its version is
+  Folding@home's (8.5.6) plus a package release number (`pkgrel`), which
+  goes up when this repository changes the package but Folding@home's
+  release stays the same.
+
+To update, see [Updating](docs/INSTALL.md#8-updating).
+
+## 2026-12-02: tray 0.2.0, client 8.5.6-4
+
+### Tray 0.2.0
+
+- **New Settings menu** in the tray menu, just above About. Every setting
+  has its own submenu with a short explanation, and changes apply at once,
+  without restarting the tray and without losing a pause in progress:
+  - auto-pause on or off (turning it off while it holds a pause folds again
+    right away)
+  - GPU threshold, Pause after and Resume after, from a list or as an exact
+    value ("Custom…", checked before it is used)
+  - ignored programs: remove one with a click, add one that is using the
+    GPU right now, or add one by name
+  - pause/resume notifications (a new setting; error messages always show)
+  - debug log, with "Open debug log"
+  - start the tray at login
+  - open the settings file, and reset to defaults
+- The settings file is now rewritten by the menu, with every setting
+  explained in a comment. If the file has a mistake, the menu says so and
+  only offers to open or reset it, so it is never overwritten by accident.
+- New defaults: pause after 8% GPU use for 5 seconds (was 10% for 10
+  seconds), because quiet scenes in some games stayed below 10%. Existing
+  settings files keep their values.
+- Without an NVIDIA GPU, the auto-pause settings show as unavailable, with
+  the reason; everything else works.
+- Fixed: a client that accepts the connection but never answers could leave
+  the tray unable to reconnect; it now gives up after 5 seconds and tries
+  again.
+- `$XDG_CONFIG_HOME` and `$XDG_STATE_HOME` are only used when they hold an
+  absolute path, as the standard says.
+- Now depends on `kdialog`, for the Settings menu's dialogs.
+
+### Client 8.5.6-4
+
+- On battery, if the client did not answer within 60 seconds when asked for
+  its "on battery" setting, the battery check gave up until the charger was
+  plugged in again. It now checks again 2 minutes later.
+
+## 2026-12-02: tray 0.1.2, client 8.5.6-3
+
+### Tray 0.1.2
+
+- **Fixed: folding sometimes never resumed after an auto-pause.** In
+  particular:
+  - Restarting the tray (or a crash, or a reboot) while auto-pause held a
+    pause made the new tray think the pause was yours. The pause is now
+    remembered in `~/.local/state/fah-tray/pause.json` and taken over, as
+    long as nobody folded in between.
+  - Short spikes of GPU use from other programs (a browser, Steam's web
+    view) kept restarting the resume countdown. Now only the program that
+    caused the pause, or a program that is busy steadily, keeps it going.
+  - If the client did not follow the tray's Fold, nothing tried again. The
+    tray now checks, asks up to three times, then tells you.
+  - With several resource groups, folding one of them by hand made
+    auto-pause forget the others.
+- The tooltip says what keeps a pause going right now, with percentages,
+  and counts down to folding again.
+- A group set to Finish keeps that setting through an auto-pause.
+- New: an optional debug log of what auto-pause sees and does.
+- A mistake in the settings file is shown in the tooltip instead of only in
+  a terminal.
+- Restarting the tray quickly (`pkill`, then starting it again) no longer
+  ends with no tray at all.
+
+### Client 8.5.6-3
+
+- The recording of a real client used by the tests no longer contains
+  values that identify the test machine. The installed program is
+  unchanged.
+
+## 2026-12-01: tray 0.1.1, client 8.5.6-2
+
+### Tray 0.1.1
+
+- The tray no longer keeps a laptop's NVIDIA GPU awake: it only asks the GPU
+  how busy it is while auto-pause needs the answer, and never while the GPU
+  is asleep.
+- The tooltip says "Stopped on battery" while the client package has
+  stopped the client.
+- Reconnects within a second or two when the client restarts, and no longer
+  reports a normal client restart as an error.
+- Clearer messages when NVIDIA's driver or its NVML library is missing.
+
+### Client 8.5.6-2
+
+- **Stops on battery.** If none of your resource groups may fold on
+  battery, the client is stopped when you unplug the charger, so the NVIDIA
+  GPU can sleep, and started again when you plug it back in. A client you
+  start yourself is left running.
+- **Faster Web Control at boot.** The client now starts once the network is
+  up, so it logs in to your Folding@home account straight away instead of
+  retrying for minutes.
+
+## 2026-12-01: tray 0.1.0
+
+- First release of the tray icon for KDE Plasma: status icon and tooltip,
+  Fold, Pause, Finish, Web Control, starting and stopping the client, and
+  auto-pause while another program needs the NVIDIA GPU.
+
+## 2026-11-30: client 8.5.6-1
+
+- First release: builds Folding@home's client 8.5.6 and cbang from the
+  official release commits, checked against checksums, and installs the
+  client, `fahctl`, the systemd service and the system user. The service is
+  not started automatically.
+- 2026-12-01, still as 8.5.6-1: other users can no longer read
+  `/var/lib/fah-client`, which holds the client's private key.

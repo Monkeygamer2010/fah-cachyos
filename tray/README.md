@@ -164,7 +164,7 @@ progress goes on under the new settings. It is also saved in
 | Auto-pause | Pause folding while a game or another program needs the NVIDIA GPU, and fold again once it is done. | on (default), off |
 | GPU threshold | A program counts as using the GPU when it keeps the GPU busier than this. | 3, 5, 6, **8**, 10, 15, 20 %, or Custom… (1-100) |
 | Pause after | How long a program must stay above the threshold before folding pauses. | 2, 3, **5**, 10, 15 s, or Custom… (1-60) |
-| Resume after | How long the GPU must be free before folding starts again. | 10, **30**, 60 s, 2, 5 min, or Custom… (5-3600 s) |
+| Resume after | How long the GPU must be free before folding starts again. | 10 s, **30 s**, 1 min, 2 min, 5 min, or Custom… (5-3600 s) |
 | Ignored programs | Programs that never pause folding; a name ending in * matches every name starting with the rest. | see below |
 | Pause/resume notifications | Show a notification when auto-pause pauses or resumes folding; error messages always show. | on (default), off |
 | Debug log | Write what auto-pause sees and does to a log file, to find out why it paused or did not resume. | off (default), on; "Open debug log" while on |

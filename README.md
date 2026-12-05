@@ -1,2 +1,139 @@
 # fah-cachyos
-Folding@home v8 for CachyOS/Arch: a PKGBUILD that builds the official client from source, plus a KDE Plasma tray app in Rust with game-aware auto-pause and battery handling. If you have any issues with the tray icon please feel free to submit them.
+
+[![License: GPL-3.0](https://img.shields.io/badge/license-GPL--3.0-blue)](LICENSE)
+[![Arch Linux | CachyOS](https://img.shields.io/badge/Arch%20Linux%20%7C%20CachyOS-PKGBUILD-1793D1)](docs/INSTALL.md)
+[![KDE Plasma](https://img.shields.io/badge/desktop-KDE%20Plasma-1D99F3)](tray/README.md)
+[![Rust](https://img.shields.io/badge/tray-Rust-B7410E)](tray/fah-tray)
+
+[Folding@home](https://foldingathome.org/) lets your computer help scientists
+study diseases by simulating how proteins move. This repository packages the
+Folding@home v8 client for **Arch Linux and CachyOS**, built from
+Folding@home's official source code, and adds a **KDE Plasma tray icon**. The
+icon shows what folding is doing, pauses it while a game needs the NVIDIA
+GPU, and has a Settings menu. On laptops, the client stops on battery so the
+NVIDIA GPU can sleep.
+
+If you run into a problem, especially with the tray icon, please
+[open an issue](https://github.com/Monkeygamer2010/fah-cachyos/issues).
+
+## Features
+
+- **Built from official source.** The client package (`fah-cachyos-client`)
+  builds Folding@home's `fah-client` 8.5.6 and its `cbang` library from the
+  official release commits, each checked against a checksum. No prebuilt
+  client binary is downloaded. It replaces the AUR `foldingathome` package.
+- **A KDE Plasma tray icon** (`fah-cachyos-tray`, written in Rust):
+  - shows whether the client is folding, paused, failing or stopped, with
+    progress and points per day in the tooltip
+  - Fold, Pause, Finish, Web Control, and starting or stopping the client
+  - **game-aware auto-pause**: when a game (or any other program) keeps the
+    NVIDIA GPU busy, folding pauses, and it resumes once the GPU is free.
+    No list of games needed. It never undoes a pause you made yourself.
+  - a **Settings menu** where every change applies at once: auto-pause and
+    its thresholds, ignored programs, notifications, a debug log, starting
+    at login
+- **Battery-friendly on laptops.** If you tell Folding@home not to fold on
+  battery, the client package stops the client when you unplug and starts it
+  again when you plug in, so the NVIDIA GPU can power down. The tray itself
+  leaves the GPU alone unless auto-pause needs to look.
+- **Fast Web Control at boot.** The client waits for the network before it
+  starts, so your machine shows up in Folding@home's Web Control right away
+  instead of minutes later.
+
+## How it works
+
+```mermaid
+flowchart LR
+    Browser["Web Control<br/>(in your browser)"]
+    Servers["Folding@home servers"]
+    subgraph PC["Your computer"]
+        Tray["fah-tray<br/>tray icon"]
+        Client["fah-client<br/>systemd service"]
+        Battery["fah-client-battery<br/>stops/starts on battery"]
+        Core["FahCore<br/>science program"]
+        GPU["NVIDIA GPU"]
+    end
+    Tray <-->|"local WebSocket<br/>127.0.0.1:7396"| Client
+    Browser <-->|"same local WebSocket,<br/>or through your account"| Client
+    Client <-->|"work units, results,<br/>account"| Servers
+    Client -->|"runs"| Core
+    Core -->|"folds on"| GPU
+    Tray -.->|"reads GPU use,<br/>only when needed"| GPU
+    Battery -->|"systemctl stop / start"| Client
+```
+
+- **fah-client** runs in the background as a system service. It fetches work
+  from Folding@home, runs the science program (a "FahCore") on your CPU and
+  GPU, and sends the results back.
+- **Web Control** is Folding@home's web page for settings and status. It
+  talks to the client on your own computer.
+- **fah-tray** talks to the client the same way, and watches the NVIDIA GPU
+  to pause folding while something else needs it.
+- **fah-client-battery** runs when the charger is plugged in or out.
+
+## Screenshots
+
+There are no screenshots yet. They belong in [`docs/images/`](docs/images/).
+If you add one, please hide machine names, user names, team numbers and
+passkeys first (see [`docs/images/README.md`](docs/images/README.md)).
+
+## Quick start
+
+On Arch Linux or CachyOS with KDE Plasma, `base-devel` and `git` installed
+(these commands work in fish and bash):
+
+```bash
+git clone https://github.com/Monkeygamer2010/fah-cachyos.git
+cd fah-cachyos/client
+makepkg -si
+sudo systemctl enable --now fah-client
+cd ../tray
+makepkg -si
+setsid -f fah-tray >/dev/null 2>&1
+```
+
+Then click the tray icon and choose **Web Control** to set up folding. The
+**[full installation guide](docs/INSTALL.md)** explains each step, GPU
+drivers, first-time setup, laptops, updating, uninstalling and
+troubleshooting.
+
+## Documentation
+
+| Document | What it covers |
+| --- | --- |
+| [docs/INSTALL.md](docs/INSTALL.md) | Step-by-step guide for users |
+| [client/README.md](client/README.md) | The client package in detail: sources, files, battery handling, Web Control timing, updating to a new Folding@home release |
+| [tray/README.md](tray/README.md) | The tray in detail: menu, Settings, auto-pause rules, debug log, files |
+| [tray/LEARNING.md](tray/LEARNING.md) | A guided tour of the tray's Rust code for beginners |
+| [CHANGELOG.md](CHANGELOG.md) | What changed in each version |
+
+## Credits
+
+- The code, the packaging and the analysis behind them were written by Claude (Opus 5.5) in Claude Code.
+- [Monkeygamer2010](https://github.com/Monkeygamer2010) directed the project
+  and tested it on real hardware (a hybrid-graphics laptop with an NVIDIA
+  GPU, running CachyOS and KDE Plasma).
+- [Folding@home](https://foldingathome.org/) makes the client
+  ([fah-client-bastet](https://github.com/foldingathome/fah-client-bastet)),
+  the science cores and the research behind them.
+- [Cauldron Development](https://github.com/cauldrondevelopmentllc/cbang)
+  makes cbang, the C++ library the client is built on.
+
+## Not affiliated
+
+This is an independent community project. It is **not affiliated with,
+endorsed by or supported by Folding@home or CachyOS**. "Folding@home" and
+"CachyOS" are named only to say what this works with. The tray's icons are
+original drawings, not Folding@home's logo.
+
+## License
+
+- This repository (the PKGBUILDs, scripts, the tray and the documentation)
+  is licensed under the [GNU GPL, version 3 or later](LICENSE).
+- The Folding@home client itself is also GPL-3.0-or-later. The client
+  package installs its license and those of the libraries built into it
+  under `/usr/share/licenses/fah-cachyos-client/`.
+- The science cores (FahCore) are not part of this repository and not built
+  here. The client downloads them from Folding@home while it runs; they are
+  Folding@home's own prebuilt programs, and the client checks their
+  checksum and Folding@home's signature before using them.
