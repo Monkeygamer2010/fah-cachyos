@@ -8,7 +8,7 @@
 //! one thread ever touches the state, so no locks are needed.
 
 use crate::gpu::GpuProcess;
-use crate::settings::{Change, Number};
+use crate::settings::{BootStart, Change, Number};
 
 /// Something that happened, sent to the main loop.
 #[derive(Debug)]
@@ -22,6 +22,8 @@ pub enum Event {
     ClientDisconnected,
     /// A fresh reading from the GPU monitor, or why it could not be read.
     Gpu(Result<Vec<GpuProcess>, String>),
+    /// Whether the client starts at boot, as systemctl answered (desktop.rs).
+    BootStart(BootStart),
     /// Sent by the main loop itself when nothing else happened for a
     /// second, so that time-based checks (asking the client again to fold,
     /// the countdown in the tooltip) run even when all is quiet.

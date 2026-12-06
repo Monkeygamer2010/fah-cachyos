@@ -25,6 +25,43 @@ pub enum Switch {
     Debug,
     /// Not in the config file: a file in ~/.config/autostart (desktop.rs).
     Autostart,
+    /// Not in the config file either: whether systemd starts the client's
+    /// service when the computer boots (desktop.rs).
+    BootStart,
+}
+
+/// Whether the client's service starts when the computer boots, as
+/// `systemctl is-enabled fah-client.service` says (desktop.rs asks).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum BootStart {
+    /// Not asked yet.
+    #[default]
+    Unknown,
+    On,
+    Off,
+    /// It cannot be changed here, and why (e.g. the client is not installed).
+    Unavailable(String),
+}
+
+impl BootStart {
+    /// Turns what `systemctl is-enabled` printed into a `BootStart`. It
+    /// prints one word: "enabled", "disabled", "masked", "not-found" (or
+    /// nothing, with older systemd, when the service does not exist), and a
+    /// few more that only matter for unusual setups.
+    pub fn from_systemctl(output: &str) -> BootStart {
+        match output.trim() {
+            "enabled" => BootStart::On,
+            // "enabled-runtime" lasts only until the next reboot.
+            "disabled" | "enabled-runtime" => BootStart::Off,
+            "masked" | "masked-runtime" => BootStart::Unavailable(
+                "the client's service is masked (sudo systemctl unmask fah-client)".to_string(),
+            ),
+            "" | "not-found" => {
+                BootStart::Unavailable("the Folding@home client is not installed".to_string())
+            }
+            other => BootStart::Unavailable(format!("systemd says the service is \"{other}\"")),
+        }
+    }
 }
 
 /// What the user asked to change, from the menu or a dialog.
@@ -157,6 +194,7 @@ impl Switch {
             Switch::Notifications => "Pause/resume notifications",
             Switch::Debug => "Debug log",
             Switch::Autostart => "Start the tray at login",
+            Switch::BootStart => "Start folding at boot",
         }
     }
 
@@ -175,17 +213,25 @@ impl Switch {
                 "Write what auto-pause sees and does to a log file, to find out why it paused or \
                  did not resume."
             }
-            Switch::Autostart => "Start this tray icon when you log in to Plasma.",
+            Switch::Autostart => {
+                "Start this tray icon when you log in to Plasma; whether folding itself starts \
+                 with the computer is the setting Start folding at boot."
+            }
+            Switch::BootStart => {
+                "Start the Folding@home client when the computer starts; turning this off does \
+                 not stop folding now, and the tray icon has its own setting, Start the tray at \
+                 login."
+            }
         }
     }
 
-    /// Stores `on` in `config` (nothing for Autostart).
+    /// Stores `on` in `config` (nothing for the two that are not kept there).
     pub fn set(self, config: &mut Config, on: bool) {
         match self {
             Switch::AutoPause => config.auto_pause = on,
             Switch::Notifications => config.notifications = on,
             Switch::Debug => config.debug = on,
-            Switch::Autostart => {}
+            Switch::Autostart | Switch::BootStart => {}
         }
     }
 }
@@ -392,6 +438,49 @@ mod tests {
     }
 
     #[test]
+    fn reading_systemctl_is_enabled() {
+        assert_eq!(BootStart::from_systemctl("enabled\n"), BootStart::On);
+        assert_eq!(BootStart::from_systemctl("disabled\n"), BootStart::Off);
+        assert_eq!(
+            BootStart::from_systemctl("enabled-runtime\n"),
+            BootStart::Off
+        );
+        let unavailable = |text: &str| match BootStart::from_systemctl(text) {
+            BootStart::Unavailable(reason) => reason,
+            other => panic!("{other:?}"),
+        };
+        assert!(unavailable("masked\n").contains("masked"));
+        assert_eq!(
+            unavailable("not-found\n"),
+            "the Folding@home client is not installed"
+        );
+        assert_eq!(unavailable(""), "the Folding@home client is not installed");
+        assert_eq!(
+            unavailable("static\n"),
+            "systemd says the service is \"static\""
+        );
+    }
+
+    #[test]
+    fn the_two_start_settings_point_to_each_other() {
+        assert!(
+            Switch::BootStart
+                .description()
+                .contains(Switch::Autostart.name())
+        );
+        assert!(
+            Switch::Autostart
+                .description()
+                .contains(Switch::BootStart.name())
+        );
+        assert!(
+            Switch::BootStart
+                .description()
+                .contains("does not stop folding now")
+        );
+    }
+
+    #[test]
     fn the_readme_uses_the_same_descriptions() {
         // Line breaks in README.md do not matter, only the words.
         let words = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -402,6 +491,7 @@ mod tests {
             Switch::Notifications,
             Switch::Debug,
             Switch::Autostart,
+            Switch::BootStart,
         ];
         descriptions.extend(switches.iter().map(|s| s.description()));
         descriptions.push(IGNORE_DESCRIPTION);

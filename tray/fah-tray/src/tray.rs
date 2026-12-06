@@ -12,7 +12,7 @@ use std::sync::mpsc::Sender;
 
 use crate::config::Config;
 use crate::event::{Event, MenuAction};
-use crate::settings::{self, Change, Number, Switch};
+use crate::settings::{self, BootStart, Change, Number, Switch};
 use crate::state::Status;
 
 /// Everything the tray displays, prepared by the main loop (app.rs).
@@ -41,6 +41,8 @@ pub struct SettingsView {
     pub using_gpu: Vec<(String, u32)>,
     /// The tray starts when you log in.
     pub autostart: bool,
+    /// The client starts when the computer boots (systemd).
+    pub boot_start: BootStart,
 }
 
 /// The value ksni owns. Menu clicks are sent to the main loop through
@@ -169,7 +171,19 @@ fn settings_menu(view: &SettingsView) -> MenuItem<FahTray> {
         None,
         open_log,
     ));
-    // Starting at login is not kept in the settings file, so it always works.
+    // These two are not kept in the settings file, so they always work.
+    let boot_problem = match &view.boot_start {
+        BootStart::Unknown => Some("not checked yet"),
+        BootStart::Unavailable(reason) => Some(reason.as_str()),
+        BootStart::On | BootStart::Off => None,
+    };
+    items.push(switch_menu(
+        Switch::BootStart,
+        view.boot_start == BootStart::On,
+        true,
+        boot_problem,
+        Vec::new(),
+    ));
     items.push(switch_menu(
         Switch::Autostart,
         view.autostart,
@@ -460,6 +474,7 @@ mod tests {
             },
             using_gpu: vec![("steam".to_string(), 12)],
             autostart: true,
+            boot_start: BootStart::On,
             ..SettingsView::default()
         }
     }
@@ -553,6 +568,7 @@ mod tests {
                 "---",
                 "Pause/resume notifications: on >",
                 "Debug log: off >",
+                "Start folding at boot: on >",
                 "Start the tray at login: on >",
                 "---",
                 "Open settings file",
@@ -604,6 +620,27 @@ mod tests {
         assert!(has("    (•) 12% (custom)"));
         assert!(has("    Open debug log"));
         assert!(has("      ~ None in the last GPU reading"));
+    }
+
+    #[test]
+    fn start_folding_at_boot() {
+        let has = |view: SettingsView, line: &str| settings_lines(view).iter().any(|l| l == line);
+        let mut view = laptop();
+        view.boot_start = BootStart::Off;
+        assert!(has(view.clone(), "  Start folding at boot: off >"));
+        assert!(has(view.clone(), "    [ ] Start folding at boot"));
+
+        view.boot_start = BootStart::Unavailable("the Folding@home client is not installed".into());
+        assert!(has(view.clone(), "  Start folding at boot: unavailable >"));
+        assert!(has(
+            view.clone(),
+            "    ~ Unavailable: the Folding@home client is not installed"
+        ));
+
+        // Not in the settings file: still works when that file is broken.
+        view.boot_start = BootStart::On;
+        view.file_problem = Some("line 1: invalid type".to_string());
+        assert!(has(view, "  Start folding at boot: on >"));
     }
 
     #[test]

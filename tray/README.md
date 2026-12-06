@@ -168,7 +168,8 @@ progress goes on under the new settings. It is also saved in
 | Ignored programs | Programs that never pause folding; a name ending in * matches every name starting with the rest. | see below |
 | Pause/resume notifications | Show a notification when auto-pause pauses or resumes folding; error messages always show. | on (default), off |
 | Debug log | Write what auto-pause sees and does to a log file, to find out why it paused or did not resume. | off (default), on; "Open debug log" while on |
-| Start the tray at login | Start this tray icon when you log in to Plasma. | on (default), off |
+| Start folding at boot | Start the Folding@home client when the computer starts; turning this off does not stop folding now, and the tray icon has its own setting, Start the tray at login. | on or off, as systemd has it (KDE asks for your password to change it) |
+| Start the tray at login | Start this tray icon when you log in to Plasma; whether folding itself starts with the computer is the setting Start folding at boot. | on (default), off |
 
 Defaults are in bold. Below them: **Open settings file** opens
 `config.toml` in your text editor, and **Reset to defaults…** asks first,
