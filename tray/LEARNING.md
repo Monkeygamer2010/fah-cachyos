@@ -34,9 +34,16 @@ The design in one picture (also at the top of `main.rs`):
   client.rs  (WebSocket) --+
   gpu.rs     (GPU monitor) +--> Event channel --> main loop (app.rs) --> tray (tray.rs)
   tray.rs    (menu clicks) +                         |  |
-  desktop.rs (systemctl)  -+                         |  +--> Command channel --> client.rs
+  desktop.rs (systemctl)   +                         |  +--> Command channel --> client.rs
+  editor.rs  (schedules)  -+                         |
                                                      +-----> GPU control (on/off) --> gpu.rs
 ```
+
+The schedules add a few files without threads of their own: `schedule.rs`
+reads the file, `timetable.rs` and `scheduler.rs` decide, and `app.rs` acts
+once a second. While you are logged out, `runner.rs` does the same job
+once a minute, as a separate run of the same program
+(`fah-tray --run-schedule`).
 
 Several parts run at the same time on their own **threads**. They never
 share data; they send messages through **channels** to one main loop. That
@@ -514,7 +521,9 @@ event was:
 - `switch_gpu_readings` asks `should_read_gpu` (never while auto-pause is
   off) and tells the GPU monitor when the answer changes. It uses a match
   guard (`Some(auto_pause) if !wanted => ...`) to forget old readings only
-  when switching off.
+  when switching off;
+- `check_boot_start_now_and_then` (below);
+- `check_schedules` (below).
 
 Doing these after *every* event, instead of in each place that might need
 them, means none can be forgotten.
@@ -536,6 +545,17 @@ whether the client starts at boot at start-up and then once a minute.
 `match` covers both "never asked" and "asked long enough ago". The answer
 does not come back from the function: a thread sends it later as
 `Event::BootStart`, and `handle_at` stores it like any other event.
+
+**Schedules, once a second.** `check_schedules` first needs the schedule
+lock (section 20): while a timer run holds it for a moment, the tray simply
+tries again at the next event. Then, at most once a second (or at once
+after an edit), it calls `scheduler::check` and hands the result to
+`carry_out`, which sends the commands and notifications. `scheduled` is
+where auto-pause and the schedules meet: while auto-pause holds a pause, a
+window's start does not fold (auto-pause folds when the game is done), and
+a Finish waits for that resume. The tests set the time with `test_time`
+and a UTC zone, so "Monday 18:00" is just a number there, not the real
+clock.
 
 **Macros you have already used.** `format!`, `println!`, `eprintln!`,
 `assert_eq!`, `matches!` and `env!` end in `!` because they are macros,
@@ -624,7 +644,198 @@ its own thread. The App calls both through function pointers
 (`read_boot`, `change_boot`), so the tests can put in functions that only
 note what was asked.
 
-## 14. `extras/`: the battery check (Python)
+## 14. `src/localtime.rs`: clocks and time zones
+
+Schedules are written in local time ("06:00 on weekdays"), but the
+program counts time as whole seconds since 1970 in UTC, the way the system
+clock does. This file converts between the two. Read its top comment, then
+`to_utc`.
+
+**A trait for "something that knows the time zone".** `Zone` has one
+method, `offset_at`: how far local time is ahead of UTC at a moment. The
+real zone (`LocalZone`) asks the C library; the tests use `TestZone`, a
+made-up zone that is just a list of the moments its offset changes (one
+for spring, one for autumn, say), so every test gives
+the same answer on every computer, whatever its time zone. Functions take
+`zone: &dyn Zone`: "a reference to any type that implements `Zone`".
+[Trait objects](https://doc.rust-lang.org/book/ch18-02-trait-objects.html)
+
+**Calling C: `unsafe`.** `localtime_r`, `nl_langinfo` and `strftime` are C
+functions (declared in the `libc` crate; `tzset` is declared here with
+`unsafe extern "C"`). Rust cannot check what C code does with memory, so
+each call sits in an `unsafe { }` block, and a `// SAFETY:` comment says
+why it is fine. `std::mem::zeroed()` makes a C struct full of zeros, and
+`CStr::from_ptr` reads a C string (bytes ending in a zero) into Rust.
+[Unsafe Rust](https://doc.rust-lang.org/book/ch20-01-unsafe-rust.html)
+
+**The two awkward days a year.** When clocks spring forward, 02:30 never
+happens; when they fall back, 02:30 happens twice. `to_utc` picks a rule
+for both (the moment of the jump, and the first time) and the tests
+`spring_forward_skips_an_hour` and `fall_back_repeats_an_hour` check them. Writing the rule down as a
+test first is the easiest way to get code like this right.
+
+**`impl Display`.** `impl std::fmt::Display for Date` lets `format!("{date}")`
+write a date as `2026-12-24`, the way `{}` works for numbers.
+[Display](https://doc.rust-lang.org/std/fmt/trait.Display.html)
+
+`Clock` decides between "2:15 PM" and "14:15" from the language setting.
+`main` switches the C library to that setting with `setlocale` before
+anything else runs.
+
+## 15. `src/schedule.rs`: the schedule file
+
+Like `config.rs` (section 7), but for `schedule.toml`, and with more to
+check.
+
+**Your own `Deserialize`.** serde can read most types by `derive`, but a
+time of day is written `"06:00"` in the file and kept as minutes in the
+program. `impl<'de> Deserialize<'de> for TimeOfDay` says how: read a
+`String`, then `TimeOfDay::parse` it, and on a mistake return
+`serde::de::Error::custom("...")`. The toml crate adds the line number, so
+the menu can say "line 7: "25:00" is not a time". The `'de` is a
+*lifetime* parameter that serde's trait needs; you can copy it as it is.
+[Lifetimes](https://doc.rust-lang.org/book/ch10-03-lifetime-syntax.html)
+
+**serde attributes.** `#[serde(default)]` fills in a missing field,
+`#[serde(default = "switched_on")]` with a function's value, and
+`#[serde(deserialize_with = "read_cause")]` reads one field with a function
+of ours. `deny_unknown_fields` turns a typo such as `end_acton` into an
+error instead of silently ignoring it.
+
+**Checks serde cannot do.** After reading, `check` looks at each whole
+schedule: a name, days *or* a date (not both), at least one window, a
+cause from the list. Its `Result<(), String>` is `Ok(())` ("nothing to
+report") or the first problem, in words.
+
+**Writing.** `file_text` builds the file by hand with `format!`, so it
+keeps the explanation at the top and a fixed order; `save` writes a
+temporary file and renames it over the old one, as `config::save` does.
+
+## 16. `src/timetable.rs`: what should happen when
+
+Only plain functions: schedules, a zone and a moment in, an answer out.
+No clock, no files, no client. That makes it the easiest file to test, and
+the most tested.
+
+**From rules to a list.** `Timetable::new` turns every window of every
+schedule on every day in a range into a `Run` (a start and an end in
+UTC). `runs.sort_by_key(|run| (run.start, run.listed()))` sorts them by a
+*tuple*: by start, and for equal starts by the order in the file. Tuples
+compare field by field.
+
+**`Reverse`.** `max_by_key(|run| (run.start, Reverse(run.listed())))`
+finds the run that started last, and among equal starts the one listed
+*first*: `std::cmp::Reverse` turns a comparison around.
+
+**Blocks.** Runs that overlap or touch are joined into a block, which is
+how "fold until the last overlapping window ends" falls out without a
+special case. `wanted_at`, `next_change` and `last_change` answer the
+three questions the rest of the program asks: what is wanted now, what
+happens next, and what was the last change since a moment.
+
+**Lifetimes in a struct.** `Timetable<'a>` keeps a `&'a Schedules`: a
+reference that must not outlive the schedules it points to. The compiler
+checks that, so a timetable can never refer to schedules that are gone.
+
+## 17. `src/scheduler.rs`: acting on changes
+
+Read the rules in its top comment: they are the "What wins" list of the
+README in code.
+
+**Decide here, do elsewhere.** `check` does not talk to the client. It
+returns an `Outcome`, a list of `Step`s (`Do(Act)`, `SetCause`, `Ask`,
+`Report`), and the caller carries them out: the tray in `app.rs`, the
+timer run in `runner.rs`. The same decisions serve both, and the tests
+only look at the steps.
+
+**What to remember.** `Memory` (saved as JSON with `serde_json`) holds the
+last check, the cause to switch back to, and the change waiting to be
+made. `#[serde(skip)]` on `asked` keeps that field out of the file: a new
+tray should ask again. `#[serde(default)]` on the struct lets an older
+file without a newer field still load.
+
+**Edge-triggered.** Only *changes* are acted on. Between two checks,
+`timetable::last_change` finds the latest one; if it is more than `LATE`
+old, it was missed, and "If a schedule was missed" decides. Because only
+the moment of a change matters, a Pause from the menu in the middle of a
+window stays until the next change, without any extra code.
+
+## 18. `src/causes.rs`: the list of causes
+
+**Running a program and reading its output.** `refresh` runs `curl` with
+`Command::new("curl").args([...]).output()` and reads its `stdout`, the
+same as `desktop.rs` does with `kdialog`. `--max-time 10` makes sure it
+ends; `editor.rs` waits for it at most 1.5 seconds with `recv_timeout` on
+a channel, and otherwise uses the list it already had.
+
+**Never trust an answer from the network.** `parse` reads the server's
+JSON with serde_json, lowercases each name, leaves out "unspecified" and
+anything with characters a cause never has (`filter`), and sorts the rest
+as Web Control does (`sort`, `dedup`, then `insert(0, ...)` puts "any" in
+front). Only what passes can ever be sent to the
+client.
+
+**A constant array.** `BUILT_IN: [&str; 8]` is the list shipped with the
+program: an array whose length is part of its type.
+
+## 19. `src/editor.rs` and `src/editor.qml`: the form
+
+The form is not Rust: it is QML, Qt's language for windows, run by the
+`qml6` program from Qt. Rust and QML talk through text.
+
+**A file inside the program.** `include_str!("editor.qml")` puts the
+contents of `editor.qml` into the program when it is compiled, as a
+`&'static str`. At run time it is written to `/run/user/<uid>`, shown with
+`qml6`, and deleted afterwards. Nothing else needs to be installed.
+
+**JSON in, a line out.** `input_json` builds the form's input with the
+`serde_json::json!` macro, which looks like JSON inside Rust. It goes to
+`qml6` as an argument; the form reads it from `Qt.application.arguments`.
+On Save, the form prints one line starting with `FAH-TRAY-RESULT ` and
+quits. `read_result` finds that line (searching from the end with
+`.rev().find_map(...)`), reads the JSON, and checks it with the same rules
+as the file, so the form cannot save anything the file would refuse.
+
+**QML in a few words.** `editor.qml` is a tree of items (`ColumnLayout`,
+`Label`, `ComboBox`, `CheckBox`…), each with properties. A property can be
+an expression, such as `visible: !untilMode`, and Qt updates it whenever
+what it depends on changes. The functions in it are JavaScript. The
+overlap warnings are worked out there, while you type.
+
+**Waiting without freezing.** `open` runs everything on a thread of its
+own, like the dialogs in `desktop.rs`, and sends `Event::EditorDone` back
+to the main loop when the window closes.
+
+## 20. `src/runner.rs`: running while you are logged out
+
+**One program, two jobs.** `main` checks its first argument:
+`std::env::args().nth(1).as_deref() == Some("--run-schedule")`. If it is
+there, `runner::run()` checks the schedules once and
+`std::process::exit(code)` ends the program with its exit code, before
+any tray starts. The systemd timer runs `fah-tray --run-schedule` once a
+minute.
+
+**A lock that cleans up after itself.** `claim` binds a Unix socket with
+a name in Linux's *abstract* namespace
+(`SocketAddr::from_abstract_name`): it is not a file, so nothing is left
+behind if the program crashes; the kernel frees the name when the process
+ends. `ScheduleLock` holds the listener in a field it never reads (`_held`):
+owning it is the point. When the lock is dropped, the name is free again.
+The single-instance lock in `main.rs` works the same way.
+[Drop](https://doc.rust-lang.org/book/ch15-03-drop.html)
+
+**Talking to systemd.** `switch_logged_out` runs `systemctl --user enable
+--now fah-tray-schedule.timer` and `loginctl enable-linger` on a thread,
+like `change_boot_start` in section 13, and undoes the first if the second
+fails. `timer_state` only reads what `systemctl is-enabled` printed, so the
+test can feed it every answer systemd gives.
+
+**Messages for the journal.** When systemd runs a program, it sets
+`JOURNAL_STREAM`; lines starting with `<4>` or `<5>` are then saved as a
+warning or a notice. `journal_line` adds that prefix only then, so the
+same program prints plain lines in a terminal.
+
+## 21. `extras/`: the battery check (Python), and the timer
 
 Not Rust: the tray package also installs a small Python program, run as
 root by systemd, which stops the client on battery and starts it again on
@@ -635,11 +846,17 @@ same way as the Rust code: the decisions are plain functions
 `/sys/class/power_supply` folders and the same recording of a real client
 that the Rust tests use.
 
+`fah-tray-schedule.timer` and `fah-tray-schedule.service` are two small
+systemd unit files: the timer starts the service at the start of every
+minute, and the service runs `fah-tray --run-schedule` (section 20). Each
+line has a comment saying what it does.
+
 ## Running the tests
 
 ```bash
 cargo test                       # all unit tests
 cargo test autopause             # only tests with "autopause" in their name
+cargo test timetable             # only the timetable's tests
 cargo test -- --ignored          # the live test (needs a running client)
 ```
 
@@ -666,3 +883,11 @@ these options.
    `gpu.rs` (`monitor` needs it).
 3. Add a test to `autopause.rs` for a game whose GPU use drops below the
    threshold for one reading every 20 seconds. What should happen? Does it?
+4. Add a third ready-made schedule to the Schedule menu: "Nights, 11:00 PM
+   to 7:00 AM, then Pause". Add a variant to `Preset` in `event.rs` and
+   follow the compiler's errors (`preset_schedule` and `preset_words` in
+   `app.rs`); then extend the tests `presets_are_added_once_and_start_at_once`
+   and `the_schedule_menu`.
+5. In `timetable.rs`, write a test for a window from 01:00 to 04:00 on the
+   night the clocks fall back from 03:00 to 02:00 (use a `TestZone`). How
+   long does it fold? Is that what you expected?

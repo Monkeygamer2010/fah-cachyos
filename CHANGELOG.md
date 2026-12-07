@@ -10,6 +10,35 @@ What changed in each version of the two packages, newest first.
 
 To update, see [Updating](docs/INSTALL.md#8-updating).
 
+## 2026-12-07: tray 0.4.0
+
+### Tray 0.4.0
+
+- **Schedules**: a new **Schedule** submenu folds only at the times you
+  choose. One click adds "Every day, 6:00 AM to 11:00 PM, then Finish" or
+  "Weekdays only, …"; **Fold until…** folds from now until a time you
+  pick; **Add schedule…** opens a small form for days or a single date,
+  one or more times a day, what happens at the end (**Finish**: the work
+  unit in progress is the last; or **Pause**), and optionally a cause.
+  **Next:** in the menu and the tooltip say what happens next. Kept in
+  `~/.config/fah-tray/schedule.toml`. See
+  [tray/README.md](tray/README.md#schedules).
+- **Causes**: a schedule can fold for one cause (Alzheimer's, Cancer,
+  COVID-19, …) and switches back afterwards. To list the causes, the
+  schedule editor contacts api.foldingathome.org, the same server Web
+  Control uses.
+- **Missed schedules** (computer asleep or off, or you were logged out): a
+  new setting decides what happens. By default a notification asks.
+- **Run schedules when logged out** (off by default): a systemd timer of
+  your own user makes the scheduled changes while nobody is logged in. It
+  normally asks for no password, and turning it off cleans up after
+  itself.
+- Pause, Fold and Finish from the menu still win until the next scheduled
+  change; auto-pause for games and the battery handling still win; a
+  schedule never starts a stopped client.
+- New dependencies: `curl`, `qt6-declarative` (`qml6`, which shows the
+  schedule editor) and `qqc2-desktop-style` (its Plasma look).
+
 ## 2026-12-07: tray 0.3.0, client 8.5.6-5
 
 ### Tray 0.3.0

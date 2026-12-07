@@ -2,8 +2,9 @@
 
 A KDE Plasma system tray icon for the Folding@home v8 client, written in
 Rust. On Windows the client draws its own tray icon; on Linux it has none.
-This replaces it, and adds one thing: folding pauses by itself while a game
-(or anything else) needs the NVIDIA GPU, and resumes afterwards.
+This replaces it, and adds two things: folding pauses by itself while a
+game (or anything else) needs the NVIDIA GPU, and resumes afterwards; and
+[schedules](#schedules), so it folds only at the times you choose.
 
 It talks to the client that runs as the `fah-client` systemd service, from
 the AUR's `foldingathome` package or this repository's
@@ -47,8 +48,16 @@ Hover over the icon for the tooltip:
   because the laptop runs on battery (see [On battery](#on-battery)); it
   starts again when you plug in. This is only shown in the tooltip, never as a
   notification.
+- the schedule in use (see [Schedules](#schedules)), for example
+  "Scheduled: folding until 11:00 PM, then Finish", "Scheduled: folding for
+  Cancer until 11:00 PM, then Pause" or "Scheduled: next fold at 6:00 PM";
+  or what keeps it from folding: "Scheduled to fold until 11:00 PM, but the
+  client is not running (schedules never start it)" or "Scheduled to fold
+  until 11:00 PM, but paused: choose Fold to go on"
 - "Settings not used, defaults instead (line 2: ...)" if the settings file
-  has a mistake; see [The settings file](#the-settings-file)
+  has a mistake; see [The settings file](#the-settings-file). The same for
+  the schedule file: "Schedules not used: the schedule file has a mistake
+  (...)"
 
 ## The menu
 
@@ -60,6 +69,7 @@ Left or right click opens it.
 | Fold | Folds in all resource groups (like `fahctl fold`) |
 | Pause | Pauses all groups (like `fahctl pause`) |
 | Finish | Finishes the current work units, then stops (like `fahctl finish`). On a paused client it sends Fold first, since "finish" alone does not unpause. |
+| Schedule | Fold at the times you choose; see [Schedules](#schedules) |
 | Settings | Every setting, changed at once; see [The Settings menu](#the-settings-menu) |
 | About | A notification with the tray and client versions |
 | Quit and stop folding | Runs `systemctl stop fah-client` (KDE asks for your password), then closes the tray. If you cancel the password dialog, folding and the tray keep running. |
@@ -158,6 +168,236 @@ tray does not call NVML at all.
 The folding client itself is a bigger factor: while it runs, even paused, it
 keeps the GPU's device files open, so the GPU cannot sleep. That is why the
 tray package can stop the client on battery (see [On battery](#on-battery)).
+
+## Schedules
+
+Fold only at the times you choose: for example every day from 6 AM to
+11 PM, only on weekdays, or just tonight until midnight. Everything is in
+the **Schedule** submenu of the tray menu. Nothing is scheduled until you
+add a schedule.
+
+### The Schedule menu
+
+Its title says whether schedules are in use: "Schedule: on", "Schedule:
+off", or "Schedule: not used" when the schedule file has a mistake. It
+starts with a reminder that Fold, Pause and Finish in the tray menu win
+until the next scheduled change. Then, from top to bottom:
+
+| Item | What it does |
+| --- | --- |
+| **Use schedules** | The switch for all schedules at once. Each schedule keeps its own on or off. |
+| Next: … | What happens next, and when: "Next: Finish at 11:00 PM", "Next: start folding at 6:00 AM tomorrow", "Next: switch to Cancer at 8:00 PM", "Next: nothing within a week" |
+| One submenu per schedule, e.g. **Weekdays: on** | The schedule in words ("Weekdays, 6:00 AM to 11:00 PM, then Finish") and its cause, then **On** (a checkbox), **Edit…** (opens the editor) and **Delete…** (asks first) |
+| **Add schedule…** | Opens the editor for a new schedule |
+| **Add "Every day, 6:00 AM to 11:00 PM, then Finish"** | Adds this schedule in one click |
+| **Add "Weekdays only, 6:00 AM to 11:00 PM, then Finish"** | The same, Monday to Friday |
+| **Fold until…** | Folds from now until the time you pick, then Finish or Pause. Picking a new time replaces the last "Fold until" that has run. |
+| **If a schedule was missed** | What to do about a change that was missed; see [Missed schedules](#missed-schedules) |
+| **Run schedules when logged out** | See [Running when logged out](#running-when-logged-out) |
+| **Open schedule file** | Opens `schedule.toml` in your text editor |
+
+Each choice under **If a schedule was missed** and **Run schedules when
+logged out** has a line in the menu that explains it. A schedule you add
+(with a preset, the editor or Fold until…) is switched on, and so is "Use
+schedules". If it covers the present moment, folding starts right away.
+
+If the schedule file has a mistake, the menu says what and where, and
+offers only **Open schedule file** and **Start over without schedules…**
+(asks first, then replaces the file with an empty one). No schedule runs
+until the file is fixed, and the menu never writes over it meanwhile.
+
+### The editor
+
+**Add schedule…**, **Edit…** and **Fold until…** open one small window
+(a QML form shown by Qt's `qml6`, in Plasma's look):
+
+- **Name**: optional; left empty, it is named after the days, e.g.
+  "Weekdays".
+- **When**: the days it repeats on (with **Every day**, **Weekdays** and
+  **Weekends** buttons), or **Once, on:** a date. A one-time schedule
+  switches itself off after it has run.
+- **Fold at these times**: one or more windows, each a start and an end
+  time, with **Add another time** and **Remove**. An end at or before the
+  start is on the next day ("10:00 PM to 2:00 AM").
+- **When a window ends**: **Finish** (the work unit in progress is the
+  last, then folding stops) or **Pause** (folding stops at once; the work
+  unit waits).
+- **Cause**: "My usual cause (whatever the client is set to)" or one of
+  the causes (see [Causes](#causes)).
+- **This schedule is on** (when editing).
+- Warnings, shown before you save: windows of this schedule, or of another
+  schedule that is on, that overlap.
+
+**Fold until…** shows a shorter form: "Fold from now (2:15 PM) until:" a
+time, then Finish or Pause, and the cause. **Cancel** or closing the
+window changes nothing.
+
+Times show as 12-hour (2:15 PM) or 24-hour (14:15) clock, as your language
+setting has it.
+
+### Causes
+
+The client folds for one cause at a time: its "cause" setting, the same
+one Web Control shows. "Any" lets Folding@home choose. A schedule can ask
+for a cause while its windows last:
+
+- The list is made the way Web Control makes it: from
+  `https://api.foldingathome.org/project/cause` (the same server Web
+  Control uses), without "unspecified", sorted, with "any" first. Today
+  that is Any, Alzheimer's, Cancer, COVID-19, Diabetes, Huntington's,
+  Influenza and Parkinson's.
+- **The editor contacts api.foldingathome.org** each time it opens, with
+  `curl`, and waits at most 1.5 seconds before it shows the form (an
+  answer that comes later is still kept for next time). The answer is kept
+  in `~/.cache/fah-tray/causes.json`. Without a network, the last answer or
+  the built-in list is used. A cause added by Folding@home later shows by
+  its raw name (e.g. "malaria").
+- The tray only ever sends the client a cause from that list, with the
+  client's own config command, so Web Control shows the change.
+- **A cause applies from the next work unit**: the one in progress
+  finishes for the cause it was fetched for.
+- When the window ends, the cause goes back to what it was before, unless
+  you changed it yourself meanwhile (in Web Control, say); then yours stays.
+
+### What wins
+
+- **You, until the next change.** Schedules act only at their changes: a
+  window starting (Fold), ending (Finish or Pause) or switching cause.
+  Pause, Fold or Finish from the tray menu (or Web Control, or `fahctl`)
+  in between wins until the next scheduled change.
+- **Auto-pause, inside a window.** A game still pauses folding, also when
+  the window starts while the game runs, and auto-pause folds again once
+  the game is done. If the window ends during the game, its end action
+  still counts: with Finish, the work unit is finished after the game;
+  with Pause, folding stays paused after the game.
+- **The battery, on battery.** The battery check (and each group's "on
+  battery" setting) still stops folding on battery; schedules never undo
+  that.
+- **A stopped client stays stopped.** Schedules never start the client;
+  the tooltip says so: "Scheduled to fold until 11:00 PM, but the client
+  is not running (schedules never start it)". Changes wait until it runs
+  again.
+- **Overlapping windows**, of one schedule or several, fold until the last
+  of them ends, and that window's end action (Finish or Pause) is used.
+  The editor warns about overlaps.
+- **Switching a schedule off** (or deleting it, or turning off "Use
+  schedules") during its window does not stop folding; choose Pause or
+  Finish for that. Its cause is switched back.
+- **Local time**, as the computer's clock shows it. On the days the clocks
+  change for daylight saving time, a start in the hour that is skipped
+  (2:30 AM when 2:00 becomes 3:00) happens at 3:00, and a time that comes
+  twice (when 3:00 becomes 2:00 again) counts the first time.
+
+### Missed schedules
+
+A change is *missed* when nothing was running to make it: the computer was
+asleep or off, or you were logged out (and "Run schedules when logged out"
+was off). The tray notices when it next checks (after wake-up or login).
+Only the latest missed change counts, and only if what it wants differs
+from what the client is doing: a missed start while the client folds
+anyway asks nothing.
+
+**If a schedule was missed** decides what then happens:
+
+| Choice | What happens |
+| --- | --- |
+| **Ask me** (default) | A notification asks "Missed the 6:00 AM start (schedule "Every day"). The client is paused. What now?" with the buttons **Apply (fold)**, **Pause**, **Finish** and **Skip**. It stays until you answer or close it; closing it leaves folding as it is. If the desktop's notifications cannot show buttons, a small kdialog window asks instead. |
+| **Apply it** | Does what the schedule wants now, without asking |
+| **Pause** | Pauses folding, without asking |
+| **Finish** | Finishes the current work unit, then stops, without asking |
+| **Skip** | Leaves folding as it is. A missed one-time schedule is deleted; a repeating one skips only that time. |
+
+Afterwards a short notification always says what was done, e.g. "Missed
+the 6:00 AM start: folding now" or "Missed the 11:00 PM Finish
+(yesterday): skipped".
+
+### Running when logged out
+
+The tray icon runs only while you are logged in. **Run schedules when
+logged out** (off by default) makes the schedules work the rest of the
+time too, for example to start folding at 2 AM on a computer that sits at
+the login screen.
+
+- **How:** a systemd *user* timer, `fah-tray-schedule.timer`, starts
+  `fah-tray --run-schedule` at the start of every minute. That run checks
+  the same schedule file with the same code as the tray, tells the client
+  what to do, and ends. Normally your timers stop when you log out;
+  *lingering* (`loginctl enable-linger`) keeps them running from boot to
+  shutdown. Nothing runs as root.
+- **Turning it on** runs `systemctl --user enable --now
+  fah-tray-schedule.timer`, then `loginctl enable-linger` if lingering is
+  not on yet. **Turning it off** disables the timer again and turns
+  lingering off, but only if the tray turned it on. If lingering cannot be
+  turned on, the timer is disabled again; a notification says what went
+  wrong.
+- **Passwords:** none, normally. Turning lingering on or off for yourself
+  is allowed by polkit's defaults
+  (`org.freedesktop.login1.set-self-linger`). If your system's polkit
+  rules differ, KDE shows its usual password dialog. The tray installs no
+  polkit rule, and none that skips a password.
+- **One at a time:** exactly one thing acts on the schedules. The tray
+  takes a lock when it starts and keeps it while it runs; a timer run that
+  finds it taken ends at once. When you close the tray, the timer takes
+  over within a minute.
+- **Changes on time** are made at their time, within a minute. **Missed
+  changes** follow "If a schedule was missed", except that with "Ask me"
+  the timer changes nothing and the tray asks at your next login. What the
+  timer did about a missed change is shown as a notification then.
+- The menu shows it as on only while both the timer is enabled and
+  lingering is on; it checks every minute. If the timer is not installed
+  or is masked, it says so and cannot be changed.
+
+What the timer did (fish and bash):
+
+```bash
+journalctl --user -u fah-tray-schedule
+```
+
+It logs only the changes it made and problems, not every run. To turn it
+off by hand, for example before uninstalling:
+
+```bash
+systemctl --user disable --now fah-tray-schedule.timer
+```
+
+```bash
+loginctl disable-linger
+```
+
+(the second only if nothing else of yours needs lingering).
+
+### The schedule file
+
+`~/.config/fah-tray/schedule.toml` is created on first run. The menu and
+the editor rewrite it (with an explanation at the top), the same way as
+`config.toml`. You can edit it by hand too: the tray notices within a few
+seconds, without a restart. A mistake is shown with its line number, and
+no schedule runs until it is fixed. For example:
+
+```toml
+on = true
+if_missed = "ask"           # ask, apply, pause, finish or skip
+
+[[schedule]]
+name = "Weekdays"
+on = true
+days = ["mon", "tue", "wed", "thu", "fri"]
+windows = [{ start = "06:00", end = "23:00" }]
+end_action = "finish"       # or "pause"
+cause = "usual"             # or e.g. "cancer"
+
+[[schedule]]
+name = "Movie night"
+on = true
+date = "2026-12-24"         # instead of days: one date
+windows = [{ start = "18:00", end = "02:00" }]
+end_action = "pause"
+cause = "usual"
+```
+
+Times are in 24-hour form in the file. What the tray remembers between
+checks (the last check, the cause to switch back to, a change waiting to
+be made) is in `~/.local/state/fah-tray/schedule-state.json`.
 
 ## The Settings menu
 
@@ -264,6 +504,9 @@ Debug log. The tray then writes one line per event to
 - the pause file written, deleted, found and taken over (or not)
 - GPU readings switched on and off, the client coming and going
 - settings changed in the menu
+- schedules: each change made (Fold, Finish, Pause, the cause), missed
+  changes and your answers, the schedule file saved or read again, the
+  editor opened and closed, "Run schedules when logged out" switched
 
 To read the last lines (fish and bash):
 
@@ -274,7 +517,7 @@ tail -n 50 ~/.local/state/fah-tray/debug.log
 or `tail -f ~/.local/state/fah-tray/debug.log` to watch it live (Ctrl+C
 stops), or choose Settings → Debug log → Open debug log. Above 1 MB the log is renamed to `debug.log.old` and a new one is
 started, so the two never take more than about 2 MB. It holds program names,
-resource group names and what the tray did, nothing else. Program names can
+resource group names, schedule names and what the tray did, nothing else. Program names can
 say what you run, so look through it before you share it. Turn it off again
 when you are done.
 
@@ -283,12 +526,17 @@ when you are done.
 | Path | What |
 | --- | --- |
 | `~/.config/fah-tray/config.toml` | Settings |
+| `~/.config/fah-tray/schedule.toml` | [Schedules](#the-schedule-file) |
+| `~/.local/state/fah-tray/schedule-state.json` | What the schedules remember between checks |
+| `~/.cache/fah-tray/causes.json` | The list of causes, as api.foldingathome.org last gave it |
+| `$XDG_RUNTIME_DIR/fah-tray-editor.qml` | Only while the schedule editor is open |
 | `~/.local/state/fah-tray/pause.json` | Only while auto-pause holds a pause |
 | `~/.local/state/fah-tray/debug.log`, `debug.log.old` | Only with the debug log on |
 | `~/.config/autostart/fah-tray.desktop` | Only while "Start the tray at login" is off |
 
-`$XDG_CONFIG_HOME` and `$XDG_STATE_HOME` replace `~/.config` and
-`~/.local/state` when they are set to an absolute path.
+`$XDG_CONFIG_HOME`, `$XDG_STATE_HOME` and `$XDG_CACHE_HOME` replace
+`~/.config`, `~/.local/state` and `~/.cache` when they are set to an
+absolute path.
 
 ## Battery and network extras
 
@@ -443,10 +691,13 @@ fail. `namcap PKGBUILD` reports the same thing as
 - "Missing Maintainer tag"
 - `Unused shared library .../ld-linux-x86-64.so.2`, which is normal for Rust
   programs
-- "Dependency included, but may not be needed" for `foldingathome`,
-  `kdialog`, `libnotify`, `systemd` and `xdg-utils`. The tray starts their
-  programs (`kdialog`, `notify-send`, `systemctl`, `xdg-open`) and talks to
-  the client over the network, which namcap cannot see.
+- "Dependency included, but may not be needed" for `curl`,
+  `foldingathome`, `kdialog`, `libnotify`, `qqc2-desktop-style`,
+  `qt6-declarative`, `systemd` and `xdg-utils`. The tray starts their
+  programs (`curl`, `kdialog`, `notify-send`, `qml6`, `systemctl`,
+  `loginctl`, `xdg-open`), the schedule editor uses Plasma's QML style, and
+  the tray talks to the client over the network, none of which namcap can
+  see.
 - `python3` is an "uninstalled dependency" of the battery check:
   `/usr/bin/python3` belongs to the `python` package, which is a
   dependency.
@@ -458,6 +709,7 @@ The package installs:
 | `/usr/bin/fah-tray` | The program |
 | `/usr/share/applications/fah-tray.desktop` | "Folding@home Tray" in the app menu |
 | `/etc/xdg/autostart/fah-tray.desktop` | Starts the tray when you log in to Plasma |
+| `/usr/lib/systemd/user/fah-tray-schedule.timer`, `fah-tray-schedule.service` | [Running schedules when logged out](#running-when-logged-out); off until you turn it on |
 | `/usr/share/icons/hicolor/scalable/apps/fah-tray-*.svg` | The four icons |
 | `/usr/share/doc/fah-cachyos-tray/` | This README and LEARNING.md |
 | The [battery and network extras](#battery-and-network-extras) | See that section |
@@ -485,6 +737,9 @@ as read from the fah-client 8.5.6 source and the official web control:
   arrives for 40 seconds, the tray reconnects.
 - Commands are what fahctl sends: `{"cmd": "state", "state": "fold"}`
   (`pause`, `finish`), with `"group": "<name>"` to target one group.
+- A schedule's cause is set as Web Control sets it:
+  `{"cmd": "config", "config": {"cause": "cancer"}}`. The client then shows
+  it in `config.cause`, so Web Control shows the change too.
 - The client ignores a `state` command whose time, in whole seconds, is not
   later than the previous one's, and remembers that time even across
   restarts. The tray therefore keeps state commands at least 1.1 seconds
@@ -494,6 +749,10 @@ If the client is not running or restarts, the tray tries again every second,
 so it shows the client again within a second or two of it starting. A
 client that stops or restarts is normal and is not logged as an error.
 
+The [timer run](#running-when-logged-out) (`fah-tray --run-schedule`) opens
+the same connection for a moment: it reads the state, sends what the
+schedules want (state commands 1.1 seconds apart, as above), and closes it.
+
 ## Development
 
 Layout of this directory:
@@ -502,7 +761,7 @@ Layout of this directory:
 | --- | --- |
 | `fah-tray/` | The Rust project (`Cargo.toml`, `Cargo.lock`, `src/`) |
 | `icons/`, `*.desktop` | Installed by the PKGBUILD |
-| `extras/` | The battery check (`fah_tray_battery.py` and its tests), its service, udev rule and drop-in, and the network-online drop-in |
+| `extras/` | The battery check (`fah_tray_battery.py` and its tests), its service, udev rule and drop-in, the network-online drop-in, and the schedule timer and its service |
 | `PKGBUILD` | The package |
 | `LEARNING.md` | A guided tour of the code |
 
@@ -526,7 +785,12 @@ with the values that identify that client replaced by placeholders), the
 auto-pause rules with fake GPU readings and a pretend clock, the pause
 file, the debug log, the config file, the Settings menu (its contents, the
 value checks, the rewritten file, and changes applied live), the menu and
-tooltip. One test makes
+tooltip, and the schedules: local time and daylight saving time in made-up
+time zones, the schedule file, the timetable (overlaps, windows past
+midnight, one-time schedules), missed changes and every "If a schedule was
+missed" choice, causes, the editor's input and output, the Schedule menu,
+the timer run's commands, and how schedules, auto-pause and your own Pause,
+Fold and Finish work together. One test makes
 the GPU reader crash on purpose and prints a "panicked" message; that is
 expected.
 
@@ -573,6 +837,14 @@ show once they are installed under `/usr/share/icons` (or copied to
 - **Folding does not resume:** the tooltip says what holds the pause. If it
   is not a game, add the program in Settings → Ignored programs → Add a
   program using the GPU now.
+- **"Cannot run qml6"** when opening the schedule editor: install the
+  `qt6-declarative` package (the tray package depends on it).
+- **A schedule did not fold:** hover over the icon. Schedules never start a
+  stopped client, and Pause from the menu wins until the next scheduled
+  change. While you were logged out, schedules only run with "Run schedules
+  when logged out" on; `journalctl --user -u fah-tray-schedule` shows what
+  the timer did. Turn on the debug log to see each scheduled change the
+  tray makes.
 
 ## Known limits
 
@@ -595,4 +867,11 @@ show once they are installed under `/usr/share/icons` (or copied to
 - The tray reads the settings file when it starts. If you edit it by hand
   while the tray runs, restart the tray: a change in the Settings menu
   rewrites the file from the settings in use, so hand edits made since the
-  tray started would be lost.
+  tray started would be lost. The schedule file is different: the tray
+  reads it again within a few seconds of a change.
+- Schedules act within a second while the tray runs, and within a minute
+  through the timer when you are logged out. A computer that is asleep or
+  off makes no change at all; see [Missed schedules](#missed-schedules).
+- The cause is one setting for the whole client. If you change it in Web
+  Control during a window, the schedule leaves it; but a work unit already
+  downloaded keeps the cause it was fetched for.

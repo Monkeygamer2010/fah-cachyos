@@ -9,13 +9,14 @@
 # then makepkg --printsrcinfo > .SRCINFO.
 
 pkgname=fah-tray
-pkgver=0.3.0
+pkgver=0.4.0
 pkgrel=1
-pkgdesc='KDE Plasma tray icon for Folding@home: auto-pause while games use the NVIDIA GPU, stop on battery'
+pkgdesc='KDE Plasma tray icon for Folding@home: schedules, auto-pause while games use the NVIDIA GPU, stop on battery'
 arch=(x86_64)
 url='https://github.com/Monkeygamer2010/fah-cachyos'
 license=(GPL-3.0-or-later)
 depends=(
+  curl        # the schedule editor's list of causes (api.foldingathome.org)
   foldingathome  # the client (fah-client.service)
   glibc
   hicolor-icon-theme  # the icon directory the icons go into
@@ -24,7 +25,9 @@ depends=(
   libnotify   # notify-send
   python      # the battery check
   python-websocket-client  # ...which reads the client's settings
-  systemd     # systemctl
+  qqc2-desktop-style  # the schedule editor's Plasma look
+  qt6-declarative     # qml6, which shows the schedule editor
+  systemd     # systemctl, loginctl
   xdg-utils   # xdg-open
 )
 makedepends=(cargo)
@@ -33,7 +36,7 @@ optdepends=('nvidia-utils: auto-pause when another program uses the NVIDIA GPU (
 conflicts=(fah-cachyos-tray)
 _tag="tray-v$pkgver"
 source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/$_tag.tar.gz")
-# SKIP only until the tag tray-v0.3.0 exists on GitHub: then run updpkgsums
+# SKIP only until the tag tray-v0.4.0 exists on GitHub: then run updpkgsums
 # to put the tarball's real checksum here, before uploading.
 sha256sums=('SKIP')
 

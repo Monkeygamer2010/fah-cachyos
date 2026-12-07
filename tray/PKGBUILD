@@ -10,13 +10,14 @@
 # project here would keep its code in that same ./src.
 
 pkgname=fah-cachyos-tray
-pkgver=0.3.0
+pkgver=0.4.0
 pkgrel=1
-pkgdesc='KDE Plasma system tray icon for the Folding@home client, with auto-pause while other programs use the GPU'
+pkgdesc='KDE Plasma system tray icon for the Folding@home client, with schedules and auto-pause while other programs use the GPU'
 arch=(x86_64)
 url='https://github.com/Monkeygamer2010/fah-cachyos'
 license=(GPL-3.0-or-later)
 depends=(
+  curl        # the schedule editor's list of causes (api.foldingathome.org)
   foldingathome  # the client: the AUR package, or this repository's
                  # fah-cachyos-client, which provides it
   glibc
@@ -26,7 +27,9 @@ depends=(
   libnotify   # notify-send
   python      # the battery check (extras/)
   python-websocket-client  # ...which reads the client's settings
-  systemd     # systemctl
+  qqc2-desktop-style  # the schedule editor's Plasma look
+  qt6-declarative     # qml6, which shows the schedule editor
+  systemd     # systemctl, loginctl
   xdg-utils   # xdg-open
 )
 # The AUR builds the same program as "fah-tray" (aur/fah-tray/PKGBUILD).

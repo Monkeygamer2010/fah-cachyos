@@ -10,7 +10,7 @@ study diseases by simulating how proteins move. This repository packages the
 Folding@home v8 client for **Arch Linux and CachyOS**, built from
 Folding@home's official source code, and adds a **KDE Plasma tray icon**. The
 icon shows what folding is doing, pauses it while a game needs the NVIDIA
-GPU, and has a Settings menu. On laptops, the client stops on battery so the
+GPU, can fold on a schedule, and has a Settings menu. On laptops, the client stops on battery so the
 NVIDIA GPU can sleep.
 
 If you run into a problem, especially with the tray icon, please
@@ -32,6 +32,11 @@ If you run into a problem, especially with the tray icon, please
   - **game-aware auto-pause**: when a game (or any other program) keeps the
     NVIDIA GPU busy, folding pauses, and it resumes once the GPU is free.
     No list of games needed. It never undoes a pause you made yourself.
+  - **schedules**: fold only at the times you choose, for example every day
+    from 6 AM to 11 PM, on weekdays only, or just "until 11 PM tonight",
+    then Finish or Pause; optionally for a cause of your choice (Cancer,
+    Alzheimer's, …). A simple form to set them up, and they can also run
+    while you are logged out.
   - a **Settings menu** where every change applies at once: auto-pause and
     its thresholds, ignored programs, notifications, a debug log, starting
     folding at boot, starting the tray at login
@@ -54,6 +59,7 @@ flowchart LR
         Tray["fah-tray<br/>tray icon"]
         Client["fah-client<br/>systemd service"]
         Battery["fah-tray-battery<br/>stops/starts on battery"]
+        Timer["fah-tray-schedule.timer<br/>schedules while logged out"]
         Core["FahCore<br/>science program"]
         GPU["NVIDIA GPU"]
     end
@@ -64,6 +70,8 @@ flowchart LR
     Core -->|"folds on"| GPU
     Tray -.->|"reads GPU use,<br/>only when needed"| GPU
     Battery -->|"systemctl stop / start"| Client
+    Timer -->|"fold / finish / pause"| Client
+    Tray -.->|"list of causes,<br/>in the schedule editor"| Servers
 ```
 
 - **fah-client** runs in the background as a system service. It fetches work
@@ -72,7 +80,13 @@ flowchart LR
 - **Web Control** is Folding@home's web page for settings and status. It
   talks to the client on your own computer.
 - **fah-tray** talks to the client the same way, and watches the NVIDIA GPU
-  to pause folding while something else needs it.
+  to pause folding while something else needs it. It also makes the
+  scheduled changes. Its schedule editor asks api.foldingathome.org, the
+  same server Web Control uses, for the list of causes; the tray contacts
+  no other server.
+- **fah-tray-schedule.timer** makes the scheduled changes while you are
+  logged out, if you turn that on. It is a timer of your own user, not a
+  system service.
 - **fah-tray-battery** runs when the charger is plugged in or out. It comes
   with the tray package.
 
@@ -109,7 +123,7 @@ plus `fah-tray`) once the tray is published there.
 | --- | --- |
 | [docs/INSTALL.md](docs/INSTALL.md) | Step-by-step guide for users |
 | [client/README.md](client/README.md) | The client package in detail: sources, files, the OpenSSL 3 build, updating to a new Folding@home release |
-| [tray/README.md](tray/README.md) | The tray in detail: menu, Settings, auto-pause rules, debug log, battery handling, Web Control timing, files |
+| [tray/README.md](tray/README.md) | The tray in detail: menu, schedules, Settings, auto-pause rules, debug log, battery handling, Web Control timing, files |
 | [aur/fah-tray/PKGBUILD](aur/fah-tray/PKGBUILD) | The tray's package for the AUR (not published yet) |
 | [tray/LEARNING.md](tray/LEARNING.md) | A guided tour of the tray's Rust code for beginners |
 | [CHANGELOG.md](CHANGELOG.md) | What changed in each version |
