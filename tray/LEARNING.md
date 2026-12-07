@@ -409,6 +409,16 @@ The menu and the dialogs only *describe* a change and send it to the main
 loop; app.rs decides what it means. That is the same split as everywhere
 else in this program.
 
+**An enum with a default.** `BootStart` (`Unknown`, `On`, `Off`,
+`Unavailable(reason)`) says whether the client starts at boot.
+`#[derive(Default)]` with `#[default]` on `Unknown` makes `Unknown` the
+value `BootStart::default()` gives, so `SettingsView::default()` still
+works. `BootStart::from_systemctl` turns the one word that
+`systemctl is-enabled` prints into it with a `match` on text (`match
+output.trim() { "enabled" => ..., "disabled" | "enabled-runtime" => ...,
+other => ... }`); `|` means "or", and `other` catches every other word and
+names it.
+
 **A test that reads the README.** `include_str!("../../README.md")` puts the
 README into the test program, and the test checks that every description
 appears in it word for word, so the documentation cannot fall behind.
@@ -514,11 +524,18 @@ decides for each whether to keep it, and may change it on the way
 (`ours.seen_paused = true`). `retain` only lets the closure look; `retain_mut`
 lets it change the item too.
 
-**A file as a signal.** While the client package has stopped the client
-because of the battery, it leaves the file
-`/run/fah-cachyos-client/stopped-on-battery`. `view()` checks it with
+**A file as a signal.** While the battery check (the Python script in
+`extras/`, see below) has stopped the client because of the battery, it
+leaves the file `/run/fah-tray/stopped-on-battery`. `view()` checks it with
 `Path::exists()` and changes the tooltip. The file name is a field
 (`battery_marker`), so the test can use a temporary file instead.
+
+**Asking now and then.** `check_boot_start_now_and_then` asks systemd
+whether the client starts at boot at start-up and then once a minute.
+`boot_checked_at: Option<Instant>` is `None` until the first time, so one
+`match` covers both "never asked" and "asked long enough ago". The answer
+does not come back from the function: a thread sends it later as
+`Event::BootStart`, and `handle_at` stores it like any other event.
 
 **Macros you have already used.** `format!`, `println!`, `eprintln!`,
 `assert_eq!`, `matches!` and `env!` end in `!` because they are macros,
@@ -596,12 +613,40 @@ are left untested.
 `set_autostart` writes or removes it. Their test does it all in a temporary
 directory.
 
+**Starting folding at boot.** `read_boot_start` runs `systemctl is-enabled
+fah-client.service` on a thread and sends the answer back as
+`Event::BootStart`. It looks only at what systemctl printed, not at its exit
+status, because systemctl exits with an error code even for an ordinary
+answer like "disabled". `change_boot_start` runs `systemctl enable` or
+`disable`; systemd then asks polkit, and KDE shows its password dialog, so
+this one can take as long as you need to type. That is why it, too, runs on
+its own thread. The App calls both through function pointers
+(`read_boot`, `change_boot`), so the tests can put in functions that only
+note what was asked.
+
+## 14. `extras/`: the battery check (Python)
+
+Not Rust: the tray package also installs a small Python program, run as
+root by systemd, which stops the client on battery and starts it again on
+AC power (see the README's "Battery and network extras"). It is written the
+same way as the Rust code: the decisions are plain functions
+(`on_battery`, `folding_allowed_on_battery`, `decide`) and
+`test_fah_tray_battery.py` tests them without a laptop, against fake
+`/sys/class/power_supply` folders and the same recording of a real client
+that the Rust tests use.
+
 ## Running the tests
 
 ```bash
 cargo test                       # all unit tests
 cargo test autopause             # only tests with "autopause" in their name
 cargo test -- --ignored          # the live test (needs a running client)
+```
+
+The battery check's tests, from the `extras` folder:
+
+```bash
+python3 -m unittest -v test_fah_tray_battery
 ```
 
 [Controlling How Tests Are

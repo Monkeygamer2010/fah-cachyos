@@ -8,7 +8,7 @@
 
 pkgname=fah-cachyos-client
 pkgver=8.5.6
-pkgrel=4
+pkgrel=5
 pkgdesc='Folding@home v8 client (fah-client), built from official source'
 arch=(x86_64)
 url='https://foldingathome.org/'

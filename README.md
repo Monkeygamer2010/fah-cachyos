@@ -21,8 +21,11 @@ If you run into a problem, especially with the tray icon, please
 - **Built from official source.** The client package (`fah-cachyos-client`)
   builds Folding@home's `fah-client` 8.5.6 and its `cbang` library from the
   official release commits, each checked against a checksum. No prebuilt
-  client binary is downloaded. It replaces the AUR `foldingathome` package.
-- **A KDE Plasma tray icon** (`fah-cachyos-tray`, written in Rust):
+  client binary is downloaded. It replaces the AUR `foldingathome` package,
+  which builds the same commits but currently fails against Arch's
+  OpenSSL 4.
+- **A KDE Plasma tray icon** (`fah-cachyos-tray`, written in Rust; it will
+  be `fah-tray` in the AUR), which works with either client package:
   - shows whether the client is folding, paused, failing or stopped, with
     progress and points per day in the tooltip
   - Fold, Pause, Finish, Web Control, and starting or stopping the client
@@ -31,14 +34,15 @@ If you run into a problem, especially with the tray icon, please
     No list of games needed. It never undoes a pause you made yourself.
   - a **Settings menu** where every change applies at once: auto-pause and
     its thresholds, ignored programs, notifications, a debug log, starting
-    at login
+    folding at boot, starting the tray at login
 - **Battery-friendly on laptops.** If you tell Folding@home not to fold on
-  battery, the client package stops the client when you unplug and starts it
-  again when you plug in, so the NVIDIA GPU can power down. The tray itself
-  leaves the GPU alone unless auto-pause needs to look.
-- **Fast Web Control at boot.** The client waits for the network before it
-  starts, so your machine shows up in Folding@home's Web Control right away
-  instead of minutes later.
+  battery, the tray package stops the client when you unplug and starts it
+  again when you plug in, so the NVIDIA GPU can power down. This is a
+  system service: it works even when the tray icon is not running. The tray
+  itself leaves the GPU alone unless auto-pause needs to look.
+- **Fast Web Control at boot.** The tray package makes the client wait for
+  the network before it starts, so your machine shows up in Folding@home's
+  Web Control right away instead of minutes later.
 
 ## How it works
 
@@ -49,7 +53,7 @@ flowchart LR
     subgraph PC["Your computer"]
         Tray["fah-tray<br/>tray icon"]
         Client["fah-client<br/>systemd service"]
-        Battery["fah-client-battery<br/>stops/starts on battery"]
+        Battery["fah-tray-battery<br/>stops/starts on battery"]
         Core["FahCore<br/>science program"]
         GPU["NVIDIA GPU"]
     end
@@ -69,7 +73,8 @@ flowchart LR
   talks to the client on your own computer.
 - **fah-tray** talks to the client the same way, and watches the NVIDIA GPU
   to pause folding while something else needs it.
-- **fah-client-battery** runs when the charger is plugged in or out.
+- **fah-tray-battery** runs when the charger is plugged in or out. It comes
+  with the tray package.
 
 ## Screenshots
 
@@ -95,15 +100,17 @@ setsid -f fah-tray >/dev/null 2>&1
 Then click the tray icon and choose **Web Control** to set up folding. The
 **[full installation guide](docs/INSTALL.md)** explains each step, GPU
 drivers, first-time setup, laptops, updating, uninstalling and
-troubleshooting.
+troubleshooting, and how to install from the AUR instead (`foldingathome`
+plus `fah-tray`) once the tray is published there.
 
 ## Documentation
 
 | Document | What it covers |
 | --- | --- |
 | [docs/INSTALL.md](docs/INSTALL.md) | Step-by-step guide for users |
-| [client/README.md](client/README.md) | The client package in detail: sources, files, battery handling, Web Control timing, updating to a new Folding@home release |
-| [tray/README.md](tray/README.md) | The tray in detail: menu, Settings, auto-pause rules, debug log, files |
+| [client/README.md](client/README.md) | The client package in detail: sources, files, the OpenSSL 3 build, updating to a new Folding@home release |
+| [tray/README.md](tray/README.md) | The tray in detail: menu, Settings, auto-pause rules, debug log, battery handling, Web Control timing, files |
+| [aur/fah-tray/PKGBUILD](aur/fah-tray/PKGBUILD) | The tray's package for the AUR (not published yet) |
 | [tray/LEARNING.md](tray/LEARNING.md) | A guided tour of the tray's Rust code for beginners |
 | [CHANGELOG.md](CHANGELOG.md) | What changed in each version |
 
