@@ -444,11 +444,12 @@ fail. `namcap PKGBUILD` reports the same thing as
 - `Unused shared library .../ld-linux-x86-64.so.2`, which is normal for Rust
   programs
 - "Dependency included, but may not be needed" for `foldingathome`,
-  `kdialog`, `libnotify`, `python-websocket-client`, `systemd` and
-  `xdg-utils`. The tray starts their programs (`kdialog`, `notify-send`,
-  `systemctl`, `xdg-open`), the battery check imports
-  `python-websocket-client`, and both talk to the client over the network,
-  which namcap cannot see.
+  `kdialog`, `libnotify`, `systemd` and `xdg-utils`. The tray starts their
+  programs (`kdialog`, `notify-send`, `systemctl`, `xdg-open`) and talks to
+  the client over the network, which namcap cannot see.
+- `python3` is an "uninstalled dependency" of the battery check:
+  `/usr/bin/python3` belongs to the `python` package, which is a
+  dependency.
 
 The package installs:
 

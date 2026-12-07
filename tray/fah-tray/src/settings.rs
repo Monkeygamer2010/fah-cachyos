@@ -45,10 +45,20 @@ pub enum BootStart {
 
 impl BootStart {
     /// Turns what `systemctl is-enabled` printed into a `BootStart`. It
-    /// prints one word: "enabled", "disabled", "masked", "not-found" (or
-    /// nothing, with older systemd, when the service does not exist), and a
-    /// few more that only matter for unusual setups.
-    pub fn from_systemctl(output: &str) -> BootStart {
+    /// prints one word: "enabled", "disabled", "masked", "not-found", and a
+    /// few more that only matter for unusual setups. When it prints nothing,
+    /// `errors` (what it printed as errors) says why: older systemd says "No
+    /// such file or directory" for a service that does not exist; anything
+    /// else means systemd could not be asked at all.
+    pub fn from_systemctl(output: &str, errors: &str) -> BootStart {
+        let errors = errors.trim();
+        if output.trim().is_empty()
+            && !errors.is_empty()
+            && !errors.contains("No such file or directory")
+        {
+            let first_line = errors.lines().next().unwrap_or(errors);
+            return BootStart::Unavailable(format!("systemd could not be asked ({first_line})"));
+        }
         match output.trim() {
             "enabled" => BootStart::On,
             // "enabled-runtime" lasts only until the next reboot.
@@ -439,13 +449,27 @@ mod tests {
 
     #[test]
     fn reading_systemctl_is_enabled() {
-        assert_eq!(BootStart::from_systemctl("enabled\n"), BootStart::On);
-        assert_eq!(BootStart::from_systemctl("disabled\n"), BootStart::Off);
+        assert_eq!(BootStart::from_systemctl("enabled\n", ""), BootStart::On);
+        assert_eq!(BootStart::from_systemctl("disabled\n", ""), BootStart::Off);
         assert_eq!(
-            BootStart::from_systemctl("enabled-runtime\n"),
+            BootStart::from_systemctl("enabled-runtime\n", ""),
             BootStart::Off
         );
-        let unavailable = |text: &str| match BootStart::from_systemctl(text) {
+        // Older systemd, for a service that does not exist.
+        let missing = "Failed to get unit file state for fah-client.service: \
+                       No such file or directory\n";
+        assert_eq!(
+            BootStart::from_systemctl("", missing),
+            BootStart::Unavailable("the Folding@home client is not installed".to_string())
+        );
+        // No systemd to ask (seen in a container).
+        let no_bus = "Failed to connect to system scope bus via local transport: \
+                      No medium found\n";
+        assert_eq!(
+            BootStart::from_systemctl("", no_bus),
+            BootStart::Unavailable(format!("systemd could not be asked ({})", no_bus.trim()))
+        );
+        let unavailable = |text: &str| match BootStart::from_systemctl(text, "") {
             BootStart::Unavailable(reason) => reason,
             other => panic!("{other:?}"),
         };

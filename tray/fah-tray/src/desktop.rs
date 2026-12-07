@@ -256,7 +256,10 @@ fn boot_start_now() -> BootStart {
     {
         // It exits with 1 for "disabled" and 4 for "not-found", so only
         // what it printed counts.
-        Ok(output) => BootStart::from_systemctl(&String::from_utf8_lossy(&output.stdout)),
+        Ok(output) => BootStart::from_systemctl(
+            &String::from_utf8_lossy(&output.stdout),
+            &String::from_utf8_lossy(&output.stderr),
+        ),
         Err(error) => BootStart::Unavailable(format!("systemctl could not run: {error}")),
     }
 }

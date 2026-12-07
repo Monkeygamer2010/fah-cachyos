@@ -169,10 +169,18 @@ sudo systemctl enable --now fah-client
 setsid -f fah-tray >/dev/null 2>&1
 ```
 
-Two things differ from building it here:
+Things that differ from building it here:
 
 - The AUR's `foldingathome` does not install `fahctl`. Check the client
   with `systemctl status fah-client` instead (press `q` to leave).
+- If a client was installed before (for example this repository's
+  `fah-cachyos-client`), installing `foldingathome` stops with
+  "/var/log/fah-client/log.txt exists in filesystem". Move the old log
+  out of the way first, then install again:
+
+  ```bash
+  sudo mv /var/log/fah-client/log.txt /var/log/fah-client/log.txt.old
+  ```
 - At the time of writing, `foldingathome` 1:8.5.6-1 fails to build on Arch
   because cbang (the client's library) does not compile against OpenSSL 4,
   which Arch now ships. Until that package is updated, build the client from
