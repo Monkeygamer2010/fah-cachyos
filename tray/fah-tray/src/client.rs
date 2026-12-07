@@ -9,7 +9,8 @@
 //! Control does: `{"cmd": "config", "config": {"cause": "cancer"}}`.
 //!
 //! The thread reconnects on its own when the client is not running yet or
-//! restarts.
+//! restarts. The background runner (runner.rs) uses `connect_once`, `send`
+//! and `close` for a single short connection instead.
 
 use serde_json::{Map, Value};
 use std::collections::HashMap;
@@ -184,6 +185,49 @@ fn connect() -> Result<WebSocket<TcpStream>, String> {
         .set_read_timeout(Some(READ_TIMEOUT))
         .map_err(|e| e.to_string())?;
     Ok(socket)
+}
+
+/// For the background runner (runner.rs): connects and waits for the
+/// client's whole state, the first message it sends after connecting.
+/// Returns the open connection and that state.
+pub fn connect_once() -> Result<(WebSocket<TcpStream>, Value), String> {
+    let mut socket = connect()?;
+    socket
+        .get_ref()
+        .set_read_timeout(Some(STALL_LIMIT))
+        .map_err(|e| e.to_string())?;
+    loop {
+        match socket.read() {
+            Ok(Message::Text(text)) => {
+                let message: Value =
+                    serde_json::from_str(text.as_str()).map_err(|e| e.to_string())?;
+                // The whole state is an object; "ping" and changes are not.
+                if message.is_object() {
+                    return Ok((socket, message));
+                }
+            }
+            Ok(Message::Close(_)) => return Err("the client closed the connection".to_string()),
+            Ok(_) => {}
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+}
+
+/// Ends a connection politely: says goodbye, then waits (at most 2 s) for
+/// the client's goodbye, so everything sent before it has arrived.
+pub fn close(socket: &mut WebSocket<TcpStream>) {
+    let _ = socket.get_ref().set_read_timeout(Some(READ_TIMEOUT));
+    let _ = socket.close(None);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        match socket.read() {
+            Ok(_) => {}
+            Err(tungstenite::Error::Io(error))
+                if error.kind() == ErrorKind::WouldBlock || error.kind() == ErrorKind::TimedOut => {
+            }
+            Err(_) => return, // closed
+        }
+    }
 }
 
 /// Why a connection ended.

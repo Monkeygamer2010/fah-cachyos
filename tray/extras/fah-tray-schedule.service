@@ -1,0 +1,16 @@
+# One check of the Folding@home tray's schedules, for while you are logged
+# out. Started every minute by fah-tray-schedule.timer once "Run schedules
+# when logged out" is on in the tray's Schedule menu. While the tray runs,
+# the tray checks the schedules itself and this ends at once.
+# What it did: journalctl --user -u fah-tray-schedule
+
+[Unit]
+Description=Folding@home tray: check the folding schedules
+Documentation=https://github.com/Monkeygamer2010/fah-cachyos/blob/main/tray/README.md
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/fah-tray --run-schedule
+# systemd would log "Starting..." and "Finished..." every minute. Keep only
+# notices and worse: what the check changed, and problems.
+LogLevelMax=notice

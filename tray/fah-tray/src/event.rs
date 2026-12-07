@@ -9,6 +9,7 @@
 
 use crate::editor::Target;
 use crate::gpu::GpuProcess;
+use crate::runner::{LoggedOut, Switched};
 use crate::schedule::{IfMissed, Schedule};
 use crate::settings::{BootStart, Change, Number};
 
@@ -47,6 +48,11 @@ pub enum Event {
     /// The answer to the question about the missed change at `at`
     /// (desktop::ask_missed); `None` if it was closed without one.
     MissedAnswer { at: i64, choice: Option<IfMissed> },
+    /// Whether schedules run when logged out, as systemd answered
+    /// (runner.rs).
+    LoggedOut(LoggedOut),
+    /// Turning that on or off has finished (runner::switch_logged_out).
+    LoggedOutSwitched(Switched),
 }
 
 /// The tray menu items. `Clone` lets every menu item keep its own copy.
@@ -103,6 +109,8 @@ pub enum MenuAction {
     /// `ResetSchedules`, which replaces it with an empty one.
     AskResetSchedules,
     ResetSchedules,
+    /// "Run schedules when logged out" on or off.
+    RunWhenLoggedOut(bool),
 }
 
 /// The ready-made schedules in the Schedule menu.

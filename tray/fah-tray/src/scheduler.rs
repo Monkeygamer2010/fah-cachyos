@@ -31,6 +31,9 @@ use crate::schedule::{EndAction, IfMissed, Schedules};
 use crate::state::Summary;
 use crate::timetable::{self, Change, ChangeKind};
 
+/// The memory file's name, in the tray's state directory.
+pub const MEMORY_FILE: &str = "schedule-state.json";
+
 /// A change noticed later than this after it happened was missed. The tray
 /// checks every second and the background runner every minute, so a change
 /// made on time is never this late.

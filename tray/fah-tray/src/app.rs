@@ -17,8 +17,11 @@ use crate::event::{Event, MenuAction, Preset, ServiceAction};
 use crate::gpu::{self, GpuProcess};
 use crate::localtime::{self, Clock, LocalZone, Utc, Weekday, Zone};
 use crate::pause_file::{self, SavedGroup, SavedPause, SavedUnit};
+use crate::runner::{self, LoggedOut, ScheduleLock, Switched};
 use crate::schedule::{self, EndAction, Schedule, Schedules, TimeOfDay, Window};
-use crate::scheduler::{self, Act, ClientNow, Doing, Memory, Outcome, Question, Situation, Step};
+use crate::scheduler::{
+    self, Act, ClientNow, Doing, MEMORY_FILE, Memory, Outcome, Question, Situation, Step,
+};
 use crate::settings::{BootStart, Change, Switch};
 use crate::state::{ClientState, Status, Summary};
 use crate::timetable::{self, ChangeKind};
@@ -44,9 +47,6 @@ const NOTE_TIME: Duration = Duration::from_secs(60);
 /// How often to ask systemd again whether the client starts at boot, in
 /// case it was changed elsewhere (e.g. `systemctl disable` in a terminal).
 const BOOT_CHECK_INTERVAL: Duration = Duration::from_secs(60);
-
-/// What the schedules remember (scheduler.rs), in the state directory.
-const MEMORY_FILE: &str = "schedule-state.json";
 
 /// The schedules are checked every second, but what they remember is saved
 /// at most this often when only the time of the last check changed. (It is
@@ -189,6 +189,19 @@ pub struct App {
     open_editor: fn(Request, Option<PathBuf>, Option<PathBuf>, Sender<Event>),
     ask_missed: fn(Question, Sender<Event>),
     confirm: fn(String, &'static str, MenuAction, Sender<Event>),
+    /// Only the holder of this lock acts on the schedules: the tray, or
+    /// the background runner while the tray is not running (runner.rs).
+    /// `None` until the tray has it.
+    schedule_lock: Option<ScheduleLock>,
+    /// The runner held the lock at the last try (said once in the log).
+    waiting_for_lock: bool,
+    /// "Run schedules when logged out", as systemd last said.
+    logged_out: LoggedOut,
+    /// Take the lock, read and change "Run schedules when logged out"
+    /// (runner.rs); swapped in tests.
+    take_schedule_lock: fn() -> Option<ScheduleLock>,
+    read_logged_out: fn(Sender<Event>),
+    switch_logged_out: fn(bool, bool, Sender<Event>),
 }
 
 impl App {
@@ -232,10 +245,6 @@ impl App {
         let causes = causes::known(paths.cause_cache.as_deref());
         let (schedules, schedule_problem) = load_schedules(paths.schedule_file.as_deref(), &causes);
         let schedule_modified = paths.schedule_file.as_deref().and_then(schedule::modified);
-        let memory = match &paths.state_dir {
-            Some(dir) => scheduler::load_memory(&dir.join(MEMORY_FILE)),
-            None => Memory::default(),
-        };
         let mut app = App {
             config,
             connected: false,
@@ -270,8 +279,9 @@ impl App {
             schedules,
             schedule_problem,
             schedule_modified,
-            saved_memory: memory.clone(),
-            memory,
+            // Read once the tray holds the schedule lock.
+            memory: Memory::default(),
+            saved_memory: Memory::default(),
             memory_saved_at: None,
             check_schedules_now: true,
             client_at_last_check: false,
@@ -282,6 +292,12 @@ impl App {
             open_editor: editor::open,
             ask_missed: desktop::ask_missed,
             confirm: desktop::confirm,
+            schedule_lock: None,
+            waiting_for_lock: false,
+            logged_out: LoggedOut::Unknown,
+            take_schedule_lock: ScheduleLock::take,
+            read_logged_out: runner::read_logged_out,
+            switch_logged_out: runner::switch_logged_out,
         };
         if let Some(problem) = &app.schedule_problem {
             app.log
@@ -367,6 +383,18 @@ impl App {
                 self.on_editor_done(target, result, causes);
                 Flow::Continue
             }
+            Event::LoggedOut(state) => {
+                if state != self.logged_out {
+                    self.log
+                        .write(&format!("run schedules when logged out: {state:?}"));
+                }
+                self.logged_out = state;
+                Flow::Continue
+            }
+            Event::LoggedOutSwitched(switched) => {
+                self.logged_out_switched(switched);
+                Flow::Continue
+            }
             Event::MissedAnswer { at, choice } => {
                 self.log.write(&format!(
                     "answer about the missed schedule: {}",
@@ -409,8 +437,9 @@ impl App {
         self.save_memory(true);
     }
 
-    /// Asks systemd whether the client starts at boot: at start-up, then
-    /// every BOOT_CHECK_INTERVAL. The answer comes back as an event.
+    /// Asks systemd whether the client starts at boot (and whether schedules
+    /// run when logged out): at start-up, then every BOOT_CHECK_INTERVAL.
+    /// The answers come back as events.
     fn check_boot_start_now_and_then(&mut self) {
         let due = match self.boot_checked_at {
             None => true,
@@ -419,6 +448,8 @@ impl App {
         if due {
             self.boot_checked_at = Some(self.now);
             (self.read_boot)(self.events.clone());
+            // "Run schedules when logged out" too, the same way.
+            (self.read_logged_out)(self.events.clone());
         }
     }
 
@@ -1128,6 +1159,14 @@ impl App {
                 self.schedule_problem = None;
                 new = Schedules::default();
             }
+            MenuAction::RunWhenLoggedOut(on) => {
+                self.log.write(&format!(
+                    "turning \"run schedules when logged out\" {}",
+                    if on { "on" } else { "off" }
+                ));
+                let undo_linger = self.memory.linger_by_tray;
+                return (self.switch_logged_out)(on, undo_linger, self.events.clone());
+            }
             // The other menu items are handled in on_menu.
             _ => return,
         }
@@ -1250,6 +1289,9 @@ impl App {
 
     /// Checks the schedules (once a second) and does what they want.
     fn check_schedules(&mut self) {
+        if !self.have_schedule_lock() {
+            return;
+        }
         let (zone, now) = self.schedule_time();
         let client = self.client_now();
         let client_changed = client.is_some() != self.client_at_last_check;
@@ -1274,6 +1316,61 @@ impl App {
         };
         let outcome = scheduler::check(&mut self.memory, &mut self.schedules, &situation);
         self.carry_out(outcome);
+    }
+
+    /// True once the tray holds the schedule lock; tries to take it if not.
+    /// The background runner holds it for a moment once a minute when
+    /// "Run schedules when logged out" is on; the tray then tries again at
+    /// the next event. On taking it, the tray reads what the schedules
+    /// remember, which the runner may have changed.
+    fn have_schedule_lock(&mut self) -> bool {
+        if self.schedule_lock.is_some() {
+            return true;
+        }
+        let Some(lock) = (self.take_schedule_lock)() else {
+            if !self.waiting_for_lock {
+                self.waiting_for_lock = true;
+                self.log
+                    .write("the background runner is checking the schedules; waiting for it");
+            }
+            return false;
+        };
+        self.schedule_lock = Some(lock);
+        self.waiting_for_lock = false;
+        if let Some(dir) = &self.paths.state_dir {
+            self.memory = scheduler::load_memory(&dir.join(MEMORY_FILE));
+            self.saved_memory = self.memory.clone();
+        }
+        // The runner may have changed the schedule file too.
+        self.schedule_modified = None;
+        self.log
+            .write("checking the schedules (holding the schedule lock)");
+        true
+    }
+
+    /// Turning "Run schedules when logged out" on or off has finished.
+    fn logged_out_switched(&mut self, switched: Switched) {
+        match switched.linger {
+            Some(true) => self.log.write("lingering turned on"),
+            Some(false) => self.log.write("lingering turned off again"),
+            None => {}
+        }
+        if let Some(linger) = switched.linger {
+            // Remembered so that turning it off undoes only what we did.
+            self.memory.linger_by_tray = linger;
+            self.save_memory(true);
+        }
+        if let Some(problem) = switched.problem {
+            self.log.write(&format!(
+                "run schedules when logged out not changed: {problem}"
+            ));
+            (self.notify)(
+                "Run schedules when logged out: not changed",
+                &problem,
+                "fah-tray-error",
+            );
+        }
+        self.logged_out = switched.now;
     }
 
     /// Reads the schedule file again if it was changed by hand.
@@ -1563,6 +1660,7 @@ impl App {
             next,
             if_missed: self.schedules.if_missed,
             presets,
+            logged_out: self.logged_out.clone(),
         }
     }
 
@@ -1905,6 +2003,14 @@ mod tests {
         BOOT_CALLS.with(|calls| calls.borrow_mut().push(call.to_string()));
     }
 
+    fn no_logged_out_read(_events: Sender<Event>) {}
+
+    /// Instead of systemctl and loginctl: notes what was asked.
+    fn record_logged_out_switch(on: bool, undo_linger: bool, _events: Sender<Event>) {
+        let call = format!("logged out {on}, undo linger {undo_linger}");
+        BOOT_CALLS.with(|calls| calls.borrow_mut().push(call));
+    }
+
     /// What `record_boot_read` and `record_boot_change` noted since the
     /// last call.
     fn boot_calls() -> Vec<String> {
@@ -1986,6 +2092,10 @@ mod tests {
         app.ask = no_dialog;
         app.read_boot = record_boot_read;
         app.change_boot = record_boot_change;
+        // Never the real schedule lock or systemd.
+        app.take_schedule_lock = ScheduleLock::for_tests;
+        app.read_logged_out = no_logged_out_read;
+        app.switch_logged_out = record_logged_out_switch;
         (app, command_receiver, gpu_control_receiver)
     }
 
@@ -3628,6 +3738,97 @@ mod tests {
         assert_eq!(app.view().schedules.list.len(), 1);
         // It wants folding now: that takes effect at once.
         assert_eq!(states(&commands), vec![to_all(FoldState::Fold)]);
+    }
+
+    /// The schedule lock, held by someone else (the background runner).
+    fn lock_taken() -> Option<ScheduleLock> {
+        None
+    }
+
+    #[test]
+    fn the_tray_waits_while_the_runner_holds_the_lock() {
+        let dir = TempDir::new("lock");
+        let paths = paths_in(&dir);
+        schedule::save(&every_day(), paths.schedule_file.as_deref().unwrap()).unwrap();
+        // The tray last ran at 5:00; a question about the 6:00 start is due.
+        remembered(
+            &dir,
+            &Memory {
+                last_checked: Some(monday(5, 0)),
+                ..Memory::default()
+            },
+        );
+        let (mut app, commands, _control) = new_app_with(quick_config(), paths);
+        app.take_schedule_lock = lock_taken;
+        app.test_time = Some(monday(7, 0));
+        app.ask_missed = record_question;
+        app.notify = record_notification;
+        let recording: serde_json::Value = serde_json::from_str(RECORDING).unwrap();
+        connect(&mut app, recording["initial"].clone()); // paused
+        tick_at(&mut app, monday(7, 0) + 1);
+        assert!(QUESTIONS.with(|list| list.take()).is_empty());
+        assert_eq!(sent(&commands), vec![]);
+
+        // Meanwhile the runner (with "Apply it") folded and noted it down.
+        remembered(
+            &dir,
+            &Memory {
+                last_checked: Some(monday(7, 0) + 30),
+                reports: vec!["Missed the 6:00 AM start: folding now".to_string()],
+                ..Memory::default()
+            },
+        );
+        app.take_schedule_lock = ScheduleLock::for_tests;
+        tick_at(&mut app, monday(7, 1));
+        // The tray takes over from there: it shows what the runner did and
+        // asks nothing.
+        assert_eq!(bodies(), ["Missed the 6:00 AM start: folding now"]);
+        assert!(QUESTIONS.with(|list| list.take()).is_empty());
+    }
+
+    #[test]
+    fn running_when_logged_out_undoes_only_its_own_lingering() {
+        let dir = TempDir::new("logged-out");
+        let (mut app, _commands) =
+            scheduled_app(&dir, &Schedules::default(), monday(10, 0), FOLDING);
+        let switches = || -> Vec<String> {
+            boot_calls()
+                .into_iter()
+                .filter(|call| call.starts_with("logged out"))
+                .collect()
+        };
+        app.handle(Event::LoggedOut(LoggedOut::Off));
+        assert_eq!(app.view().schedules.logged_out, LoggedOut::Off);
+
+        app.handle(Event::Menu(MenuAction::RunWhenLoggedOut(true)));
+        assert_eq!(switches(), ["logged out true, undo linger false"]);
+        app.handle(Event::LoggedOutSwitched(Switched {
+            linger: Some(true),
+            problem: None,
+            now: LoggedOut::On,
+        }));
+        assert_eq!(app.view().schedules.logged_out, LoggedOut::On);
+        let file = paths_in(&dir).state_dir.unwrap().join(MEMORY_FILE);
+        assert!(scheduler::load_memory(&file).linger_by_tray);
+
+        app.handle(Event::Menu(MenuAction::RunWhenLoggedOut(false)));
+        assert_eq!(switches(), ["logged out false, undo linger true"]);
+        shown();
+        app.handle(Event::LoggedOutSwitched(Switched {
+            linger: Some(false),
+            problem: None,
+            now: LoggedOut::Off,
+        }));
+        assert!(!scheduler::load_memory(&file).linger_by_tray);
+        assert_eq!(shown(), Vec::<String>::new());
+
+        // A failure is shown.
+        app.handle(Event::LoggedOutSwitched(Switched {
+            linger: None,
+            problem: Some("systemctl --user enable --now fah-tray-schedule.timer failed".into()),
+            now: LoggedOut::Off,
+        }));
+        assert_eq!(shown(), ["Run schedules when logged out: not changed"]);
     }
 
     #[test]

@@ -26,6 +26,7 @@ mod event;
 mod gpu;
 mod localtime;
 mod pause_file;
+mod runner;
 mod schedule;
 mod scheduler;
 mod settings;
@@ -34,9 +35,7 @@ mod timetable;
 mod tray;
 
 use ksni::blocking::TrayMethods;
-use std::os::linux::net::SocketAddrExt;
-use std::os::unix::fs::MetadataExt;
-use std::os::unix::net::{SocketAddr, UnixListener};
+use std::os::unix::net::UnixListener;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
 use std::time::Duration;
@@ -48,18 +47,24 @@ use crate::tray::FahTray;
 
 /// Starts everything and runs the main loop until the user quits.
 fn main() {
-    // Keep the lock alive (by holding `_lock`) until main returns.
-    let Some(_lock) = single_instance_lock() else {
-        eprintln!("fah-tray is already running");
-        return;
-    };
-
     // Show times the way the language setting writes them (12- or 24-hour,
     // see localtime::Clock). Only the time format is taken from it.
     // SAFETY: setlocale changes settings that the C library's functions
     // read. It is called before any other thread starts, so nothing reads
     // them at the same time.
     unsafe { libc::setlocale(libc::LC_TIME, c"".as_ptr()) };
+
+    // `fah-tray --run-schedule`: one check of the schedules, started every
+    // minute by a systemd timer while you are logged out (runner.rs).
+    if std::env::args().nth(1).as_deref() == Some("--run-schedule") {
+        std::process::exit(runner::run());
+    }
+
+    // Keep the lock alive (by holding `_lock`) until main returns.
+    let Some(_lock) = single_instance_lock() else {
+        eprintln!("fah-tray is already running");
+        return;
+    };
 
     let paths = Paths::for_this_user();
     let (config, config_problem) = config::load(paths.config_file.as_deref());
@@ -129,16 +134,11 @@ fn main() {
 /// file and is released automatically when the process exits. Returns
 /// `None` if another fah-tray holds the name.
 fn single_instance_lock() -> Option<UnixListener> {
-    // The user id, from the owner of /proc/self (this process). Unlike $USER
-    // it is always set, and two users never share it.
-    let uid = std::fs::metadata("/proc/self").ok()?.uid();
-    let name = format!("fah-tray-{uid}");
-    let address = SocketAddr::from_abstract_name(name.as_bytes()).ok()?;
     // A tray that was just told to quit (`pkill -x fah-tray` and a new one
     // started right after) can hold the name a moment longer. Try for up to
     // 2 seconds before deciding that another tray is running.
     for _ in 0..20 {
-        if let Ok(listener) = UnixListener::bind_addr(&address) {
+        if let Some(listener) = runner::claim("fah-tray") {
             return Some(listener);
         }
         thread::sleep(Duration::from_millis(100));

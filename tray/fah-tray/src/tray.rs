@@ -12,6 +12,7 @@ use std::sync::mpsc::Sender;
 
 use crate::config::Config;
 use crate::event::{Event, MenuAction, Preset};
+use crate::runner::LoggedOut;
 use crate::schedule::IfMissed;
 use crate::settings::{self, BootStart, Change, Number, Switch};
 use crate::state::Status;
@@ -44,6 +45,8 @@ pub struct ScheduleView {
     /// The ready-made schedules, in words: "Every day, 6:00 AM to 11:00 PM,
     /// then Finish" (the times as the language setting writes them).
     pub presets: Vec<(Preset, String)>,
+    /// "Run schedules when logged out" (runner.rs).
+    pub logged_out: LoggedOut,
 }
 
 /// One schedule in the Schedule submenu.
@@ -289,6 +292,7 @@ fn schedule_menu(view: &ScheduleView) -> MenuItem<FahTray> {
     items.push(MenuItem::Separator);
 
     items.push(if_missed_menu(view.if_missed));
+    items.push(logged_out_menu(&view.logged_out));
     items.push(MenuItem::Separator);
     items.push(item("Open schedule file", MenuAction::OpenScheduleFile));
 
@@ -365,6 +369,46 @@ fn if_missed_menu(chosen: IfMissed) -> MenuItem<FahTray> {
         items,
         true,
     )
+}
+
+/// "Run schedules when logged out: off", with what it does and a checkbox,
+/// or why it is unavailable.
+fn logged_out_menu(state: &LoggedOut) -> MenuItem<FahTray> {
+    const NAME: &str = "Run schedules when logged out";
+    let mut items = vec![
+        text("Checks the schedules every minute, also while you are logged"),
+        text("out or before you log in (a systemd timer of your own; no"),
+        text("password needed). A missed change set to \u{201c}Ask me\u{201d} waits"),
+        text("for your next login."),
+        MenuItem::Separator,
+    ];
+    let label = match state {
+        LoggedOut::Unknown => {
+            items.push(text("Checking…"));
+            format!("{NAME}: checking")
+        }
+        LoggedOut::Unavailable(reason) => {
+            items.push(text(&format!("Unavailable: {reason}")));
+            format!("{NAME}: unavailable")
+        }
+        LoggedOut::On | LoggedOut::Off => {
+            let on = *state == LoggedOut::On;
+            items.push(
+                CheckmarkItem {
+                    label: NAME.to_string(),
+                    checked: on,
+                    activate: Box::new(move |tray: &mut FahTray| {
+                        let action = MenuAction::RunWhenLoggedOut(!on);
+                        let _ = tray.events.send(Event::Menu(action));
+                    }),
+                    ..Default::default()
+                }
+                .into(),
+            );
+            format!("{NAME}: {}", if on { "on" } else { "off" })
+        }
+    };
+    submenu(label, items, true)
 }
 
 /// "Debug log: off" with the description and a checkbox (plus `extra`
@@ -694,6 +738,7 @@ mod tests {
                     "Weekdays only, 6:00 AM to 11:00 PM, then Finish".to_string(),
                 ),
             ],
+            logged_out: LoggedOut::Off,
         }
     }
 
@@ -745,6 +790,13 @@ mod tests {
                 "    ( ) Pause: pause folding, without asking",
                 "    ( ) Finish: finish the current work unit, then stop, without asking",
                 "    ( ) Skip: leave folding as it is; a missed one-time schedule is deleted",
+                "  Run schedules when logged out: off >",
+                "    ~ Checks the schedules every minute, also while you are logged",
+                "    ~ out or before you log in (a systemd timer of your own; no",
+                "    ~ password needed). A missed change set to \u{201c}Ask me\u{201d} waits",
+                "    ~ for your next login.",
+                "    ---",
+                "    [ ] Run schedules when logged out",
                 "  ---",
                 "  Open schedule file",
             ]
@@ -797,6 +849,34 @@ mod tests {
             receiver.try_recv(),
             Ok(Event::Menu(MenuAction::IfMissed(IfMissed::Skip)))
         ));
+        // "Run schedules when logged out" on.
+        let logged_out = find(&menu, "Run schedules when logged out");
+        let MenuItem::Checkmark(switch) = &logged_out[5] else {
+            panic!("expected the checkbox")
+        };
+        (switch.activate)(&mut tray);
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(Event::Menu(MenuAction::RunWhenLoggedOut(true)))
+        ));
+    }
+
+    #[test]
+    fn run_when_logged_out_says_why_it_is_unavailable() {
+        let view = ScheduleView {
+            logged_out: LoggedOut::Unavailable("fah-tray-schedule.timer is not installed".into()),
+            ..two_schedules()
+        };
+        let lines = schedule_lines(&view);
+        let at = lines
+            .iter()
+            .position(|line| line.starts_with("  Run schedules when logged out"))
+            .unwrap();
+        assert_eq!(lines[at], "  Run schedules when logged out: unavailable >");
+        assert_eq!(
+            lines[at + 6],
+            "    ~ Unavailable: fah-tray-schedule.timer is not installed"
+        );
     }
 
     #[test]
