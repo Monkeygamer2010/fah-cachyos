@@ -9,33 +9,27 @@
 //!   client.rs  (WebSocket) --+
 //!   gpu.rs     (GPU monitor) +--> Event channel --> main loop (app.rs) --> tray (tray.rs)
 //!   tray.rs    (menu clicks) +                         |  |
-//!   desktop.rs (systemctl)  -+                         |  +--> Command channel --> client.rs
+//!   desktop.rs (systemctl)   +                         |  +--> Command channel --> client.rs
+//!   editor.rs  (schedules)  -+                         |
 //!                                                      +-----> GPU control (on/off) --> gpu.rs
 //! ```
 
 mod app;
 mod autopause;
-// The schedule engine (causes, localtime, schedule, scheduler, timetable).
-// The tray starts using it in the next change; until then only the tests
-// do, hence the allow(dead_code).
-#[allow(dead_code)]
 mod causes;
 mod client;
 mod config;
 mod debuglog;
 mod desktop;
+mod editor;
 mod event;
 mod gpu;
-#[allow(dead_code)]
 mod localtime;
 mod pause_file;
-#[allow(dead_code)]
 mod schedule;
-#[allow(dead_code)]
 mod scheduler;
 mod settings;
 mod state;
-#[allow(dead_code)]
 mod timetable;
 mod tray;
 
@@ -59,6 +53,13 @@ fn main() {
         eprintln!("fah-tray is already running");
         return;
     };
+
+    // Show times the way the language setting writes them (12- or 24-hour,
+    // see localtime::Clock). Only the time format is taken from it.
+    // SAFETY: setlocale changes settings that the C library's functions
+    // read. It is called before any other thread starts, so nothing reads
+    // them at the same time.
+    unsafe { libc::setlocale(libc::LC_TIME, c"".as_ptr()) };
 
     let paths = Paths::for_this_user();
     let (config, config_problem) = config::load(paths.config_file.as_deref());
@@ -116,6 +117,7 @@ fn main() {
             break;
         }
     }
+    app.finish();
 
     handle.shutdown().wait();
 }

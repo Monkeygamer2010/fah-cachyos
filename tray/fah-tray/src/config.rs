@@ -55,8 +55,13 @@ impl Default for Config {
 pub struct Paths {
     /// ~/.config/fah-tray/config.toml
     pub config_file: Option<PathBuf>,
-    /// ~/.local/state/fah-tray: the pause file and the debug log.
+    /// ~/.local/state/fah-tray: the pause file, the debug log and what the
+    /// schedules remember (scheduler.rs).
     pub state_dir: Option<PathBuf>,
+    /// ~/.config/fah-tray/schedule.toml (schedule.rs).
+    pub schedule_file: Option<PathBuf>,
+    /// ~/.cache/fah-tray/causes.json: the list of causes (causes.rs).
+    pub cause_cache: Option<PathBuf>,
     /// ~/.config/autostart/fah-tray.desktop. A file there with the same name
     /// as the package's /etc/xdg/autostart/fah-tray.desktop replaces it, so
     /// one with `Hidden=true` turns starting at login off (desktop.rs).
@@ -70,6 +75,8 @@ impl Paths {
         Paths {
             config_file: config.clone().map(|dir| dir.join("fah-tray/config.toml")),
             state_dir: base_dir("XDG_STATE_HOME", ".local/state").map(|dir| dir.join("fah-tray")),
+            schedule_file: config.clone().map(|dir| dir.join("fah-tray/schedule.toml")),
+            cause_cache: crate::causes::cache_file(),
             autostart_file: config.map(|dir| dir.join("autostart/fah-tray.desktop")),
         }
     }

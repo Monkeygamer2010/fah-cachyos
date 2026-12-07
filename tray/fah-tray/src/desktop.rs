@@ -14,6 +14,8 @@ use std::thread;
 
 use crate::config::Config;
 use crate::event::{Event, MenuAction, ServiceAction};
+use crate::schedule::IfMissed;
+use crate::scheduler::{Act, Question};
 use crate::settings::{self, BootStart, Change, Number};
 
 /// Name of the systemd service that runs the client (see client/).
@@ -208,6 +210,130 @@ fn kdialog(args: &[String]) -> Result<Option<String>, String> {
     }
 }
 
+// --- Schedules ----------------------------------------------------------------
+
+/// The answers to a question about a missed schedule: (key, button label).
+/// "Apply" says what it does, since that depends on the schedule.
+pub fn missed_buttons(act: Act) -> Vec<(&'static str, String)> {
+    vec![
+        ("apply", format!("Apply ({})", act.verb())),
+        ("pause", "Pause".to_string()),
+        ("finish", "Finish".to_string()),
+        ("skip", "Skip".to_string()),
+    ]
+}
+
+/// The choice behind an answer key.
+pub fn missed_choice(key: &str) -> Option<IfMissed> {
+    match key.trim() {
+        "apply" => Some(IfMissed::Apply),
+        "pause" => Some(IfMissed::Pause),
+        "finish" => Some(IfMissed::Finish),
+        "skip" => Some(IfMissed::Skip),
+        _ => None,
+    }
+}
+
+/// notify-send's arguments for the question: a notification with a button
+/// per answer that stays until answered or closed (`--expire-time=0`).
+/// `--wait` keeps notify-send running until then; it prints the key of the
+/// button pressed.
+pub fn missed_notification_args(question: &Question) -> Vec<String> {
+    let mut args = vec![
+        "--app-name=Folding@home".to_string(),
+        "--icon=fah-tray-paused".to_string(),
+        "--expire-time=0".to_string(),
+        "--wait".to_string(),
+    ];
+    for (key, label) in missed_buttons(question.act) {
+        args.push(format!("--action={key}={label}"));
+    }
+    args.push("Missed schedule".to_string());
+    args.push(format!("{} What now?", question.text));
+    args
+}
+
+/// kdialog's arguments for the question, for desktops whose notifications
+/// cannot show buttons: a small window with a list to choose from.
+pub fn missed_dialog_args(question: &Question) -> Vec<String> {
+    let mut args = vec![
+        "--title".to_string(),
+        DIALOG_TITLE.to_string(),
+        "--menu".to_string(),
+        format!("{}\n\nWhat now?", question.text),
+    ];
+    for (key, label) in missed_buttons(question.act) {
+        args.push(key.to_string());
+        args.push(label);
+    }
+    args
+}
+
+/// True if the notification server can show buttons ("actions"). Plasma's
+/// can; asking costs nothing and needs no password.
+fn notifications_have_buttons() -> bool {
+    let output = Command::new("busctl")
+        .args([
+            "--user",
+            "call",
+            "org.freedesktop.Notifications",
+            "/org/freedesktop/Notifications",
+            "org.freedesktop.Notifications",
+            "GetCapabilities",
+        ])
+        .output();
+    matches!(output, Ok(output) if String::from_utf8_lossy(&output.stdout).contains("\"actions\""))
+}
+
+/// Asks what to do about a missed schedule, on a thread of its own, and
+/// sends the answer to the main loop as `Event::MissedAnswer` (`None` if
+/// the question was closed without an answer).
+pub fn ask_missed(question: Question, events: Sender<Event>) {
+    thread::spawn(move || {
+        let answer = if notifications_have_buttons() {
+            Command::new("notify-send")
+                .args(missed_notification_args(&question))
+                .output()
+                .ok()
+                .map(|output| String::from_utf8_lossy(&output.stdout).to_string())
+        } else {
+            kdialog(&missed_dialog_args(&question)).ok().flatten()
+        };
+        let choice = answer.as_deref().and_then(missed_choice);
+        let _ = events.send(Event::MissedAnswer {
+            at: question.at,
+            choice,
+        });
+    });
+}
+
+/// Asks `question` with kdialog, with `button` to go ahead and Cancel; on
+/// yes, sends `action` to the main loop as a menu action. Used before
+/// deleting a schedule ("Delete the schedule “Evenings”?").
+pub fn confirm(question: String, button: &'static str, action: MenuAction, events: Sender<Event>) {
+    thread::spawn(move || {
+        let args = [
+            "--title".to_string(),
+            DIALOG_TITLE.to_string(),
+            "--warningcontinuecancel".to_string(),
+            question,
+            "--continue-label".to_string(),
+            button.to_string(),
+        ];
+        match kdialog(&args) {
+            Ok(Some(_)) => {
+                let _ = events.send(Event::Menu(action));
+            }
+            Ok(None) => {}
+            Err(problem) => notify(
+                "Cannot ask first",
+                &format!("{problem} Install the kdialog package."),
+                "fah-tray-error",
+            ),
+        }
+    });
+}
+
 // --- Starting folding at boot ------------------------------------------------
 
 /// The client's systemd service. The AUR's foldingathome package and this
@@ -335,6 +461,30 @@ mod tests {
             "{reset}"
         );
         assert!(reset.contains("--continue-label Reset"));
+    }
+
+    #[test]
+    fn asking_about_a_missed_schedule() {
+        let question = Question {
+            at: 0,
+            act: Act::Fold,
+            text: "Missed the 6:00 AM start (schedule \"Every day\"). The client is paused."
+                .to_string(),
+        };
+        let args = missed_notification_args(&question);
+        assert!(args.contains(&"--wait".to_string()));
+        assert!(args.contains(&"--action=apply=Apply (fold)".to_string()));
+        assert!(args.contains(&"--action=skip=Skip".to_string()));
+        assert_eq!(args[args.len() - 2], "Missed schedule");
+        assert!(args[args.len() - 1].ends_with("The client is paused. What now?"));
+        let dialog = missed_dialog_args(&question);
+        assert_eq!(dialog[2], "--menu");
+        assert_eq!(&dialog[4..6], ["apply", "Apply (fold)"]);
+        // The keys notify-send or kdialog print, and anything else.
+        assert_eq!(missed_choice("apply\n"), Some(IfMissed::Apply));
+        assert_eq!(missed_choice("skip"), Some(IfMissed::Skip));
+        assert_eq!(missed_choice(""), None);
+        assert_eq!(missed_choice("ask"), None);
     }
 
     #[test]

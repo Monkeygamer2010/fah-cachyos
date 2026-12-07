@@ -17,7 +17,7 @@ use std::io;
 use std::path::Path;
 use std::time::SystemTime;
 
-use crate::localtime::{Date, Weekday};
+use crate::localtime::{Clock, Date, Weekday};
 
 /// What happens when a folding window ends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, serde::Serialize)]
@@ -96,14 +96,15 @@ impl IfMissed {
         }
     }
 
-    /// One line under the choice in the menu.
+    /// What the choice does, after its name in the menu ("Ask me: a
+    /// notification asks…").
     pub fn description(self) -> &'static str {
         match self {
-            IfMissed::Ask => "A notification asks what to do (after login or wake-up)",
-            IfMissed::Apply => "Do what the schedule wants now, without asking",
-            IfMissed::Pause => "Pause folding, without asking",
-            IfMissed::Finish => "Finish the current work unit, then stop, without asking",
-            IfMissed::Skip => "Leave folding as it is; a missed one-time schedule is deleted",
+            IfMissed::Ask => "a notification asks what to do (after login or wake-up)",
+            IfMissed::Apply => "do what the schedule wants now, without asking",
+            IfMissed::Pause => "pause folding, without asking",
+            IfMissed::Finish => "finish the current work unit, then stop, without asking",
+            IfMissed::Skip => "leave folding as it is; a missed one-time schedule is deleted",
         }
     }
 }
@@ -143,18 +144,10 @@ pub struct Window {
 }
 
 impl Window {
-    /// True if the window ends on the day after it starts.
+    /// True if the window ends on the day after it starts. The same start
+    /// and end means 24 hours.
     pub fn crosses_midnight(self) -> bool {
         self.end <= self.start
-    }
-
-    /// How long the window is, in minutes (on a day without a clock change).
-    pub fn minutes(self) -> u32 {
-        if self.crosses_midnight() {
-            24 * 60 - self.start.0 + self.end.0
-        } else {
-            self.end.0 - self.start.0
-        }
     }
 }
 
@@ -212,6 +205,34 @@ impl Schedule {
                 .collect::<Vec<_>>()
                 .join(", "),
         }
+    }
+
+    /// What it does, for the menu: "Weekdays, 6:00 AM to 11:00 PM, then
+    /// Finish", "Sat, Sun, 8:00 AM to 12:00 PM and 2:00 PM to 6:00 PM, then
+    /// Pause".
+    pub fn summary(&self, clock: &Clock) -> String {
+        let windows: Vec<String> = self
+            .windows
+            .iter()
+            .map(|window| {
+                let start = clock.show(window.start.0);
+                if window.start == window.end {
+                    format!("{start} for 24 hours")
+                } else {
+                    format!("{start} to {}", clock.show(window.end.0))
+                }
+            })
+            .collect();
+        let windows = match windows.split_last() {
+            Some((last, [])) => last.clone(),
+            Some((last, others)) => format!("{} and {last}", others.join(", ")),
+            None => "no times".to_string(),
+        };
+        format!(
+            "{}, {windows}, then {}",
+            self.days_text(),
+            self.end_action.name()
+        )
     }
 }
 
@@ -413,7 +434,8 @@ const FILE_HEADER: &str = "\
 #
 # on         true or false: all schedules on or off.
 # if_missed  what to do about a scheduled change that was missed because the
-#            computer was asleep or off: \"ask\" (a notification asks),
+#            computer was asleep or off, or you were logged out: \"ask\" (a
+#            notification asks),
 #            \"apply\" (do what the schedule wants now), \"pause\", \"finish\"
 #            or \"skip\" (leave folding as it is).
 #
@@ -527,12 +549,10 @@ pub mod tests {
 
     #[test]
     fn windows() {
-        assert_eq!(window("06:00", "23:00").minutes(), 17 * 60);
         assert!(!window("06:00", "23:00").crosses_midnight());
         assert!(window("22:00", "06:00").crosses_midnight());
-        assert_eq!(window("22:00", "06:00").minutes(), 8 * 60);
-        // The same start and end: the whole day.
-        assert_eq!(window("08:00", "08:00").minutes(), 24 * 60);
+        // The same start and end: the whole day, until the next day.
+        assert!(window("08:00", "08:00").crosses_midnight());
     }
 
     #[test]
@@ -545,6 +565,38 @@ pub mod tests {
         assert_eq!(with(&[Fri, Mon, Wed]), "Mon, Wed, Fri");
         let date = Date::parse("2026-12-24").unwrap();
         assert_eq!(once("x", date, &[]).days_text(), "Once, Thu 24 Dec");
+    }
+
+    #[test]
+    fn what_a_schedule_does_in_words() {
+        let twelve = Clock::twelve_hour();
+        let weekdays = &Weekday::ALL[..5];
+        let mut schedule = repeating("x", weekdays, &[window("06:00", "23:00")]);
+        assert_eq!(
+            schedule.summary(&twelve),
+            "Weekdays, 6:00 AM to 11:00 PM, then Finish"
+        );
+        assert_eq!(
+            schedule.summary(&Clock::twenty_four_hour()),
+            "Weekdays, 06:00 to 23:00, then Finish"
+        );
+        schedule.windows = vec![
+            window("06:00", "08:00"),
+            window("12:00", "13:00"),
+            window("22:00", "02:00"),
+        ];
+        schedule.end_action = EndAction::Pause;
+        assert_eq!(
+            schedule.summary(&twelve),
+            "Weekdays, 6:00 AM to 8:00 AM, 12:00 PM to 1:00 PM and 10:00 PM to 2:00 AM, \
+             then Pause"
+        );
+        let date = Date::parse("2026-12-24").unwrap();
+        let around = once("x", date, &[window("09:00", "09:00")]);
+        assert_eq!(
+            around.summary(&twelve),
+            "Once, Thu 24 Dec, 9:00 AM for 24 hours, then Finish"
+        );
     }
 
     #[test]

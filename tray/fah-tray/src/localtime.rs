@@ -26,6 +26,16 @@ pub trait Zone {
     fn offset_at(&self, utc: i64) -> i64;
 }
 
+/// Coordinated Universal Time: no offset, no daylight saving time. Used
+/// when the tray's tests set the time.
+pub struct Utc;
+
+impl Zone for Utc {
+    fn offset_at(&self, _utc: i64) -> i64 {
+        0
+    }
+}
+
 /// The computer's own time zone (/etc/localtime, or $TZ if set).
 pub struct LocalZone;
 
@@ -295,18 +305,19 @@ impl Clock {
         }
     }
 
-    /// The clock the language setting (LC_TIME) asks for. The C library
-    /// knows the words for AM and PM in each language that uses them, and
-    /// has none for languages with a 24-hour clock (main.rs turns the
-    /// language setting on with `setlocale`).
+    /// The clock the language setting (LC_TIME) asks for: 12-hour if its
+    /// way of writing a time uses AM/PM (as in American English), 24-hour
+    /// otherwise (as in British English or German). main.rs turns the
+    /// language setting on with `setlocale`; without it, 24-hour.
     pub fn from_locale() -> Clock {
-        let am = am_pm_word(9);
-        let pm = am_pm_word(21);
-        match (am, pm) {
+        if !uses_am_pm(&time_format()) {
+            return Clock::twenty_four_hour();
+        }
+        match (am_pm_word(9), am_pm_word(21)) {
             (Some(am), Some(pm)) => Clock {
                 am_pm: Some((am, pm)),
             },
-            _ => Clock::twenty_four_hour(),
+            _ => Clock::twelve_hour(),
         }
     }
 
@@ -325,6 +336,28 @@ impl Clock {
             }
         }
     }
+}
+
+/// How the language setting writes a time, as a strftime format: "%r" in
+/// American English ("06:00:00 PM"), "%T" in British English ("18:00:00").
+fn time_format() -> String {
+    // SAFETY: nl_langinfo returns a pointer to a text that ends with a zero
+    // byte, owned by the C library; it is copied at once.
+    let pointer = unsafe { libc::nl_langinfo(libc::T_FMT) };
+    if pointer.is_null() {
+        return String::new();
+    }
+    unsafe { std::ffi::CStr::from_ptr(pointer) }
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// True if a strftime time format uses a 12-hour clock: %p is the AM/PM
+/// word, %r a whole 12-hour time, %I and %l a 12-hour hour.
+fn uses_am_pm(format: &str) -> bool {
+    ["%p", "%r", "%I", "%l"]
+        .iter()
+        .any(|code| format.contains(code))
 }
 
 /// What `strftime("%p")` gives at `hour` o'clock: the AM/PM word of the
@@ -618,6 +651,19 @@ mod tests {
         assert_eq!(show(utc_of(2026, 12, 8, 6, 0)), "6:00 AM tomorrow");
         assert_eq!(show(utc_of(2026, 12, 6, 23, 0)), "11:00 PM yesterday");
         assert_eq!(show(utc_of(2026, 12, 24, 6, 0)), "6:00 AM on Thu 24 Dec");
+    }
+
+    #[test]
+    fn twelve_or_twenty_four_hours_from_the_language_setting() {
+        assert!(uses_am_pm("%r")); // American English
+        assert!(uses_am_pm("%I:%M:%S %p"));
+        assert!(uses_am_pm("%l:%M %p"));
+        assert!(!uses_am_pm("%T")); // British English, German, ...
+        assert!(!uses_am_pm("%H:%M:%S"));
+        assert!(!uses_am_pm(""));
+        // Tests run without `setlocale`, in the C library's plain "C"
+        // language, which writes 24-hour times.
+        assert_eq!(Clock::from_locale(), Clock::twenty_four_hour());
     }
 
     #[test]
