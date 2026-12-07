@@ -5,8 +5,17 @@ Rust. On Windows the client draws its own tray icon; on Linux it has none.
 This replaces it, and adds one thing: folding pauses by itself while a game
 (or anything else) needs the NVIDIA GPU, and resumes afterwards.
 
-It talks to the client that runs as the `fah-client` systemd service from
-[`../client`](../client). The package is `fah-cachyos-tray`.
+It talks to the client that runs as the `fah-client` systemd service, from
+the AUR's `foldingathome` package or this repository's
+[`../client`](../client) (`fah-cachyos-tray` depends on `foldingathome`,
+which both provide). It also brings the [battery and network
+extras](#battery-and-network-extras): stopping the client on battery so the
+NVIDIA GPU can sleep, and starting it once the network is up.
+
+The package is `fah-cachyos-tray` when built from this repository
+(`PKGBUILD` here) and will be `fah-tray` in the AUR
+([`../aur/fah-tray/PKGBUILD`](../aur/fah-tray/PKGBUILD)). Both build the same
+program; they conflict, so only one can be installed.
 
 ## What it shows
 
@@ -34,9 +43,9 @@ Hover over the icon for the tooltip:
   auto-pause off in the Settings menu while it holds a pause
 - progress of each work unit ("CPU work unit: 42.4%")
 - points per day, when the client reports them
-- "Stopped on battery" while the client package has stopped the client
-  because the laptop runs on battery (see the client's README); it starts
-  again when you plug in. This is only shown in the tooltip, never as a
+- "Stopped on battery" while the battery check has stopped the client
+  because the laptop runs on battery (see [On battery](#on-battery)); it
+  starts again when you plug in. This is only shown in the tooltip, never as a
   notification.
 - "Settings not used, defaults instead (line 2: ...)" if the settings file
   has a mistake; see [The settings file](#the-settings-file)
@@ -148,7 +157,7 @@ tray does not call NVML at all.
 
 The folding client itself is a bigger factor: while it runs, even paused, it
 keeps the GPU's device files open, so the GPU cannot sleep. That is why the
-client package can stop the client on battery (see the client's README).
+tray package can stop the client on battery (see [On battery](#on-battery)).
 
 ## The Settings menu
 
@@ -168,12 +177,13 @@ progress goes on under the new settings. It is also saved in
 | Ignored programs | Programs that never pause folding; a name ending in * matches every name starting with the rest. | see below |
 | Pause/resume notifications | Show a notification when auto-pause pauses or resumes folding; error messages always show. | on (default), off |
 | Debug log | Write what auto-pause sees and does to a log file, to find out why it paused or did not resume. | off (default), on; "Open debug log" while on |
-| Start the tray at login | Start this tray icon when you log in to Plasma. | on (default), off |
+| Start folding at boot | Start the Folding@home client when the computer starts; turning this off does not stop folding now, and the tray icon has its own setting, Start the tray at login. | on or off, as systemd has it (KDE asks for your password to change it) |
+| Start the tray at login | Start this tray icon when you log in to Plasma; whether folding itself starts with the computer is the setting Start folding at boot. | on (default), off |
 
 Defaults are in bold. Below them: **Open settings file** opens
 `config.toml` in your text editor, and **Reset to defaults…** asks first,
-then sets every setting above except "Start the tray at login" back to its
-default.
+then sets every setting above except "Start folding at boot" and "Start
+the tray at login" back to its default.
 
 - **Custom…** opens a small window (KDE's `kdialog`) that explains the
   setting and asks for a whole number. A number outside the range, or
@@ -190,6 +200,15 @@ default.
   always ignored.
 - **Auto-pause** off while it holds a pause: folding starts again right
   away. On again when it was off at start: the GPU monitor starts then.
+- **Start folding at boot** shows what `systemctl is-enabled fah-client`
+  says (checked at start-up and every minute) and changes it with
+  `systemctl enable` or `systemctl disable` (KDE asks for your password;
+  no rule skips it). It never starts or stops folding right away. When
+  the client's service is masked, or the client is not installed, it says
+  so and cannot be changed. This is the setting that decides whether the
+  client runs after a reboot: the install guide's
+  `systemctl enable --now fah-client` turns it on, and "Start the tray at
+  login" has nothing to do with it.
 - **Start the tray at login** off writes
   `~/.config/autostart/fah-tray.desktop` with `Hidden=true`, which hides the
   package's `/etc/xdg/autostart/fah-tray.desktop`. That is what System
@@ -271,10 +290,142 @@ when you are done.
 `$XDG_CONFIG_HOME` and `$XDG_STATE_HOME` replace `~/.config` and
 `~/.local/state` when they are set to an absolute path.
 
+## Battery and network extras
+
+Two things the tray package installs besides the icon. They are system
+services, so they work whether or not the tray icon runs, with the AUR's
+`foldingathome` as well as with this repository's `fah-cachyos-client`
+(until 8.5.6-4, that package installed them itself, under other names).
+
+| Path | What |
+| --- | --- |
+| `/usr/lib/udev/rules.d/90-fah-tray-battery.rules` | Starts the battery check when the charger is plugged in or out |
+| `/usr/lib/systemd/system/fah-tray-battery.service` | Root one-shot service that runs the check |
+| `/usr/lib/systemd/system/fah-client.service.d/20-fah-tray-battery.conf` | Runs the check when the client starts (booting on battery) |
+| `/usr/lib/fah-tray/fah-tray-battery` | The Python script that decides (`check`, `starting`, `status`); source and tests in [`extras/`](extras/) |
+| `/usr/lib/systemd/system/fah-client.service.d/10-fah-tray-network-online.conf` | Starts the client once the network is up (see [How fast Web Control sees changes](#how-fast-web-control-sees-changes)) |
+| `/run/fah-tray/` | While running: the "stopped on battery" marker (the tooltip reads it) and the last power source |
+
+### On battery
+
+**Why:** while the client runs, even when paused, it keeps the NVIDIA GPU's
+device files (`/dev/nvidia0`, `nvidiactl`, `nvidia-uvm`) open. It opens CUDA
+and OpenCL at start-up to find GPUs and keeps them until it exits, so a
+laptop's GPU never powers down while the client runs. Pausing does not help;
+only stopping the client does. The tray package therefore stops the client on
+battery when the client's own setting says not to fold on battery.
+
+**The setting:** each resource group has an "on battery" option in Web
+Control (`groups.<name>.config.on_battery` in the client's state). A fresh
+client allows folding on battery. To use this feature, turn it off for every
+group.
+
+**What happens:**
+
+- **You unplug the charger** while the client runs, and no group allows
+  folding on battery: the client is stopped, and a marker
+  `/run/fah-tray/stopped-on-battery` records that the battery check
+  stopped it. If any group allows folding on battery, or the setting cannot be
+  read, nothing happens. If the client does not answer at all within 60
+  seconds (busy starting, say), the check runs again 2 minutes later, until
+  it answers.
+- **You plug the charger back in:** if the marker is there, it is removed and
+  the client is started again. A client you stopped yourself is never
+  started.
+- **The laptop boots on battery:** the same check runs once the client has
+  started, and stops it if no group allows battery.
+- **You start the client yourself** while on battery (`systemctl start`, the
+  tray's "Start folding"): your choice wins. The marker is removed and the
+  client keeps running until the next time you unplug.
+
+AC versus battery is decided exactly as the client decides it (cbang's
+`LinPowerManagement`). There must be a power supply of type `Battery`, and the
+first one of type `Mains` must report `online` = 0. A desktop without a Mains
+supply is never on battery, so nothing happens there.
+
+**How it works:** a udev rule runs `systemctl --no-block start
+fah-tray-battery.service` when a Mains supply changes, and so does the
+client's service once it has started. That root one-shot service runs
+`fah-tray-battery check`, which reads the setting from
+`ws://127.0.0.1:7396/api/websocket` (like `fahctl`). It only acts on a
+*switch* to battery, never on repeated events, and remembers the last power
+source in `/run/fah-tray/power`. Just before the client starts,
+`fah-tray-battery starting` tells a start by a person from a start at boot
+(`systemctl is-system-running` says `starting` during boot). There are no
+polkit rules, and nothing skips a password.
+
+See what it sees (no root needed):
+
+```bash
+/usr/lib/fah-tray/fah-tray-battery status
+```
+
+See what it did:
+
+```bash
+journalctl -u fah-tray-battery
+```
+
+Turn it off:
+
+```bash
+sudo systemctl mask fah-tray-battery.service
+```
+
+### How fast Web Control sees changes
+
+Web Control (https://v8-5.foldingathome.org) reaches your client in two
+ways. Both are from reading the client and Web Control source:
+
+1. **Directly**, from the browser to `ws://127.0.0.1:7396` on the same
+   machine. Web Control tries this whenever the page is open, and after a
+   lost connection it tries again every second. Pause and Fold from the tray,
+   `fahctl` or the page show up at once this way, and a restarted client
+   reappears about a second after it starts listening. Whether the browser
+   lets a web page talk to `127.0.0.1` is up to the browser; if it blocks or
+   asks about "local network access", only the second way is left.
+2. **Through your Folding@home account.** The client logs in to an account
+   server ("node") over the internet, and Web Control shows every machine
+   linked to your account, even on other computers. Changes travel over this
+   connection within a second as well. The catch is at start-up: if the
+   client cannot reach the account servers, it waits 15 s, then 22 s, 34 s,
+   51 s and so on, up to 4 minutes, before trying again. A client that
+   started before the network was up can therefore take minutes to appear.
+
+Upstream's service only waits for `network.target`, which does not mean the
+network is connected. The tray package adds a drop-in that waits for
+`network-online.target` instead, so at boot the first account login normally
+works. What it cannot fix:
+
+- **Wi-Fi that only connects after you log in.** If the Wi-Fi password is
+  stored "for this user only" (in KWallet), there is no network until you log
+  in, and the client's first attempts at boot still fail. Check a connection
+  (use its name from `nmcli connection show`); an empty value means it
+  connects for all users at boot:
+
+  ```bash
+  nmcli -g connection.permissions connection show "My Wi-Fi"
+  ```
+
+- **Waking from sleep or changing networks.** The account connection drops
+  and the client starts again at the 15 s retry, so the machine can be gone
+  from the account view for up to about a minute.
+- **A brand-new client.** It is not linked to your account until a Web
+  Control page that is signed in connects to it directly and links it
+  ("Auto-linking client").
+
+To see when your client reached the account servers, compare the times of
+these lines with when it started:
+
+```bash
+grep -E "Opening Database|Logging into node account|Account websocket closed" /var/log/fah-client/log.txt
+```
+
 ## Install
 
-`fah-cachyos-client` must be installed first (see [`../client`](../client)).
-Then, from this directory:
+The client must be installed first: the AUR's `foldingathome`, or
+`fah-cachyos-client` from [`../client`](../client). Then, from this
+directory:
 
 ```bash
 makepkg -si
@@ -292,10 +443,13 @@ fail. `namcap PKGBUILD` reports the same thing as
 - "Missing Maintainer tag"
 - `Unused shared library .../ld-linux-x86-64.so.2`, which is normal for Rust
   programs
-- "Dependency included, but may not be needed" for `fah-cachyos-client`,
+- "Dependency included, but may not be needed" for `foldingathome`,
   `kdialog`, `libnotify`, `systemd` and `xdg-utils`. The tray starts their
-  programs (`kdialog`, `notify-send`, `systemctl`, `xdg-open`) or talks to
+  programs (`kdialog`, `notify-send`, `systemctl`, `xdg-open`) and talks to
   the client over the network, which namcap cannot see.
+- `python3` is an "uninstalled dependency" of the battery check:
+  `/usr/bin/python3` belongs to the `python` package, which is a
+  dependency.
 
 The package installs:
 
@@ -306,6 +460,7 @@ The package installs:
 | `/etc/xdg/autostart/fah-tray.desktop` | Starts the tray when you log in to Plasma |
 | `/usr/share/icons/hicolor/scalable/apps/fah-tray-*.svg` | The four icons |
 | `/usr/share/doc/fah-cachyos-tray/` | This README and LEARNING.md |
+| The [battery and network extras](#battery-and-network-extras) | See that section |
 
 The autostart entry has `OnlyShowIn=KDE;`, so it only starts in Plasma
 sessions. To turn it off, use Settings → Start the tray at login in the
@@ -347,6 +502,7 @@ Layout of this directory:
 | --- | --- |
 | `fah-tray/` | The Rust project (`Cargo.toml`, `Cargo.lock`, `src/`) |
 | `icons/`, `*.desktop` | Installed by the PKGBUILD |
+| `extras/` | The battery check (`fah_tray_battery.py` and its tests), its service, udev rule and drop-in, and the network-online drop-in |
 | `PKGBUILD` | The package |
 | `LEARNING.md` | A guided tour of the code |
 
@@ -374,7 +530,17 @@ tooltip. One test makes
 the GPU reader crash on purpose and prints a "panicked" message; that is
 expected.
 
-With a running client,
+The battery check's tests (Python), from this directory:
+
+```bash
+cd extras
+```
+
+```bash
+python3 -m unittest -v test_fah_tray_battery
+```
+
+With a running client, inside `fah-tray/`,
 
 ```bash
 cargo test -- --ignored --nocapture

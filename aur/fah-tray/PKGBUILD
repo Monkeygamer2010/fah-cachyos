@@ -1,0 +1,88 @@
+# Maintainer: Monkeygamer2010 <FILL IN before uploading: your e-mail, e.g. name at example dot com>
+#
+# The AUR package of the tray icon from https://github.com/Monkeygamer2010/fah-cachyos
+# It builds a release tarball of that repository (tag tray-vX.Y.Z). The
+# Folding@home client itself comes from the AUR's foldingathome package.
+#
+# To update: create the tag and release tray-vX.Y.Z on GitHub, set pkgver,
+# reset pkgrel=1, run updpkgsums (pacman-contrib) to fill in sha256sums,
+# then makepkg --printsrcinfo > .SRCINFO.
+
+pkgname=fah-tray
+pkgver=0.3.0
+pkgrel=1
+pkgdesc='KDE Plasma tray icon for Folding@home: auto-pause while games use the NVIDIA GPU, stop on battery'
+arch=(x86_64)
+url='https://github.com/Monkeygamer2010/fah-cachyos'
+license=(GPL-3.0-or-later)
+depends=(
+  foldingathome  # the client (fah-client.service)
+  glibc
+  hicolor-icon-theme  # the icon directory the icons go into
+  kdialog     # the Settings menu's dialogs
+  libgcc
+  libnotify   # notify-send
+  python      # the battery check
+  python-websocket-client  # ...which reads the client's settings
+  systemd     # systemctl
+  xdg-utils   # xdg-open
+)
+makedepends=(cargo)
+optdepends=('nvidia-utils: auto-pause when another program uses the NVIDIA GPU (libnvidia-ml.so)')
+# The same program, built from a clone of the repository (tray/PKGBUILD).
+conflicts=(fah-cachyos-tray)
+_tag="tray-v$pkgver"
+source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/$_tag.tar.gz")
+# SKIP only until the tag tray-v0.3.0 exists on GitHub: then run updpkgsums
+# to put the tarball's real checksum here, before uploading.
+sha256sums=('SKIP')
+
+# GitHub names the folder in the tarball <repository>-<tag>.
+_dir="fah-cachyos-$_tag"
+
+prepare() {
+  cd "$_dir/tray/fah-tray"
+  # Arch's Rust package guidelines: download every crate listed in
+  # Cargo.lock now, so build() and check() run offline with --frozen.
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+  cd "$_dir/tray/fah-tray"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo build --frozen --release --all-features
+}
+
+check() {
+  cd "$_dir/tray/fah-tray"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  # Unit tests only; the live test needs a running client.
+  cargo test --frozen --all-features
+
+  # The battery check's decisions, against a recording and made-up cases
+  cd ../extras
+  python3 -B -m unittest -v test_fah_tray_battery
+}
+
+package() {
+  cd "$_dir/tray"
+  install -Dm755 fah-tray/target/release/fah-tray -t "$pkgdir/usr/bin/"
+  install -Dm644 fah-tray.desktop -t "$pkgdir/usr/share/applications/"
+  install -Dm644 fah-tray-autostart.desktop "$pkgdir/etc/xdg/autostart/fah-tray.desktop"
+  install -Dm644 icons/*.svg -t "$pkgdir/usr/share/icons/hicolor/scalable/apps/"
+  install -Dm644 README.md LEARNING.md -t "$pkgdir/usr/share/doc/$pkgname/"
+
+  # Stop the client on battery when its own setting says so, start it again
+  # on AC, and start the client once the network is up.
+  cd extras
+  install -Dm755 fah_tray_battery.py "$pkgdir/usr/lib/fah-tray/fah-tray-battery"
+  install -Dm644 fah-tray-battery.service -t "$pkgdir/usr/lib/systemd/system/"
+  install -Dm644 fah-tray-battery.conf \
+    "$pkgdir/usr/lib/systemd/system/fah-client.service.d/20-fah-tray-battery.conf"
+  install -Dm644 fah-tray-network-online.conf \
+    "$pkgdir/usr/lib/systemd/system/fah-client.service.d/10-fah-tray-network-online.conf"
+  install -Dm644 90-fah-tray-battery.rules -t "$pkgdir/usr/lib/udev/rules.d/"
+}

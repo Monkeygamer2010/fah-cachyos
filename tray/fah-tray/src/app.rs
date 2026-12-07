@@ -14,16 +14,17 @@ use crate::desktop::{self, Dialog};
 use crate::event::{Event, MenuAction, ServiceAction};
 use crate::gpu::{self, GpuProcess};
 use crate::pause_file::{self, SavedGroup, SavedPause, SavedUnit};
-use crate::settings::{Change, Switch};
+use crate::settings::{BootStart, Change, Switch};
 use crate::state::{ClientState, Status, Summary};
 use crate::tray::{SettingsView, View};
 
 /// Used when the client has not told us its web control address.
 const DEFAULT_WEB_URL: &str = "https://v8-5.foldingathome.org/";
 
-/// Left by the client package while it has stopped the client because the
-/// laptop is on battery (client/fah_client_battery.py).
-const BATTERY_MARKER: &str = "/run/fah-cachyos-client/stopped-on-battery";
+/// Left by the battery check while it has stopped the client because the
+/// laptop is on battery (tray/extras/fah_tray_battery.py, installed with
+/// the tray).
+const BATTERY_MARKER: &str = "/run/fah-tray/stopped-on-battery";
 
 /// After asking the client to fold again, wait this long for it to show
 /// folding before asking again...
@@ -33,6 +34,10 @@ const RESUME_ATTEMPTS: u32 = 3;
 
 /// How long a note such as "Auto-pause turned off" stays in the tooltip.
 const NOTE_TIME: Duration = Duration::from_secs(60);
+
+/// How often to ask systemd again whether the client starts at boot, in
+/// case it was changed elsewhere (e.g. `systemctl disable` in a terminal).
+const BOOT_CHECK_INTERVAL: Duration = Duration::from_secs(60);
 
 /// The GPU monitor thread (gpu.rs), as the main loop sees it.
 pub enum GpuMonitor {
@@ -115,6 +120,10 @@ pub struct App {
     paths: Paths,
     /// The tray starts at login (desktop::autostart_enabled).
     autostart: bool,
+    /// The client starts at boot, as systemd last said.
+    boot_start: BootStart,
+    /// When we last asked systemd about that.
+    boot_checked_at: Option<Instant>,
     /// A short note for the tooltip and when it was made, e.g. "Auto-pause
     /// turned off: folding again". Shown for NOTE_TIME.
     note: Option<(String, Instant)>,
@@ -128,6 +137,10 @@ pub struct App {
     /// Asks something in a dialog window (desktop::ask); swapped in tests
     /// like `notify`.
     ask: fn(Dialog, Sender<Event>),
+    /// Asks systemd whether the client starts at boot, and changes it
+    /// (desktop.rs); swapped in tests too.
+    read_boot: fn(Sender<Event>),
+    change_boot: fn(bool, Sender<Event>),
 }
 
 impl App {
@@ -190,11 +203,15 @@ impl App {
             log,
             paths,
             autostart,
+            boot_start: BootStart::Unknown,
+            boot_checked_at: None,
             note: None,
             commands,
             events,
             notify: desktop::notify,
             ask: desktop::ask,
+            read_boot: desktop::read_boot_start,
+            change_boot: desktop::change_boot_start,
         };
         if app.config.auto_pause {
             app.start_gpu_monitor();
@@ -259,6 +276,13 @@ impl App {
             }
             // Only here so that the checks below run at least once a second.
             Event::Tick => Flow::Continue,
+            Event::BootStart(state) => {
+                if state != self.boot_start {
+                    self.log.write(&format!("start folding at boot: {state:?}"));
+                }
+                self.boot_start = state;
+                Flow::Continue
+            }
             Event::Menu(action) => self.on_menu(action),
             Event::ServiceDone { action, success } => self.on_service_done(action, success),
         };
@@ -268,7 +292,21 @@ impl App {
         self.update_pause_file();
         self.switch_gpu_readings();
         self.write_auto_pause_notes();
+        self.check_boot_start_now_and_then();
         flow
+    }
+
+    /// Asks systemd whether the client starts at boot: at start-up, then
+    /// every BOOT_CHECK_INTERVAL. The answer comes back as an event.
+    fn check_boot_start_now_and_then(&mut self) {
+        let due = match self.boot_checked_at {
+            None => true,
+            Some(at) => self.now.duration_since(at) >= BOOT_CHECK_INTERVAL,
+        };
+        if due {
+            self.boot_checked_at = Some(self.now);
+            (self.read_boot)(self.events.clone());
+        }
     }
 
     /// Copies what auto-pause noted down into the debug log.
@@ -760,6 +798,18 @@ impl App {
     /// A setting was changed in the Settings menu (or a dialog): use it now
     /// and save it.
     fn change_setting(&mut self, change: Change) {
+        // These two are not kept in the settings file: they always work.
+        match change {
+            Change::Switch(Switch::Autostart, on) => return self.set_autostart(on),
+            Change::Switch(Switch::BootStart, on) => {
+                // systemctl asks for the password and answers later.
+                let verb = if on { "enable" } else { "disable" };
+                self.log
+                    .write(&format!("asking systemctl to {verb} fah-client.service"));
+                return (self.change_boot)(on, self.events.clone());
+            }
+            _ => {}
+        }
         // With a broken settings file, saving would throw away what is in
         // it. Only "Reset to defaults" may replace it (the menu greys out
         // everything else, so this is just a safety net).
@@ -770,7 +820,6 @@ impl App {
         }
         let mut config = self.config.clone();
         match change {
-            Change::Switch(Switch::Autostart, on) => return self.set_autostart(on),
             Change::Switch(switch, on) => switch.set(&mut config, on),
             Change::Number(number, value) => number.set(&mut config, value),
             Change::AddIgnored(name) => {
@@ -898,6 +947,7 @@ impl App {
             file_problem: self.config_problem.clone(),
             using_gpu,
             autostart: self.autostart,
+            boot_start: self.boot_start.clone(),
         }
     }
 
@@ -1135,6 +1185,28 @@ mod tests {
     /// A dialog function that shows nothing.
     fn no_dialog(_dialog: Dialog, _events: Sender<Event>) {}
 
+    /// Instead of asking systemd: notes that it was asked.
+    fn record_boot_read(_events: Sender<Event>) {
+        BOOT_CALLS.with(|calls| calls.borrow_mut().push("read".to_string()));
+    }
+
+    /// Instead of running systemctl enable/disable: notes what was asked.
+    fn record_boot_change(on: bool, _events: Sender<Event>) {
+        let call = if on { "enable" } else { "disable" };
+        BOOT_CALLS.with(|calls| calls.borrow_mut().push(call.to_string()));
+    }
+
+    /// What `record_boot_read` and `record_boot_change` noted since the
+    /// last call.
+    fn boot_calls() -> Vec<String> {
+        BOOT_CALLS.with(|calls| calls.take())
+    }
+
+    thread_local! {
+        static BOOT_CALLS: std::cell::RefCell<Vec<String>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+
     /// An App connected to a client in the state the recording reaches after
     /// `steps` steps, with auto-pause acting on the first reading (sustain
     /// 0 s) and resuming on the first free reading (delay 0 s).
@@ -1203,6 +1275,8 @@ mod tests {
         let mut app = App::new(config, commands, events, gpu, paths);
         app.notify = no_notification;
         app.ask = no_dialog;
+        app.read_boot = record_boot_read;
+        app.change_boot = record_boot_change;
         (app, command_receiver, gpu_control_receiver)
     }
 
@@ -1513,6 +1587,7 @@ mod tests {
         let (events, _event_receiver) = mpsc::channel();
         let gpu = GpuMonitor::NoNvidiaGpu;
         let mut app = App::new(Config::default(), commands, events, gpu, Paths::default());
+        app.read_boot = record_boot_read;
         app.handle(Event::ClientConnected);
         let recording: serde_json::Value = serde_json::from_str(RECORDING).unwrap();
         app.handle(Event::ClientMessage(recording["initial"].clone()));
@@ -1531,6 +1606,7 @@ mod tests {
         let (events, _event_receiver) = mpsc::channel();
         let gpu = GpuMonitor::NoNvidiaGpu;
         let mut app = App::new(config, commands, events, gpu, Paths::default());
+        app.read_boot = record_boot_read;
         app.handle(Event::ClientConnected);
         app.handle(Event::ClientMessage(recording["initial"].clone()));
         assert_eq!(app.view().lines, vec!["Paused"]);
@@ -2110,6 +2186,7 @@ mod tests {
             GpuMonitor::NotStarted,
             Paths::default(),
         );
+        app.read_boot = record_boot_read;
         app.notify = no_notification;
         let recording: serde_json::Value = serde_json::from_str(RECORDING).unwrap();
         connect(&mut app, recording["initial"].clone());
@@ -2194,6 +2271,10 @@ mod tests {
             Some("line 1: invalid type".to_string())
         );
 
+        // Starting at login is not kept in that file: it still changes.
+        app.handle(setting(Change::Switch(Switch::Autostart, false)));
+        assert!(!app.view().settings.autostart);
+
         // Other changes would throw the file away: refused.
         app.handle(setting(Change::Number(Number::Sustain, 10)));
         assert_eq!(
@@ -2238,6 +2319,7 @@ mod tests {
         let (events, _event_receiver) = mpsc::channel();
         let gpu = GpuMonitor::NoNvidiaGpu;
         let mut app = App::new(Config::default(), commands, events, gpu, Paths::default());
+        app.read_boot = record_boot_read;
         app.notify = no_notification;
         app.handle(Event::ClientDisconnected);
         let settings = app.view().settings;
@@ -2249,6 +2331,45 @@ mod tests {
         // Settings that do not need the GPU still change.
         app.handle(setting(Change::Switch(Switch::Notifications, false)));
         assert!(!app.view().settings.config.notifications);
+    }
+
+    #[test]
+    fn start_folding_at_boot_from_the_menu() {
+        let t = Instant::now();
+        let (mut app, _commands) = app_after(1);
+        // Asked once at start-up, not again for a minute.
+        assert_eq!(boot_calls(), ["read"]);
+        assert_eq!(app.view().settings.boot_start, BootStart::Unknown);
+        app.handle_at(Event::BootStart(BootStart::On), t);
+        assert_eq!(app.view().settings.boot_start, BootStart::On);
+        app.handle_at(Event::Tick, t + secs(30));
+        assert!(boot_calls().is_empty());
+        app.handle_at(Event::Tick, t + secs(61));
+        assert_eq!(boot_calls(), ["read"]);
+
+        // Turning it off runs systemctl disable; the menu changes once
+        // systemd's new answer arrives.
+        app.handle_at(
+            setting(Change::Switch(Switch::BootStart, false)),
+            t + secs(62),
+        );
+        assert_eq!(boot_calls(), ["disable"]);
+        assert_eq!(app.view().settings.boot_start, BootStart::On);
+        app.handle_at(Event::BootStart(BootStart::Off), t + secs(63));
+        assert_eq!(app.view().settings.boot_start, BootStart::Off);
+        app.handle_at(
+            setting(Change::Switch(Switch::BootStart, true)),
+            t + secs(64),
+        );
+        assert_eq!(boot_calls(), ["enable"]);
+
+        // A broken settings file does not matter: this is not kept there.
+        app.set_config_problem(Some("line 1: invalid type".to_string()));
+        app.handle_at(
+            setting(Change::Switch(Switch::BootStart, false)),
+            t + secs(65),
+        );
+        assert_eq!(boot_calls(), ["disable"]);
     }
 
     #[test]

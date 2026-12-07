@@ -10,6 +10,33 @@ What changed in each version of the two packages, newest first.
 
 To update, see [Updating](docs/INSTALL.md#8-updating).
 
+## 2026-12-07: tray 0.3.0, client 8.5.6-5
+
+### Tray 0.3.0
+
+- **New setting "Start folding at boot"** in the Settings menu. It shows
+  whether the client starts when the computer starts, and changes that
+  (KDE asks for your password). Turning it off does not stop folding now.
+  "Start the tray at login" only ever decided whether the *icon* starts;
+  the client started at boot because the install guide enables it.
+- **The battery handling and the network-online fix now come with the
+  tray**, so they also work with the AUR's `foldingathome` client. Their
+  files have new names (`fah-tray-battery.service`,
+  `/usr/lib/fah-tray/fah-tray-battery`, `/run/fah-tray/`, …), so the tray
+  and client packages never own the same file. The tray now depends on
+  `foldingathome` (which `fah-cachyos-client` provides), `python` and
+  `python-websocket-client`.
+- Fixed: with a mistake in the settings file, "Start the tray at login"
+  looked clickable but did nothing.
+- Prepared for the AUR as `fah-tray` (`aur/fah-tray/PKGBUILD`); not
+  published yet.
+
+### Client 8.5.6-5
+
+- The battery handling and the network-online fix moved to the tray
+  package (see above). Update both packages; until both are updated, the
+  old and the new battery check both run, which is harmless.
+
 ## 2026-12-02: tray 0.2.0, client 8.5.6-4
 
 ### Tray 0.2.0

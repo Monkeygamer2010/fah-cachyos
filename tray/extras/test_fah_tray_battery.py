@@ -1,6 +1,6 @@
-"""Tests for fah_client_battery.py, run by the PKGBUILD's check().
+"""Tests for fah_tray_battery.py, run by the PKGBUILD's check().
 
-    python3 -m unittest -v test_fah_client_battery
+    python3 -m unittest -v test_fah_tray_battery
 """
 
 import json
@@ -9,7 +9,7 @@ import shutil
 import tempfile
 import unittest
 
-from fah_client_battery import (
+from fah_tray_battery import (
     decide,
     folding_allowed_on_battery,
     is_boot,
@@ -18,9 +18,8 @@ from fah_client_battery import (
 )
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-# A recording of real fah-client 8.5.6 messages (a symlink to the tray's
-# test data, tray/fah-tray/src/testdata/fah-client-8.5.6.json).
-RECORDING = os.path.join(HERE, "fah-client-8.5.6.json")
+# A recording of real fah-client 8.5.6 messages, shared with the Rust tests.
+RECORDING = os.path.join(HERE, "..", "fah-tray", "src", "testdata", "fah-client-8.5.6.json")
 
 
 def group(on_battery):

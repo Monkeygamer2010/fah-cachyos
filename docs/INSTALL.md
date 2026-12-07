@@ -19,6 +19,19 @@ Konsole).
 For the details behind each part, see [client/README.md](../client/README.md)
 and [tray/README.md](../tray/README.md).
 
+**Two ways to install:**
+
+- **From this repository** (sections 2 to 4): you build the client
+  package `fah-cachyos-client` and the tray package `fah-cachyos-tray`
+  yourself. This works today.
+- **From the AUR**, once the tray is published there (it is not yet): the
+  AUR's `foldingathome` (the client) plus `fah-tray` (the tray). See
+  [Installing from the AUR](#installing-from-the-aur-instead).
+
+Either way, the tray package also brings the battery handling (stopping the
+client on battery so the NVIDIA GPU can sleep) and makes the client wait for
+the network at boot.
+
 ## 1. What you need
 
 - **Arch Linux or CachyOS** on a 64-bit PC (x86_64).
@@ -49,9 +62,11 @@ and [tray/README.md](../tray/README.md).
     tested on Intel GPUs.
   - Auto-pause (pausing folding for games) works with **NVIDIA GPUs only**,
     because it asks NVIDIA's driver how busy the GPU is.
-- **The tray needs this repository's client package**, `fah-cachyos-client`.
-  It cannot be used with the AUR `foldingathome` package. Installing
-  `fah-cachyos-client` replaces that package and keeps your settings (see
+- **The tray works with either client package:** this repository's
+  `fah-cachyos-client` or the AUR's `foldingathome` (the tray depends on
+  `foldingathome`, and `fah-cachyos-client` provides it). If you already
+  have the AUR package, you can keep it and only add the tray, or replace
+  it with `fah-cachyos-client`, which keeps your settings (see
   [Migrating from the AUR package](../client/README.md#migrating-from-the-aur-foldingathome-package)).
 
 ## 2. Get the files
@@ -121,7 +136,9 @@ makepkg -si
 ```
 
 This builds the tray from this repository (`-s` installs `cargo` to build
-it, and `kdialog`, which the Settings menu uses) and installs it.
+it, plus `kdialog` for the Settings menu and Python for the battery check)
+and installs it, together with the battery handling and the network-online
+fix for the client.
 
 Start it now, either from the application launcher ("Folding@home Tray") or
 with:
@@ -132,6 +149,43 @@ setsid -f fah-tray >/dev/null 2>&1
 
 From now on it starts by itself when you log in to Plasma. You can turn that
 off later in its Settings menu.
+
+### Installing from the AUR instead
+
+Once `fah-tray` is on the AUR (it is not yet), an AUR helper such as `paru`
+or `yay` installs it together with the client, the AUR's `foldingathome`:
+
+```bash
+paru -S fah-tray
+```
+
+Then start the client, now and at every boot, and start the tray:
+
+```bash
+sudo systemctl enable --now fah-client
+```
+
+```bash
+setsid -f fah-tray >/dev/null 2>&1
+```
+
+Things that differ from building it here:
+
+- The AUR's `foldingathome` does not install `fahctl`. Check the client
+  with `systemctl status fah-client` instead (press `q` to leave).
+- If a client was installed before (for example this repository's
+  `fah-cachyos-client`), installing `foldingathome` stops with
+  "/var/log/fah-client/log.txt exists in filesystem". Move the old log
+  out of the way first, then install again:
+
+  ```bash
+  sudo mv /var/log/fah-client/log.txt /var/log/fah-client/log.txt.old
+  ```
+- At the time of writing, `foldingathome` 1:8.5.6-1 fails to build on Arch
+  because cbang (the client's library) does not compile against OpenSSL 4,
+  which Arch now ships. Until that package is updated, build the client from
+  this repository (section 3), which uses OpenSSL 3; the AUR's `fah-tray`
+  works with it too.
 
 ## 5. First-time setup in Web Control
 
@@ -163,9 +217,9 @@ between Folding@home versions.
    [GPU not detected](#the-gpu-is-not-detected).
 3. **On battery** (laptops). Each resource group (most machines have only
    one) has an option to fold on battery. Turn it off, in every group, if you
-   do not want folding on battery: the client package then stops the client
-   when you unplug and starts it again when you plug in (see
-   [Laptops](#7-laptops)).
+   do not want folding on battery: the tray package's battery check then
+   stops the client when you unplug and starts it again when you plug in
+   (see [Laptops](#7-laptops)).
 4. **Cause.** Choose the kind of research you would like to support, or leave
    it at "any".
 5. Press **Fold**.
@@ -209,8 +263,14 @@ them in `~/.config/fah-tray/config.toml`:
   choose **Custom…** to type one.
 - **Ignored programs**: programs that never pause folding. Remove one with a
   click, add one that is using the GPU right now, or add one by name.
-- **Pause/resume notifications**, **Debug log** (with **Open debug log**) and
-  **Start the tray at login**.
+- **Pause/resume notifications** and **Debug log** (with **Open debug log**).
+- **Start folding at boot**: whether the client starts when the computer
+  starts. Changing it asks for your password. Turning it off does not stop
+  folding now; it only means that after the next reboot the client stays
+  off until you choose **Start folding**.
+- **Start the tray at login**: whether the tray icon starts when you log in.
+  This does not decide whether folding starts; **Start folding at boot**
+  does.
 - **Open settings file** and **Reset to defaults…**.
 
 Every setting is explained in the menu itself and in
@@ -238,12 +298,13 @@ GPU; a game on the built-in GPU does not slow folding down.
 
 **On battery.** While the client runs, even when paused, it keeps the NVIDIA
 GPU awake. So if you turned off folding on battery in Web Control (see
-[First-time setup](#5-first-time-setup-in-web-control)), the client package
-stops the client when you unplug and starts it again when you plug in. The
-tray's tooltip then says "Stopped on battery". If you start the client
-yourself while on battery (for example with **Start folding**), it keeps
-running until the next time you unplug. Details:
-[client/README.md](../client/README.md#on-battery).
+[First-time setup](#5-first-time-setup-in-web-control)), the tray package's
+battery check stops the client when you unplug and starts it again when you
+plug in. It is a system service, so it works even when the tray icon is not
+running. The tray's tooltip then says "Stopped on battery". If you start the
+client yourself while on battery (for example with **Start folding**), it
+keeps running until the next time you unplug. Details:
+[tray/README.md](../tray/README.md#on-battery).
 
 **Letting the GPU sleep.** The tray never wakes the NVIDIA GPU by itself: it
 only asks how busy it is while auto-pause needs to know, and first checks
@@ -289,6 +350,12 @@ package", that package has not changed version, and installing it again is
 harmless. To build it again anyway, use `makepkg -sif`. See
 [CHANGELOG.md](../CHANGELOG.md) for what changed.
 
+Update both packages: since tray 0.3.0 and client 8.5.6-5, the battery
+check lives in the tray package. With only one of them updated, both the old
+and the new battery check run for a while, which is harmless.
+
+Installed from the AUR? Your AUR helper updates both, e.g. `paru -Syu`.
+
 ## 9. Uninstalling
 
 ```bash
@@ -303,6 +370,12 @@ sudo systemctl disable --now fah-client
 sudo pacman -R fah-cachyos-tray fah-cachyos-client
 ```
 
+Installed from the AUR? Then the packages are called differently:
+
+```bash
+sudo pacman -R fah-tray foldingathome
+```
+
 pacman leaves your data behind. Delete what you no longer want:
 
 | Folder or file | What it holds | Delete with |
@@ -314,10 +387,21 @@ pacman leaves your data behind. Delete what you no longer want:
 | `~/.config/autostart/fah-tray.desktop` | Only there if you turned "Start the tray at login" off | `rm -f ~/.config/autostart/fah-tray.desktop` |
 
 Deleting `/var/lib/fah-client` also deletes the machine's identity: if you
-install again later, it shows up as a new machine. The `fah-client` system
-user is also left in place, which is usual on Arch and harmless.
+install again later, it shows up as a new machine. With `fah-cachyos-client`
+the `fah-client` system user is also left in place, which is usual on Arch
+and harmless; the AUR's `foldingathome` deletes it.
 
 ## 10. Troubleshooting
+
+### Folding starts after a reboot although I turned off "Start the tray at login"
+
+That setting is only about the tray icon. The client starts at boot because
+`sudo systemctl enable --now fah-client` enabled it. Turn off **Settings →
+Start folding at boot** (it asks for your password), or run:
+
+```bash
+sudo systemctl disable fah-client
+```
 
 ### Web Control does not show my machine
 
@@ -333,7 +417,7 @@ user is also left in place, which is usual on Arch and harmless.
   signed-in Web Control page on that computer has reached it once.
 - **Right after booting** it can take a minute, longer if your Wi-Fi only
   connects after you log in. See
-  [How fast Web Control sees changes](../client/README.md#how-fast-web-control-sees-changes).
+  [How fast Web Control sees changes](../tray/README.md#how-fast-web-control-sees-changes).
 
 ### A red "HTTP_SERVICE_UNAVAILABLE ... Please wait (503)" line in the log
 
@@ -424,10 +508,9 @@ sudo pacman -S --needed kdialog
 
 ### More help
 
-- [client/README.md](../client/README.md): how the client package works,
-  battery handling, Web Control timing.
-- [tray/README.md](../tray/README.md): every tray feature, its debug log and
-  known limits.
+- [client/README.md](../client/README.md): how the client package works.
+- [tray/README.md](../tray/README.md): every tray feature, its debug log,
+  battery handling, Web Control timing and known limits.
 - Still stuck?
   [Open an issue](https://github.com/Monkeygamer2010/fah-cachyos/issues).
   Please leave out your passkey, and anything else private, from logs and

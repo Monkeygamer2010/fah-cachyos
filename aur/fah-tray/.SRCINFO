@@ -1,0 +1,24 @@
+pkgbase = fah-tray
+	pkgdesc = KDE Plasma tray icon for Folding@home: auto-pause while games use the NVIDIA GPU, stop on battery
+	pkgver = 0.3.0
+	pkgrel = 1
+	url = https://github.com/Monkeygamer2010/fah-cachyos
+	arch = x86_64
+	license = GPL-3.0-or-later
+	makedepends = cargo
+	depends = foldingathome
+	depends = glibc
+	depends = hicolor-icon-theme
+	depends = kdialog
+	depends = libgcc
+	depends = libnotify
+	depends = python
+	depends = python-websocket-client
+	depends = systemd
+	depends = xdg-utils
+	optdepends = nvidia-utils: auto-pause when another program uses the NVIDIA GPU (libnvidia-ml.so)
+	conflicts = fah-cachyos-tray
+	source = fah-tray-0.3.0.tar.gz::https://github.com/Monkeygamer2010/fah-cachyos/archive/refs/tags/tray-v0.3.0.tar.gz
+	sha256sums = SKIP
+
+pkgname = fah-tray

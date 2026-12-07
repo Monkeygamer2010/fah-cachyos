@@ -14,7 +14,7 @@ use std::thread;
 
 use crate::config::Config;
 use crate::event::{Event, MenuAction, ServiceAction};
-use crate::settings::{self, Change, Number};
+use crate::settings::{self, BootStart, Change, Number};
 
 /// Name of the systemd service that runs the client (see client/).
 const SERVICE: &str = "fah-client";
@@ -205,6 +205,62 @@ fn kdialog(args: &[String]) -> Result<Option<String>, String> {
             Err("kdialog is not installed.".to_string())
         }
         Err(error) => Err(format!("kdialog could not run: {error}.")),
+    }
+}
+
+// --- Starting folding at boot ------------------------------------------------
+
+/// The client's systemd service. The AUR's foldingathome package and this
+/// repository's client package both install it under this name.
+const CLIENT_SERVICE: &str = "fah-client.service";
+
+/// Asks systemd whether the client starts at boot, on a thread of its own,
+/// and sends the answer to the main loop as `Event::BootStart`. No password
+/// is needed to ask.
+pub fn read_boot_start(events: Sender<Event>) {
+    thread::spawn(move || {
+        let _ = events.send(Event::BootStart(boot_start_now()));
+    });
+}
+
+/// Turns starting the client at boot on or off with `systemctl enable` or
+/// `systemctl disable`. Neither starts nor stops the client now. Changing
+/// what starts at boot needs administrator rights, so polkit asks for the
+/// password (KDE shows the dialog); no rule is installed to skip it. Then
+/// the new state is read and sent to the main loop; a failure (often a
+/// cancelled password dialog) is shown as a notification.
+pub fn change_boot_start(on: bool, events: Sender<Event>) {
+    thread::spawn(move || {
+        let verb = if on { "enable" } else { "disable" };
+        let status = Command::new("systemctl")
+            .arg(verb)
+            .arg(CLIENT_SERVICE)
+            .status();
+        if !matches!(status, Ok(exit) if exit.success()) {
+            notify(
+                "Start folding at boot not changed",
+                "Changing it failed or was cancelled.",
+                "fah-tray-error",
+            );
+        }
+        let _ = events.send(Event::BootStart(boot_start_now()));
+    });
+}
+
+/// Runs `systemctl is-enabled fah-client.service` and reads its answer.
+fn boot_start_now() -> BootStart {
+    match Command::new("systemctl")
+        .arg("is-enabled")
+        .arg(CLIENT_SERVICE)
+        .output()
+    {
+        // It exits with 1 for "disabled" and 4 for "not-found", so only
+        // what it printed counts.
+        Ok(output) => BootStart::from_systemctl(
+            &String::from_utf8_lossy(&output.stdout),
+            &String::from_utf8_lossy(&output.stderr),
+        ),
+        Err(error) => BootStart::Unavailable(format!("systemctl could not run: {error}")),
     }
 }
 
