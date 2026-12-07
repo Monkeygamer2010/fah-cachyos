@@ -21,9 +21,10 @@ use crate::tray::{SettingsView, View};
 /// Used when the client has not told us its web control address.
 const DEFAULT_WEB_URL: &str = "https://v8-5.foldingathome.org/";
 
-/// Left by the client package while it has stopped the client because the
-/// laptop is on battery (client/fah_client_battery.py).
-const BATTERY_MARKER: &str = "/run/fah-cachyos-client/stopped-on-battery";
+/// Left by the battery check while it has stopped the client because the
+/// laptop is on battery (tray/extras/fah_tray_battery.py, installed with
+/// the tray).
+const BATTERY_MARKER: &str = "/run/fah-tray/stopped-on-battery";
 
 /// After asking the client to fold again, wait this long for it to show
 /// folding before asking again...

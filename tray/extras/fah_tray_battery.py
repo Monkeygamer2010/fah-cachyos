@@ -2,9 +2,10 @@
 """Stop the Folding@home client on battery when its own setting says not to
 fold on battery, and start it again when the charger is plugged back in.
 
-Installed as /usr/lib/fah-cachyos-client/fah-client-battery and run as root:
+Part of the fah-tray package. Installed as /usr/lib/fah-tray/fah-tray-battery
+and run as root:
 
-  check     by fah-client-battery.service, which the udev rule starts when
+  check     by fah-tray-battery.service, which the udev rule starts when
             the charger is plugged in or out, and which fah-client.service
             starts once it is up (so booting on battery is handled too)
   starting  by fah-client.service just before the client starts, to notice
@@ -12,7 +13,9 @@ Installed as /usr/lib/fah-cachyos-client/fah-client-battery and run as root:
   status    by you, to see what it sees (no root needed)
 
 The decisions are plain functions (on_battery, folding_allowed_on_battery,
-decide) so test_fah_client_battery.py can check them without a laptop.
+decide) so test_fah_tray_battery.py can check them without a laptop. It works
+with any package that installs the client as fah-client.service (the AUR's
+foldingathome, or this repository's fah-cachyos-client).
 """
 
 import json
@@ -22,7 +25,7 @@ import sys
 import time
 
 POWER_SUPPLY_DIR = "/sys/class/power_supply"
-STATE_DIR = "/run/fah-cachyos-client"
+STATE_DIR = "/run/fah-tray"
 # Exists while the client is stopped because of the battery. The tray reads
 # it too. /run is emptied at every boot.
 MARKER = STATE_DIR + "/stopped-on-battery"
@@ -30,7 +33,7 @@ MARKER = STATE_DIR + "/stopped-on-battery"
 LAST_POWER = STATE_DIR + "/power"
 SERVICE = "fah-client.service"
 # This script's own service, started again by a timer to retry (see check).
-BATTERY_SERVICE = "fah-client-battery.service"
+BATTERY_SERVICE = "fah-tray-battery.service"
 # How long to wait before looking again at a client that did not answer.
 RETRY_SECONDS = 120
 CLIENT_URL = "ws://127.0.0.1:7396/api/websocket"
@@ -196,7 +199,7 @@ def read_client_state():
 
 def retry_later():
     """Starts this check again in RETRY_SECONDS, with a one-off systemd
-    timer for fah-client-battery.service. If one is already waiting, that
+    timer for fah-tray-battery.service. If one is already waiting, that
     is fine: systemd-run then fails and nothing changes."""
     result = subprocess.run(
         [
@@ -284,7 +287,7 @@ def main():
     """Runs the command named on the command line."""
     commands = {"check": check, "starting": starting, "status": status}
     if len(sys.argv) != 2 or sys.argv[1] not in commands:
-        print("usage: fah-client-battery check|starting|status", file=sys.stderr)
+        print("usage: fah-tray-battery check|starting|status", file=sys.stderr)
         return 2
     commands[sys.argv[1]]()
     return 0

@@ -17,15 +17,21 @@ arch=(x86_64)
 url='https://github.com/Monkeygamer2010/fah-cachyos'
 license=(GPL-3.0-or-later)
 depends=(
-  fah-cachyos-client
+  foldingathome  # the client: the AUR package, or this repository's
+                 # fah-cachyos-client, which provides it
   glibc
   hicolor-icon-theme  # the icon directory our icons go into
   kdialog     # the Settings menu's dialogs ("Custom…", "Add by name…", "Reset")
   libgcc
   libnotify   # notify-send
+  python      # the battery check (extras/)
+  python-websocket-client  # ...which reads the client's settings
   systemd     # systemctl
   xdg-utils   # xdg-open
 )
+# The AUR builds the same program as "fah-tray" (aur/fah-tray/PKGBUILD).
+provides=(fah-tray)
+conflicts=(fah-tray)
 makedepends=(cargo git)
 optdepends=('nvidia-utils: auto-pause when another program uses the NVIDIA GPU (libnvidia-ml.so)')
 # The repository root, one level above this directory. namcap reports this
@@ -63,6 +69,10 @@ check() {
   export CARGO_TARGET_DIR=target
   # Unit tests only; the live test needs a running client (see README.md).
   cargo test --frozen --all-features
+
+  # The battery check's decisions, against the recording and made-up cases
+  cd ../extras
+  python3 -B -m unittest -v test_fah_tray_battery
 }
 
 package() {
@@ -72,4 +82,17 @@ package() {
   install -Dm644 fah-tray-autostart.desktop "$pkgdir/etc/xdg/autostart/fah-tray.desktop"
   install -Dm644 icons/*.svg -t "$pkgdir/usr/share/icons/hicolor/scalable/apps/"
   install -Dm644 README.md LEARNING.md -t "$pkgdir/usr/share/doc/$pkgname/"
+
+  # Stop the client on battery when its own setting says so, start it again
+  # on AC, and start the client once the network is up (see README.md).
+  # Every name differs from what fah-cachyos-client 8.5.6-4 and older
+  # installed, so the two packages never own the same file.
+  cd extras
+  install -Dm755 fah_tray_battery.py "$pkgdir/usr/lib/fah-tray/fah-tray-battery"
+  install -Dm644 fah-tray-battery.service -t "$pkgdir/usr/lib/systemd/system/"
+  install -Dm644 fah-tray-battery.conf \
+    "$pkgdir/usr/lib/systemd/system/fah-client.service.d/20-fah-tray-battery.conf"
+  install -Dm644 fah-tray-network-online.conf \
+    "$pkgdir/usr/lib/systemd/system/fah-client.service.d/10-fah-tray-network-online.conf"
+  install -Dm644 90-fah-tray-battery.rules -t "$pkgdir/usr/lib/udev/rules.d/"
 }

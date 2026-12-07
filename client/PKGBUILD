@@ -53,29 +53,16 @@ source=(
   "git+https://github.com/foldingathome/fah-client-bastet#commit=$_client_commit"
   fah-client.sysusers
   fah-client.tmpfiles
-  fah-client-network-online.conf
-  # Stop the client on battery when its own setting says so (see README.md)
-  fah_client_battery.py
-  fah-client-battery.service
-  fah-client-battery.conf
-  90-fah-client-battery.rules
-  # Only for check(): the tests and a recording of a real 8.5.6 client
-  test_fah_client_battery.py
-  fah-client-8.5.6.json
 )
+# The battery handling and the network-online drop-in that 8.5.6-2 to -4
+# installed are now part of the tray package (tray/extras/), so they also
+# work with the AUR's foldingathome.
 # makepkg checksums a git source as the "git archive" tarball of the pinned
 # commit, so these two values are reproducible from any clone.
 sha256sums=('7f683cdf6e7b4710ddb00d3a8709b2e548ff71e85df98ad9ec1e4105914cefcf'
             '2c8f9cfaea57b268c5576cb08f539a5d3ef1daaddff6bd2786b9e8aba243e6cd'
             '4a9017a33a1bde500a0b9544dcda2965b7e3165253c1958f7092bce199edab59'
-            'c6fd64bde478f5dc3e61a79ae2490e3069518ba07c4d5bf070adad6c2f2f9d0b'
-            '5051ab7f0f76038ace0518d82d61288e19d7b9256b8ee5a80ae939b71a5edb5f'
-            '6a551eb1d3a7937a75b4ef4ecb30e53af9a22a91b9ff2d34f81ff205022c0575'
-            '3e8dac6d24472d6e1f0344ba7c9ee074c38826c413ea37714c34855855020887'
-            'edc2faebf60eb7ac62ab44d030ae8b5333e2280d4fb51f3d04922246efc6f46c'
-            '046220942b1b4bd7fd5a05f06eaae5229f0717b5d9d7f25a17b6a7bb3e4a77d2'
-            '5663a723155ac178e5be5a74b0b63e312b51ce776d0dbc97279301883b4ee98c'
-            '08e32132700b9b4ddd7b5a6226648d8fdf83ac5bc09402dcfa5cc2ce7217325d')
+            'c6fd64bde478f5dc3e61a79ae2490e3069518ba07c4d5bf070adad6c2f2f9d0b')
 
 build() {
   # Same build as the AUR package: cbang first, then the client, which finds
@@ -135,9 +122,6 @@ check() {
       "${_unexpected[*]}" >&2
     return 1
   fi
-
-  # The battery script's decisions, against the recording and made-up cases
-  python3 -B -m unittest -v test_fah_client_battery
 }
 
 package() {
@@ -152,20 +136,6 @@ package() {
 
   install -Dm644 install/lin/fah-client.service \
     -t "$pkgdir/usr/lib/systemd/system/"
-  # Start after the network is up (see the file for why)
-  install -Dm644 "$srcdir/fah-client-network-online.conf" \
-    "$pkgdir/usr/lib/systemd/system/fah-client.service.d/10-network-online.conf"
-
-  # Stop the client on battery when its own setting says so, start it again
-  # on AC (see README.md)
-  install -Dm755 "$srcdir/fah_client_battery.py" \
-    "$pkgdir/usr/lib/fah-cachyos-client/fah-client-battery"
-  install -Dm644 "$srcdir/fah-client-battery.service" \
-    -t "$pkgdir/usr/lib/systemd/system/"
-  install -Dm644 "$srcdir/fah-client-battery.conf" \
-    "$pkgdir/usr/lib/systemd/system/fah-client.service.d/20-battery.conf"
-  install -Dm644 "$srcdir/90-fah-client-battery.rules" \
-    -t "$pkgdir/usr/lib/udev/rules.d/"
   install -Dm644 "$srcdir/fah-client.sysusers" \
     "$pkgdir/usr/lib/sysusers.d/fah-client.conf"
   install -Dm644 "$srcdir/fah-client.tmpfiles" \
