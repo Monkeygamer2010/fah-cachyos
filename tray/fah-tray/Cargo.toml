@@ -25,3 +25,8 @@ toml = "1.2.3"
 # NVIDIA's NVML library, loaded at run time from libnvidia-ml.so.1
 # (nvidia-utils). Used only to see which programs are using the GPU.
 nvml-wrapper = "0.13.0"
+
+# The C library's time functions (localtime_r, strftime), for the
+# schedules' local time and daylight saving time (localtime.rs). Already
+# used by the crates above, so it adds nothing new to download or build.
+libc = "0.2.191"

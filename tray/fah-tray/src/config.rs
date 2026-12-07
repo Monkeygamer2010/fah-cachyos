@@ -144,7 +144,7 @@ pub fn parse(text: &str) -> Result<Config, String> {
 /// The directory named by the environment variable `variable` (e.g.
 /// $XDG_CONFIG_HOME), or `under_home` inside the home directory if it is
 /// not set. `None` if HOME is not set either.
-fn base_dir(variable: &str, under_home: &str) -> Option<PathBuf> {
+pub fn base_dir(variable: &str, under_home: &str) -> Option<PathBuf> {
     choose_dir(
         std::env::var_os(variable),
         std::env::var_os("HOME"),

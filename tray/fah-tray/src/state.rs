@@ -74,6 +74,9 @@ pub struct Summary {
     pub nvidia_unit_active: bool,
     pub version: String,
     pub web_url: String,
+    /// The cause the client folds for ("any" lets Folding@home choose), a
+    /// machine-wide setting that schedules can change (scheduler.rs).
+    pub cause: String,
 }
 
 impl Summary {
@@ -153,6 +156,11 @@ impl ClientState {
             nvidia_unit_active,
             version: text(&self.data["info"]["version"]),
             web_url: text(&self.data["info"]["url"]),
+            // "any" is the client's own default (App.cpp).
+            cause: match text(&self.data["config"]["cause"]) {
+                cause if cause.is_empty() => "any".to_string(),
+                cause => cause,
+            },
         })
     }
 }

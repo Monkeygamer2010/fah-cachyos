@@ -15,15 +15,28 @@
 
 mod app;
 mod autopause;
+// The schedule engine (causes, localtime, schedule, scheduler, timetable).
+// The tray starts using it in the next change; until then only the tests
+// do, hence the allow(dead_code).
+#[allow(dead_code)]
+mod causes;
 mod client;
 mod config;
 mod debuglog;
 mod desktop;
 mod event;
 mod gpu;
+#[allow(dead_code)]
+mod localtime;
 mod pause_file;
+#[allow(dead_code)]
+mod schedule;
+#[allow(dead_code)]
+mod scheduler;
 mod settings;
 mod state;
+#[allow(dead_code)]
+mod timetable;
 mod tray;
 
 use ksni::blocking::TrayMethods;
