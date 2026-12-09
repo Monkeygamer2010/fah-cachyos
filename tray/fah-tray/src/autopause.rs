@@ -245,6 +245,13 @@ impl AutoPause {
         self.release();
     }
 
+    /// Call when a schedule makes a paused client fold. Like our own
+    /// resume, that is not someone choosing to fold while a game runs: a
+    /// game still pauses folding after it, as usual.
+    pub fn scheduled_fold(&mut self) {
+        self.resumed_by_us = true;
+    }
+
     /// Call when GPU readings stop (see `should_read_gpu`). What we saw
     /// before the gap is out of date, so the next readings start afresh: a
     /// game must again stay busy for the whole sustain time, and the GPU

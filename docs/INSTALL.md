@@ -136,9 +136,9 @@ makepkg -si
 ```
 
 This builds the tray from this repository (`-s` installs `cargo` to build
-it, plus `kdialog` for the Settings menu and Python for the battery check)
-and installs it, together with the battery handling and the network-online
-fix for the client.
+it, plus `kdialog` for the Settings menu, Qt's `qml6` for the schedule
+editor and Python for the battery check) and installs it, together with
+the battery handling and the network-online fix for the client.
 
 Start it now, either from the application launcher ("Folding@home Tray") or
 with:
@@ -244,6 +244,7 @@ Click it (left or right) for the menu:
 
 - **Web Control** opens Web Control.
 - **Fold**, **Pause** and **Finish** (finish the current work, then stop).
+- **Schedule**: fold only at the times you choose (see below).
 - **Settings** (see below).
 - **About** shows the versions.
 - **Quit and stop folding** stops the client (KDE asks for your password) and
@@ -254,6 +255,39 @@ Click it (left or right) for the menu:
 than 8% for 5 seconds, folding pauses, and it resumes 30 seconds after the
 GPU is free again (these are the defaults; change them in Settings). It only undoes pauses it made itself; when you pause,
 folding stays paused.
+
+**Schedules:** to fold only at certain times, open **Schedule** in the
+menu. The quickest way is one click on a ready-made schedule:
+
+- **Add "Every day, 6:00 AM to 11:00 PM, then Finish"**
+- **Add "Weekdays only, 6:00 AM to 11:00 PM, then Finish"**
+- **Fold until…**: fold from now until a time you pick, for example
+  tonight only.
+
+**Add schedule…** opens a small form for your own: the days (or one date),
+one or more times to fold ("6:00 AM to 12:00 PM" and "6:00 PM to 11:00
+PM"), what happens at the end (**Finish**: the work unit in progress is the
+last; **Pause**: stop at once), and optionally a cause such as Cancer.
+Each schedule then has its own submenu to switch it off, edit or delete
+it, and **Next:** in the menu says what happens next. To get the list of
+causes, the form contacts api.foldingathome.org, the same server Web
+Control uses.
+
+Good to know:
+
+- Pause, Fold or Finish from the menu always win until the next scheduled
+  change, and auto-pause for games still works inside a scheduled time.
+- Schedules never start a stopped client (the tooltip says so), and on a
+  laptop the battery handling still stops folding on battery.
+- **If a schedule was missed** (the computer was asleep or off, or you were
+  logged out): by default a notification asks what to do. You can choose
+  instead to apply it, pause, finish or skip.
+- **Run schedules when logged out** (off by default) keeps the schedules
+  working while nobody is logged in, through a small systemd timer of your
+  own user. It normally asks for no password.
+
+Everything about schedules is explained in
+[tray/README.md](../tray/README.md#schedules).
 
 **The Settings menu** changes settings at once, without a restart, and keeps
 them in `~/.config/fah-tray/config.toml`:
@@ -358,6 +392,20 @@ Installed from the AUR? Your AUR helper updates both, e.g. `paru -Syu`.
 
 ## 9. Uninstalling
 
+If you turned on **Run schedules when logged out**, turn it off first
+(Schedule menu), or run these two commands; the second only if nothing else
+of yours needs "lingering":
+
+```bash
+systemctl --user disable --now fah-tray-schedule.timer
+```
+
+```bash
+loginctl disable-linger
+```
+
+Then:
+
 ```bash
 pkill -x fah-tray
 ```
@@ -382,8 +430,9 @@ pacman leaves your data behind. Delete what you no longer want:
 | --- | --- | --- |
 | `/var/lib/fah-client` | The client's settings and identity, work in progress, downloaded science cores | `sudo rm -rf /var/lib/fah-client` |
 | `/var/log/fah-client` | The client's logs | `sudo rm -rf /var/log/fah-client` |
-| `~/.config/fah-tray` | The tray's settings | `rm -rf ~/.config/fah-tray` |
-| `~/.local/state/fah-tray` | The tray's pause file and debug log | `rm -rf ~/.local/state/fah-tray` |
+| `~/.config/fah-tray` | The tray's settings and schedules | `rm -rf ~/.config/fah-tray` |
+| `~/.local/state/fah-tray` | The tray's pause file, what the schedules remember, and the debug log | `rm -rf ~/.local/state/fah-tray` |
+| `~/.cache/fah-tray` | The list of causes for the schedule editor | `rm -rf ~/.cache/fah-tray` |
 | `~/.config/autostart/fah-tray.desktop` | Only there if you turned "Start the tray at login" off | `rm -f ~/.config/autostart/fah-tray.desktop` |
 
 Deleting `/var/lib/fah-client` also deletes the machine's identity: if you
@@ -505,6 +554,25 @@ now**. If the tooltip says "Auto-pause could not restart folding", choose
 ```bash
 sudo pacman -S --needed kdialog
 ```
+
+### The schedule editor does not open ("cannot run qml6")
+
+```bash
+sudo pacman -S --needed qt6-declarative qqc2-desktop-style
+```
+
+### A schedule did not start folding
+
+- Hover over the tray icon: it says what the schedule wants and what
+  stands in the way, for example "the client is not running (schedules
+  never start it)" or "paused: choose Fold to go on". A Pause from the
+  menu wins until the next scheduled change.
+- While you were logged out, schedules only run with **Run schedules when
+  logged out** on. To see what that did:
+
+  ```bash
+  journalctl --user -u fah-tray-schedule
+  ```
 
 ### More help
 

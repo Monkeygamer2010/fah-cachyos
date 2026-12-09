@@ -1,22 +1,31 @@
 //! The main loop's state and rules: what to do with each `Event`, and what
 //! the tray should show.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Sender};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::autopause::{self, AutoPause, Decision, Holding, Settings, should_read_gpu};
+use crate::causes;
 use crate::client::{Command, FoldState};
 use crate::config::{self, Config, Paths};
 use crate::debuglog::DebugLog;
 use crate::desktop::{self, Dialog};
-use crate::event::{Event, MenuAction, ServiceAction};
+use crate::editor::{self, Request, Target};
+use crate::event::{Event, MenuAction, Preset, ServiceAction};
 use crate::gpu::{self, GpuProcess};
+use crate::localtime::{self, Clock, LocalZone, Utc, Weekday, Zone};
 use crate::pause_file::{self, SavedGroup, SavedPause, SavedUnit};
+use crate::runner::{self, LoggedOut, ScheduleLock, Switched};
+use crate::schedule::{self, EndAction, Schedule, Schedules, TimeOfDay, Window};
+use crate::scheduler::{
+    self, Act, ClientNow, Doing, MEMORY_FILE, Memory, Outcome, Question, Situation, Step,
+};
 use crate::settings::{BootStart, Change, Switch};
 use crate::state::{ClientState, Status, Summary};
-use crate::tray::{SettingsView, View};
+use crate::timetable::{self, ChangeKind};
+use crate::tray::{ScheduleLine, ScheduleView, SettingsView, View};
 
 /// Used when the client has not told us its web control address.
 const DEFAULT_WEB_URL: &str = "https://v8-5.foldingathome.org/";
@@ -38,6 +47,11 @@ const NOTE_TIME: Duration = Duration::from_secs(60);
 /// How often to ask systemd again whether the client starts at boot, in
 /// case it was changed elsewhere (e.g. `systemctl disable` in a terminal).
 const BOOT_CHECK_INTERVAL: Duration = Duration::from_secs(60);
+
+/// The schedules are checked every second, but what they remember is saved
+/// at most this often when only the time of the last check changed. (It is
+/// saved at once when anything else changed, and when the tray quits.)
+const MEMORY_SAVE_INTERVAL: Duration = Duration::from_secs(60);
 
 /// The GPU monitor thread (gpu.rs), as the main loop sees it.
 pub enum GpuMonitor {
@@ -141,6 +155,53 @@ pub struct App {
     /// (desktop.rs); swapped in tests too.
     read_boot: fn(Sender<Event>),
     change_boot: fn(bool, Sender<Event>),
+
+    // --- Schedules (schedule.rs, timetable.rs, scheduler.rs) ---
+    /// The schedules in use, from the schedule file.
+    schedules: Schedules,
+    /// What is wrong with the schedule file, if anything. Then no schedule
+    /// is used, and nothing is saved over the file until it is fixed.
+    schedule_problem: Option<String>,
+    /// When the schedule file was last changed, to notice edits by hand.
+    schedule_modified: Option<SystemTime>,
+    /// What the schedules remember, and the same as last saved (and when).
+    memory: Memory,
+    saved_memory: Memory,
+    memory_saved_at: Option<Instant>,
+    /// Check the schedules at the next event, even in the same second
+    /// (after an edit).
+    check_schedules_now: bool,
+    /// The client was there at the last check (a change also means: check
+    /// again at once).
+    client_at_last_check: bool,
+    /// The causes a schedule may set (causes.rs).
+    causes: Vec<String>,
+    /// How times are shown: 12- or 24-hour, as the language setting says.
+    clock: Clock,
+    /// The schedule editor is open; only one at a time.
+    editor_open: bool,
+    /// Tests set the time for schedules here (UTC); `None` means the real
+    /// clock and time zone.
+    test_time: Option<i64>,
+    /// Opens the schedule editor (editor::open), asks about a missed
+    /// change (desktop::ask_missed) and asks before deleting
+    /// (desktop::confirm); swapped in tests.
+    open_editor: fn(Request, Option<PathBuf>, Option<PathBuf>, Sender<Event>),
+    ask_missed: fn(Question, Sender<Event>),
+    confirm: fn(String, &'static str, MenuAction, Sender<Event>),
+    /// Only the holder of this lock acts on the schedules: the tray, or
+    /// the background runner while the tray is not running (runner.rs).
+    /// `None` until the tray has it.
+    schedule_lock: Option<ScheduleLock>,
+    /// The runner held the lock at the last try (said once in the log).
+    waiting_for_lock: bool,
+    /// "Run schedules when logged out", as systemd last said.
+    logged_out: LoggedOut,
+    /// Take the lock, read and change "Run schedules when logged out"
+    /// (runner.rs); swapped in tests.
+    take_schedule_lock: fn() -> Option<ScheduleLock>,
+    read_logged_out: fn(Sender<Event>),
+    switch_logged_out: fn(bool, bool, Sender<Event>),
 }
 
 impl App {
@@ -181,6 +242,9 @@ impl App {
             .autostart_file
             .as_deref()
             .is_some_and(desktop::autostart_enabled);
+        let causes = causes::known(paths.cause_cache.as_deref());
+        let (schedules, schedule_problem) = load_schedules(paths.schedule_file.as_deref(), &causes);
+        let schedule_modified = paths.schedule_file.as_deref().and_then(schedule::modified);
         let mut app = App {
             config,
             connected: false,
@@ -212,7 +276,33 @@ impl App {
             ask: desktop::ask,
             read_boot: desktop::read_boot_start,
             change_boot: desktop::change_boot_start,
+            schedules,
+            schedule_problem,
+            schedule_modified,
+            // Read once the tray holds the schedule lock.
+            memory: Memory::default(),
+            saved_memory: Memory::default(),
+            memory_saved_at: None,
+            check_schedules_now: true,
+            client_at_last_check: false,
+            causes,
+            clock: Clock::from_locale(),
+            editor_open: false,
+            test_time: None,
+            open_editor: editor::open,
+            ask_missed: desktop::ask_missed,
+            confirm: desktop::confirm,
+            schedule_lock: None,
+            waiting_for_lock: false,
+            logged_out: LoggedOut::Unknown,
+            take_schedule_lock: ScheduleLock::take,
+            read_logged_out: runner::read_logged_out,
+            switch_logged_out: runner::switch_logged_out,
         };
+        if let Some(problem) = &app.schedule_problem {
+            app.log
+                .write(&format!("the schedule file was not used: {problem}"));
+        }
         if app.config.auto_pause {
             app.start_gpu_monitor();
         }
@@ -285,6 +375,51 @@ impl App {
             }
             Event::Menu(action) => self.on_menu(action),
             Event::ServiceDone { action, success } => self.on_service_done(action, success),
+            Event::EditorDone {
+                target,
+                result,
+                causes,
+            } => {
+                self.on_editor_done(target, result, causes);
+                Flow::Continue
+            }
+            Event::LoggedOut(state) => {
+                if state != self.logged_out {
+                    self.log
+                        .write(&format!("run schedules when logged out: {state:?}"));
+                }
+                self.logged_out = state;
+                Flow::Continue
+            }
+            Event::LoggedOutSwitched(switched) => {
+                self.logged_out_switched(switched);
+                Flow::Continue
+            }
+            Event::MissedAnswer { at, choice } => {
+                self.log.write(&format!(
+                    "answer about the missed schedule: {}",
+                    choice.map_or("none (closed)", |choice| choice.name())
+                ));
+                let (zone, now) = self.schedule_time();
+                let client = self.client_now();
+                let situation = Situation {
+                    zone: &*zone,
+                    clock: &self.clock,
+                    now,
+                    client: client.as_ref(),
+                    causes: &self.causes,
+                    can_ask: true,
+                };
+                let outcome = scheduler::answer(
+                    &mut self.memory,
+                    &mut self.schedules,
+                    &situation,
+                    at,
+                    choice,
+                );
+                self.carry_out(outcome);
+                Flow::Continue
+            }
         };
         // After every event, whatever it was:
         self.check_resume();
@@ -293,11 +428,18 @@ impl App {
         self.switch_gpu_readings();
         self.write_auto_pause_notes();
         self.check_boot_start_now_and_then();
+        self.check_schedules();
         flow
     }
 
-    /// Asks systemd whether the client starts at boot: at start-up, then
-    /// every BOOT_CHECK_INTERVAL. The answer comes back as an event.
+    /// Call when the main loop ends: saves what the schedules remember.
+    pub fn finish(&mut self) {
+        self.save_memory(true);
+    }
+
+    /// Asks systemd whether the client starts at boot (and whether schedules
+    /// run when logged out): at start-up, then every BOOT_CHECK_INTERVAL.
+    /// The answers come back as events.
     fn check_boot_start_now_and_then(&mut self) {
         let due = match self.boot_checked_at {
             None => true,
@@ -306,6 +448,8 @@ impl App {
         if due {
             self.boot_checked_at = Some(self.now);
             (self.read_boot)(self.events.clone());
+            // "Run schedules when logged out" too, the same way.
+            (self.read_logged_out)(self.events.clone());
         }
     }
 
@@ -789,6 +933,7 @@ impl App {
                     desktop::open_url(&dir.join("debug.log").display().to_string());
                 }
             }
+            action => self.on_schedule_menu(action),
         }
         Flow::Continue
     }
@@ -951,6 +1096,574 @@ impl App {
         }
     }
 
+    // --- Schedules ---------------------------------------------------------
+
+    /// A click in the Schedule menu.
+    fn on_schedule_menu(&mut self, action: MenuAction) {
+        let mut new = self.schedules.clone();
+        match action {
+            MenuAction::SchedulesOn(on) => new.on = on,
+            MenuAction::ScheduleOn { index, name, on } => match find(&mut new, index, &name) {
+                Some(schedule) => schedule.on = on,
+                None => return,
+            },
+            MenuAction::EditSchedule { index, name } => {
+                if let Some(schedule) = find(&mut new, index, &name).cloned() {
+                    self.open_editor(Target::Edit { index, name }, schedule);
+                }
+                return;
+            }
+            MenuAction::AskDeleteSchedule { index, name } => {
+                let question = format!("Delete the schedule \u{201c}{name}\u{201d}?");
+                let delete = MenuAction::DeleteSchedule { index, name };
+                return (self.confirm)(question, "Delete", delete, self.events.clone());
+            }
+            MenuAction::DeleteSchedule { index, name } => {
+                if find(&mut new, index, &name).is_none() {
+                    return;
+                }
+                new.list.remove(index);
+            }
+            MenuAction::AddSchedule => {
+                return self.open_editor(Target::Add, editor::new_schedule());
+            }
+            MenuAction::AddPreset(preset) => {
+                let schedule = preset_schedule(preset);
+                // Clicked twice: once is enough.
+                if !new.list.contains(&schedule) {
+                    new.list.push(schedule);
+                }
+                new.on = true;
+            }
+            MenuAction::FoldUntil => {
+                return self.open_editor(Target::Until, editor::new_schedule());
+            }
+            MenuAction::IfMissed(choice) => new.if_missed = choice,
+            MenuAction::OpenScheduleFile => {
+                if let Some(path) = self.paths.schedule_file.clone() {
+                    if !path.exists() && self.schedule_problem.is_none() {
+                        self.save_schedules();
+                    }
+                    desktop::open_url(&path.display().to_string());
+                }
+                return;
+            }
+            MenuAction::AskResetSchedules => {
+                let question = "Start over without schedules? The schedule file is replaced \
+                                with an empty one, and what is in it now is lost."
+                    .to_string();
+                let reset = MenuAction::ResetSchedules;
+                return (self.confirm)(question, "Start over", reset, self.events.clone());
+            }
+            MenuAction::ResetSchedules => {
+                self.schedule_problem = None;
+                new = Schedules::default();
+            }
+            MenuAction::RunWhenLoggedOut(on) => {
+                self.log.write(&format!(
+                    "turning \"run schedules when logged out\" {}",
+                    if on { "on" } else { "off" }
+                ));
+                let undo_linger = self.memory.linger_by_tray;
+                return (self.switch_logged_out)(on, undo_linger, self.events.clone());
+            }
+            // The other menu items are handled in on_menu.
+            _ => return,
+        }
+        self.use_schedules(new);
+    }
+
+    /// Starts using `new` schedules after an edit in the menu or editor,
+    /// and saves them. What they want now takes effect at once (see
+    /// scheduler::schedules_edited).
+    fn use_schedules(&mut self, new: Schedules) {
+        // Saving would throw away what is in a file with a mistake; the
+        // menu offers nothing that edits then (only "Start over", which
+        // clears the problem first), so this is just a safety net.
+        if self.schedule_problem.is_some() {
+            self.log
+                .write("not changed: the schedule file has a mistake; fix it or start over");
+            return;
+        }
+        let (zone, now) = self.schedule_time();
+        scheduler::schedules_edited(&mut self.memory, &self.schedules, &new, &*zone, now);
+        self.schedules = new;
+        self.save_schedules();
+        self.check_schedules_now = true;
+    }
+
+    /// Opens the schedule editor for `target`, showing `schedule`.
+    fn open_editor(&mut self, target: Target, schedule: Schedule) {
+        if self.schedule_problem.is_some() {
+            return;
+        }
+        if self.editor_open {
+            (self.notify)(
+                "The schedule editor is already open",
+                "Save or cancel it first.",
+                "fah-tray-folding",
+            );
+            return;
+        }
+        let editing = match &target {
+            Target::Edit { index, .. } => Some(*index),
+            _ => None,
+        };
+        // The other schedules that are on, to warn about overlaps.
+        let others = (self.schedules.list.iter().enumerate())
+            .filter(|(index, other)| other.on && Some(*index) != editing)
+            .map(|(_, other)| other.clone())
+            .collect();
+        let (zone, now) = self.schedule_time();
+        let (today, now_minute) = editor::today_and_minute(&*zone, now);
+        let request = Request {
+            target,
+            schedule,
+            others,
+            clock: self.clock.clone(),
+            today,
+            now_minute,
+        };
+        self.log.write("opening the schedule editor");
+        self.editor_open = true;
+        (self.open_editor)(
+            request,
+            self.paths.cause_cache.clone(),
+            self.paths.state_dir.clone(),
+            self.events.clone(),
+        );
+    }
+
+    /// The editor closed: uses the schedule saved in it, if any.
+    fn on_editor_done(
+        &mut self,
+        target: Target,
+        result: Result<Option<Schedule>, String>,
+        causes: Vec<String>,
+    ) {
+        self.editor_open = false;
+        // The editor asked the server for the list of causes.
+        if !causes.is_empty() && causes != self.causes {
+            self.causes = causes;
+            // A cause the file uses may be known now: read it again.
+            if self.schedule_problem.is_some() {
+                self.schedule_modified = None;
+            }
+        }
+        let schedule = match result {
+            Ok(Some(schedule)) => schedule,
+            Ok(None) => return self.log.write("schedule editor closed without saving"),
+            Err(problem) => {
+                self.log
+                    .write(&format!("schedule editor problem: {problem}"));
+                return (self.notify)("Schedule not saved", &problem, "fah-tray-error");
+            }
+        };
+        self.log.write(&format!(
+            "schedule \"{}\" saved in the editor",
+            schedule.name
+        ));
+        let mut new = self.schedules.clone();
+        match target {
+            Target::Add => {
+                new.list.push(schedule);
+                new.on = true;
+            }
+            Target::Until => {
+                // Earlier "Fold until" schedules that have run are replaced,
+                // so they do not pile up in the menu.
+                new.list.retain(|old| {
+                    !(old.date.is_some() && !old.on && old.name.starts_with("Fold until "))
+                });
+                new.list.push(schedule);
+                new.on = true;
+            }
+            Target::Edit { index, name } => match find(&mut new, index, &name) {
+                Some(old) => *old = schedule,
+                // Deleted or renamed meanwhile (by hand): keep the edit.
+                None => new.list.push(schedule),
+            },
+        }
+        self.use_schedules(new);
+    }
+
+    /// Checks the schedules (once a second) and does what they want.
+    fn check_schedules(&mut self) {
+        if !self.have_schedule_lock() {
+            return;
+        }
+        let (zone, now) = self.schedule_time();
+        let client = self.client_now();
+        let client_changed = client.is_some() != self.client_at_last_check;
+        if self.memory.last_checked == Some(now) && !self.check_schedules_now && !client_changed {
+            return;
+        }
+        self.check_schedules_now = false;
+        self.client_at_last_check = client.is_some();
+        self.reload_schedules_if_edited(&*zone, now);
+
+        // What the background runner did while you were logged out.
+        for report in std::mem::take(&mut self.memory.reports) {
+            (self.notify)("Missed schedule", &report, "fah-tray-folding");
+        }
+        let situation = Situation {
+            zone: &*zone,
+            clock: &self.clock,
+            now,
+            client: client.as_ref(),
+            causes: &self.causes,
+            can_ask: true,
+        };
+        let outcome = scheduler::check(&mut self.memory, &mut self.schedules, &situation);
+        self.carry_out(outcome);
+    }
+
+    /// True once the tray holds the schedule lock; tries to take it if not.
+    /// The background runner holds it for a moment once a minute when
+    /// "Run schedules when logged out" is on; the tray then tries again at
+    /// the next event. On taking it, the tray reads what the schedules
+    /// remember, which the runner may have changed.
+    fn have_schedule_lock(&mut self) -> bool {
+        if self.schedule_lock.is_some() {
+            return true;
+        }
+        let Some(lock) = (self.take_schedule_lock)() else {
+            if !self.waiting_for_lock {
+                self.waiting_for_lock = true;
+                self.log
+                    .write("the background runner is checking the schedules; waiting for it");
+            }
+            return false;
+        };
+        self.schedule_lock = Some(lock);
+        self.waiting_for_lock = false;
+        if let Some(dir) = &self.paths.state_dir {
+            self.memory = scheduler::load_memory(&dir.join(MEMORY_FILE));
+            self.saved_memory = self.memory.clone();
+        }
+        // The runner may have changed the schedule file too.
+        self.schedule_modified = None;
+        self.log
+            .write("checking the schedules (holding the schedule lock)");
+        true
+    }
+
+    /// Turning "Run schedules when logged out" on or off has finished.
+    fn logged_out_switched(&mut self, switched: Switched) {
+        match switched.linger {
+            Some(true) => self.log.write("lingering turned on"),
+            Some(false) => self.log.write("lingering turned off again"),
+            None => {}
+        }
+        if let Some(linger) = switched.linger {
+            // Remembered so that turning it off undoes only what we did.
+            self.memory.linger_by_tray = linger;
+            self.save_memory(true);
+        }
+        if let Some(problem) = switched.problem {
+            self.log.write(&format!(
+                "run schedules when logged out not changed: {problem}"
+            ));
+            (self.notify)(
+                "Run schedules when logged out: not changed",
+                &problem,
+                "fah-tray-error",
+            );
+        }
+        self.logged_out = switched.now;
+    }
+
+    /// Reads the schedule file again if it was changed by hand.
+    fn reload_schedules_if_edited(&mut self, zone: &dyn Zone, now: i64) {
+        let Some(path) = self.paths.schedule_file.clone() else {
+            return;
+        };
+        let modified = schedule::modified(&path);
+        if modified == self.schedule_modified {
+            return;
+        }
+        self.schedule_modified = modified;
+        let (new, problem) = match schedule::load(&path, &self.causes) {
+            Ok(new) => (new, None),
+            Err(problem) => (not_used(), Some(problem)),
+        };
+        match &problem {
+            Some(problem) => self
+                .log
+                .write(&format!("the schedule file has a mistake: {problem}")),
+            None => self.log.write("the schedule file was changed: read again"),
+        }
+        scheduler::schedules_edited(&mut self.memory, &self.schedules, &new, zone, now);
+        self.schedules = new;
+        self.schedule_problem = problem;
+    }
+
+    /// Carries out what a check (or an answer) decided.
+    fn carry_out(&mut self, outcome: Outcome) {
+        let acted = !outcome.steps.is_empty();
+        for step in outcome.steps {
+            match step {
+                Step::Do(act) => self.scheduled(act),
+                Step::SetCause(cause) => {
+                    self.log
+                        .write(&format!("schedule: setting the cause to {cause}"));
+                    // Fails only if the WebSocket thread has died.
+                    let _ = self.commands.send(Command::Cause(cause));
+                }
+                Step::Ask(question) => {
+                    self.log
+                        .write(&format!("asking about a missed change: {}", question.text));
+                    (self.ask_missed)(question, self.events.clone());
+                }
+                // Always shown, even with notifications turned off: it
+                // explains a change you did not see happen.
+                Step::Report(report) => {
+                    self.log.write(&report);
+                    (self.notify)("Missed schedule", &report, "fah-tray-folding");
+                }
+            }
+        }
+        if outcome.schedules_changed {
+            self.log
+                .write("a one-time schedule has run: switched off (or deleted)");
+            self.save_schedules();
+        }
+        self.save_memory(acted);
+    }
+
+    /// Tells the client to fold, finish or pause for a schedule. Auto-pause
+    /// for games still wins inside a window: while it holds a pause, a
+    /// window's start does not fold (folding resumes when the GPU is free),
+    /// and a Finish waits for that resume.
+    fn scheduled(&mut self, act: Act) {
+        let Some(summary) = self.summary() else {
+            return;
+        };
+        let auto_paused = self
+            .auto_pause
+            .as_ref()
+            .is_some_and(AutoPause::holding_pause);
+        self.log.write(&format!(
+            "schedule: {}{}",
+            act.verb(),
+            if auto_paused {
+                " (auto-pause holds a pause)"
+            } else {
+                ""
+            }
+        ));
+        match act {
+            Act::Fold if auto_paused => {
+                // A Finish from before no longer applies after the resume.
+                self.set_finishing_of_our_groups(false);
+            }
+            Act::Fold => {
+                if let Some(auto_pause) = self.auto_pause.as_mut()
+                    && summary.all_paused()
+                {
+                    auto_pause.scheduled_fold();
+                }
+                self.resume_failed = false;
+                self.send(FoldState::Fold, None);
+            }
+            Act::Pause => {
+                // Like Pause in the menu: the pause is not auto-pause's.
+                if let Some(auto_pause) = self.auto_pause.as_mut() {
+                    auto_pause.user_paused();
+                }
+                self.paused_groups.clear();
+                self.resuming = None;
+                self.resume_failed = false;
+                self.send(FoldState::Pause, None);
+            }
+            Act::Finish => {
+                // Auto-pause folds its groups again later; they finish then.
+                if auto_paused {
+                    self.set_finishing_of_our_groups(true);
+                }
+                // A paused client has nothing to finish (Finish in the menu
+                // folds first; a schedule does not).
+                if !summary.all_paused() {
+                    self.send(FoldState::Finish, None);
+                }
+            }
+        }
+    }
+
+    /// Sets whether the groups auto-pause paused (or is resuming) finish
+    /// their work unit once they fold again.
+    fn set_finishing_of_our_groups(&mut self, finishing: bool) {
+        for group in &mut self.paused_groups {
+            group.finishing = finishing;
+        }
+        if let Some(resuming) = self.resuming.as_mut() {
+            for group in &mut resuming.groups {
+                group.finishing = finishing;
+            }
+        }
+    }
+
+    /// The client as the schedules see it; `None` while it is not running.
+    fn client_now(&self) -> Option<ClientNow> {
+        self.summary().map(|summary| ClientNow {
+            doing: Doing::of(&summary),
+            cause: summary.cause.clone(),
+        })
+    }
+
+    /// The time zone and time for schedules.
+    fn schedule_time(&self) -> (Box<dyn Zone>, i64) {
+        match self.test_time {
+            Some(now) => (Box::new(Utc), now),
+            None => (Box::new(LocalZone::now()), localtime::now_utc()),
+        }
+    }
+
+    /// The tooltip line about schedules, if any, and the "Next: ..." line
+    /// of the Schedule menu.
+    fn describe_schedules(&self) -> (Option<String>, String) {
+        if let Some(problem) = &self.schedule_problem {
+            let line = format!("Schedules not used: the schedule file has a mistake ({problem})");
+            return (Some(line), String::new());
+        }
+        if !self.schedules.on {
+            return (None, "Schedules are off".to_string());
+        }
+        let (zone, now) = self.schedule_time();
+        let zone = &*zone;
+        let when = |utc: i64| localtime::show_when(zone, &self.clock, utc, now);
+        let next = timetable::next_change(&self.schedules, zone, now);
+        let next_line = match &next {
+            Some(change) => format!(
+                "Next: {}",
+                change_words(change.kind, &change.cause, when(change.at))
+            ),
+            None if self.schedules.list.iter().any(|schedule| schedule.on) => {
+                "Next: nothing within a week".to_string()
+            }
+            None => "Next: nothing (no schedule is on)".to_string(),
+        };
+
+        let client = self.client_now();
+        let line = match timetable::wanted_at(&self.schedules, zone, now) {
+            Some(folding) => {
+                let cause = match &folding.cause {
+                    Some(cause) => format!(" for {}", causes::friendly_name(cause)),
+                    None => String::new(),
+                };
+                let until = match folding.until {
+                    Some(until) => format!("until {}", when(until)),
+                    None => "around the clock".to_string(),
+                };
+                let auto_paused = self
+                    .auto_pause
+                    .as_ref()
+                    .is_some_and(AutoPause::holding_pause);
+                match &client {
+                    None => format!(
+                        "Scheduled to fold {until}, but the client is not running \
+                         (schedules never start it)"
+                    ),
+                    Some(client) if client.doing == Doing::Paused && !auto_paused => {
+                        format!("Scheduled to fold {until}, but paused: choose Fold to go on")
+                    }
+                    Some(_) if folding.until.is_some() => format!(
+                        "Scheduled: folding{cause} {until}, then {}",
+                        folding.then.name()
+                    ),
+                    Some(_) => format!("Scheduled: folding{cause} {until}"),
+                }
+            }
+            None => match (&next, &client) {
+                (Some(change), Some(_)) if change.kind == ChangeKind::Start => {
+                    format!("Scheduled: next fold at {}", when(change.at))
+                }
+                (Some(change), None) if change.kind == ChangeKind::Start => format!(
+                    "Scheduled: next fold at {}, if the client is running then",
+                    when(change.at)
+                ),
+                _ => return (None, next_line),
+            },
+        };
+        (Some(line), next_line)
+    }
+
+    /// Writes the schedule file. A failure is shown as a notification.
+    fn save_schedules(&mut self) {
+        let Some(path) = self.paths.schedule_file.clone() else {
+            return;
+        };
+        match schedule::save(&self.schedules, &path) {
+            Ok(()) => {
+                // Our own change, not one by hand.
+                self.schedule_modified = schedule::modified(&path);
+                self.log.write("schedules saved");
+            }
+            Err(error) => {
+                self.log
+                    .write(&format!("cannot save the schedules: {error}"));
+                (self.notify)(
+                    "Schedules not saved",
+                    &format!("{}: {error}", path.display()),
+                    "fah-tray-error",
+                );
+            }
+        }
+    }
+
+    /// Saves what the schedules remember: at once when something changed
+    /// or `now` is true, otherwise at most every MEMORY_SAVE_INTERVAL.
+    fn save_memory(&mut self, now: bool) {
+        let Some(dir) = &self.paths.state_dir else {
+            return;
+        };
+        if self.memory == self.saved_memory {
+            return;
+        }
+        let mut without_the_time = self.memory.clone();
+        without_the_time.last_checked = self.saved_memory.last_checked;
+        let due = self
+            .memory_saved_at
+            .is_none_or(|at| self.now.duration_since(at) >= MEMORY_SAVE_INTERVAL);
+        if without_the_time == self.saved_memory && !now && !due {
+            return;
+        }
+        if let Err(error) = scheduler::save_memory(&self.memory, &dir.join(MEMORY_FILE)) {
+            self.log
+                .write(&format!("cannot save what the schedules remember: {error}"));
+        }
+        self.saved_memory = self.memory.clone();
+        self.memory_saved_at = Some(self.now);
+    }
+
+    /// What the Schedule submenu shows; `next` is its "Next: ..." line.
+    fn schedule_view(&self, next: String) -> ScheduleView {
+        let list = (self.schedules.list.iter())
+            .map(|schedule| ScheduleLine {
+                name: schedule.name.clone(),
+                on: schedule.on,
+                summary: schedule.summary(&self.clock),
+                cause: match &schedule.cause {
+                    Some(cause) => format!("Cause: {}", causes::friendly_name(cause)),
+                    None => "Cause: your usual one".to_string(),
+                },
+            })
+            .collect();
+        let presets = [Preset::EveryDay, Preset::Weekdays]
+            .into_iter()
+            .map(|preset| (preset, preset_words(preset, &self.clock)))
+            .collect();
+        ScheduleView {
+            on: self.schedules.on,
+            file_problem: self.schedule_problem.clone(),
+            list,
+            next,
+            if_missed: self.schedules.if_missed,
+            presets,
+            logged_out: self.logged_out.clone(),
+        }
+    }
+
     /// systemctl finished. A successful stop ends the tray; failures (often
     /// a cancelled password dialog) are reported.
     fn on_service_done(&mut self, action: ServiceAction, success: bool) -> Flow {
@@ -975,7 +1688,7 @@ impl App {
     /// Sends a state command to the client.
     fn send(&self, state: FoldState, group: Option<String>) {
         // Fails only if the WebSocket thread has died; nothing to do then.
-        let _ = self.commands.send(Command { state, group });
+        let _ = self.commands.send(Command::State { state, group });
     }
 
     /// The web control address the client reports, or the default.
@@ -1003,6 +1716,8 @@ impl App {
     /// What the tray should show right now.
     pub fn view(&self) -> View {
         let mut view = self.client_view();
+        let (schedule_line, next) = self.describe_schedules();
+        view.lines.extend(schedule_line);
         if let Some((note, at)) = &self.note
             && self.now.duration_since(*at) < NOTE_TIME
         {
@@ -1013,6 +1728,7 @@ impl App {
                 .push(format!("Settings not used, defaults instead ({problem})"));
         }
         view.settings = self.settings_view();
+        view.schedules = self.schedule_view(next);
         view
     }
 
@@ -1032,6 +1748,7 @@ impl App {
                 status: Status::NotRunning,
                 lines,
                 settings: SettingsView::default(),
+                schedules: ScheduleView::default(),
             };
         };
 
@@ -1085,7 +1802,97 @@ impl App {
             status: summary.status,
             lines,
             settings: SettingsView::default(),
+            schedules: ScheduleView::default(),
         }
+    }
+}
+
+/// Reads the schedule file, creating it (with no schedules) if it does not
+/// exist yet, so "Open schedule file" has something to open. On a mistake
+/// no schedule is used, and the mistake is returned for the menu.
+fn load_schedules(path: Option<&Path>, causes: &[String]) -> (Schedules, Option<String>) {
+    let Some(path) = path else {
+        return (Schedules::default(), None);
+    };
+    if !path.exists() {
+        let schedules = Schedules::default();
+        if let Err(error) = schedule::save(&schedules, path) {
+            eprintln!("fah-tray: cannot create {}: {error}", path.display());
+        }
+        return (schedules, None);
+    }
+    match schedule::load(path, causes) {
+        Ok(schedules) => (schedules, None),
+        Err(problem) => {
+            eprintln!(
+                "fah-tray: {}: {problem}; no schedule is used",
+                path.display()
+            );
+            (not_used(), Some(problem))
+        }
+    }
+}
+
+/// The schedules while the file has a mistake: none, and switched off.
+fn not_used() -> Schedules {
+    Schedules {
+        on: false,
+        ..Schedules::default()
+    }
+}
+
+/// The schedule at `index` if it is still called `name` (the menu may have
+/// been built before the list changed).
+fn find<'a>(schedules: &'a mut Schedules, index: usize, name: &str) -> Option<&'a mut Schedule> {
+    schedules
+        .list
+        .get_mut(index)
+        .filter(|schedule| schedule.name == name)
+}
+
+/// The ready-made schedules of the Schedule menu.
+fn preset_schedule(preset: Preset) -> Schedule {
+    let (name, days) = match preset {
+        Preset::EveryDay => ("Every day", &Weekday::ALL[..]),
+        Preset::Weekdays => ("Weekdays", &Weekday::ALL[..5]),
+    };
+    Schedule {
+        name: name.to_string(),
+        on: true,
+        days: days.to_vec(),
+        date: None,
+        windows: vec![Window {
+            start: TimeOfDay(6 * 60),
+            end: TimeOfDay(23 * 60),
+        }],
+        end_action: EndAction::Finish,
+        cause: None,
+    }
+}
+
+/// A ready-made schedule in words: "Every day, 6:00 AM to 11:00 PM, then
+/// Finish", "Weekdays only, ...".
+fn preset_words(preset: Preset, clock: &Clock) -> String {
+    let words = preset_schedule(preset).summary(clock);
+    match preset {
+        Preset::Weekdays => words.replacen("Weekdays", "Weekdays only", 1),
+        Preset::EveryDay => words,
+    }
+}
+
+/// A scheduled change in words, for "Next: ...": "start folding at 6:00 AM
+/// tomorrow", "Finish at 11:00 PM", "switch to Cancer at 3:00 PM".
+fn change_words(kind: ChangeKind, cause: &Option<String>, when: String) -> String {
+    let cause_name = match cause {
+        Some(cause) => causes::friendly_name(cause),
+        None => "your usual cause".to_string(),
+    };
+    match kind {
+        ChangeKind::Start if cause.is_some() => format!("start folding for {cause_name} at {when}"),
+        ChangeKind::Start => format!("start folding at {when}"),
+        ChangeKind::Cause => format!("switch to {cause_name} at {when}"),
+        ChangeKind::End(action) => format!("{} at {when}", action.name()),
+        ChangeKind::Released => format!("a change at {when}"),
     }
 }
 
@@ -1196,6 +2003,14 @@ mod tests {
         BOOT_CALLS.with(|calls| calls.borrow_mut().push(call.to_string()));
     }
 
+    fn no_logged_out_read(_events: Sender<Event>) {}
+
+    /// Instead of systemctl and loginctl: notes what was asked.
+    fn record_logged_out_switch(on: bool, undo_linger: bool, _events: Sender<Event>) {
+        let call = format!("logged out {on}, undo linger {undo_linger}");
+        BOOT_CALLS.with(|calls| calls.borrow_mut().push(call));
+    }
+
     /// What `record_boot_read` and `record_boot_change` noted since the
     /// last call.
     fn boot_calls() -> Vec<String> {
@@ -1277,6 +2092,10 @@ mod tests {
         app.ask = no_dialog;
         app.read_boot = record_boot_read;
         app.change_boot = record_boot_change;
+        // Never the real schedule lock or systemd.
+        app.take_schedule_lock = ScheduleLock::for_tests;
+        app.read_logged_out = no_logged_out_read;
+        app.switch_logged_out = record_logged_out_switch;
         (app, command_receiver, gpu_control_receiver)
     }
 
@@ -1311,7 +2130,7 @@ mod tests {
 
     /// A state command for one group.
     fn command(state: FoldState, group: &str) -> Command {
-        Command {
+        Command::State {
             state,
             group: Some(group.to_string()),
         }
@@ -1382,7 +2201,7 @@ mod tests {
         app.handle(gpu(&[("steam", 50)]));
         assert_eq!(
             sent(&commands),
-            vec![Command {
+            vec![Command::State {
                 state: FoldState::Pause,
                 group: Some(String::new())
             }]
@@ -1400,7 +2219,7 @@ mod tests {
         app.handle(gpu(&[])); // nothing more to do
         assert_eq!(
             sent(&commands),
-            vec![Command {
+            vec![Command::State {
                 state: FoldState::Fold,
                 group: Some(String::new())
             }]
@@ -1423,7 +2242,7 @@ mod tests {
         client_reports_paused(&mut app, true);
         app.handle(gpu(&[]));
         app.handle(gpu(&[]));
-        let states: Vec<FoldState> = sent(&commands).iter().map(|c| c.state).collect();
+        let states: Vec<FoldState> = sent(&commands).iter().filter_map(|c| c.state()).collect();
         assert_eq!(
             states,
             vec![FoldState::Pause, FoldState::Fold, FoldState::Finish]
@@ -1445,7 +2264,7 @@ mod tests {
     fn finish_on_a_paused_client_folds_first() {
         let (mut app, commands) = app_after(2);
         app.handle(Event::Menu(MenuAction::Finish));
-        let states: Vec<FoldState> = sent(&commands).iter().map(|c| c.state).collect();
+        let states: Vec<FoldState> = sent(&commands).iter().filter_map(|c| c.state()).collect();
         assert_eq!(states, vec![FoldState::Fold, FoldState::Finish]);
     }
 
@@ -1553,7 +2372,7 @@ mod tests {
         assert_eq!(control.try_iter().collect::<Vec<_>>(), vec![true]);
 
         app.handle(gpu(&[])); // free: resume (delay 0 s)
-        let states: Vec<FoldState> = commands.try_iter().map(|c| c.state).collect();
+        let states: Vec<FoldState> = commands.try_iter().filter_map(|c| c.state()).collect();
         assert_eq!(states, vec![FoldState::Pause, FoldState::Fold]);
         // Until the client reports folding again, nothing needs the GPU.
         assert_eq!(control.try_iter().collect::<Vec<_>>(), vec![false]);
@@ -1917,7 +2736,7 @@ mod tests {
         }
         let folds: Vec<Command> = sent(&commands)
             .into_iter()
-            .filter(|command| command.state == FoldState::Fold)
+            .filter(|command| command.state() == Some(FoldState::Fold))
             .collect();
         assert_eq!(folds.len(), 3, "at 2, 12 and 22 s");
         assert_eq!(
@@ -1940,7 +2759,7 @@ mod tests {
         pause_takes_effect(&mut app);
         change(&mut app, json!(["groups", "", "config", "finish", true]));
         app.handle(gpu(&[]));
-        let states: Vec<FoldState> = sent(&commands).iter().map(|c| c.state).collect();
+        let states: Vec<FoldState> = sent(&commands).iter().filter_map(|c| c.state()).collect();
         assert_eq!(
             states,
             vec![FoldState::Pause, FoldState::Fold, FoldState::Finish]
@@ -2043,6 +2862,8 @@ mod tests {
             config_file: Some(dir.0.join("config/fah-tray/config.toml")),
             state_dir: Some(dir.0.join("state")),
             autostart_file: Some(dir.0.join("config/autostart/fah-tray.desktop")),
+            schedule_file: Some(dir.0.join("config/fah-tray/schedule.toml")),
+            cause_cache: Some(dir.0.join("cache/fah-tray/causes.json")),
         }
     }
 
@@ -2071,14 +2892,17 @@ mod tests {
     }
 
     thread_local! {
-        /// The titles of the notifications shown by `record_notification`.
+        /// The titles of the notifications shown by `record_notification`,
+        /// and what they said.
         static SHOWN: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+        static BODIES: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
         /// The dialogs asked by `record_dialog`.
         static ASKED: std::cell::RefCell<Vec<Dialog>> = const { std::cell::RefCell::new(Vec::new()) };
     }
 
-    fn record_notification(title: &str, _body: &str, _icon: &str) {
+    fn record_notification(title: &str, body: &str, _icon: &str) {
         SHOWN.with(|shown| shown.borrow_mut().push(title.to_string()));
+        BODIES.with(|bodies| bodies.borrow_mut().push(body.to_string()));
     }
 
     fn record_dialog(dialog: Dialog, _events: Sender<Event>) {
@@ -2087,7 +2911,14 @@ mod tests {
 
     /// The notifications shown since the last call.
     fn shown() -> Vec<String> {
+        BODIES.with(|bodies| bodies.take());
         SHOWN.with(|shown| shown.take())
+    }
+
+    /// What the notifications since the last call said.
+    fn bodies() -> Vec<String> {
+        SHOWN.with(|shown| shown.take());
+        BODIES.with(|bodies| bodies.take())
     }
 
     #[test]
@@ -2370,6 +3201,634 @@ mod tests {
             t + secs(65),
         );
         assert_eq!(boot_calls(), ["disable"]);
+    }
+
+    // --- Schedules -------------------------------------------------------------
+
+    use crate::localtime::{Date, utc_of};
+    use crate::schedule::IfMissed;
+    use crate::schedule::tests::{once, repeating, window};
+
+    thread_local! {
+        /// What `record_question`, `record_editor` and `record_confirm` were
+        /// asked to do.
+        static QUESTIONS: std::cell::RefCell<Vec<Question>> = const { std::cell::RefCell::new(Vec::new()) };
+        static EDITORS: std::cell::RefCell<Vec<(Target, Schedule)>> = const { std::cell::RefCell::new(Vec::new()) };
+        static CONFIRMS: std::cell::RefCell<Vec<(String, MenuAction)>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    fn record_question(question: Question, _events: Sender<Event>) {
+        QUESTIONS.with(|list| list.borrow_mut().push(question));
+    }
+
+    fn record_editor(
+        request: Request,
+        _cache: Option<PathBuf>,
+        _state_dir: Option<PathBuf>,
+        _events: Sender<Event>,
+    ) {
+        EDITORS.with(|list| list.borrow_mut().push((request.target, request.schedule)));
+    }
+
+    fn record_confirm(
+        question: String,
+        _button: &'static str,
+        action: MenuAction,
+        _events: Sender<Event>,
+    ) {
+        CONFIRMS.with(|list| list.borrow_mut().push((question, action)));
+    }
+
+    /// 2026-12-07, a Monday, at `hour`:`minute`. With `test_time` set the
+    /// schedules use UTC, so this is local time too.
+    fn monday(hour: i64, minute: i64) -> i64 {
+        utc_of(2026, 12, 7, hour, minute)
+    }
+
+    /// One schedule, as the whole schedule file.
+    fn only(schedule: Schedule) -> Schedules {
+        Schedules {
+            list: vec![schedule],
+            ..Schedules::default()
+        }
+    }
+
+    /// Every day, 18:00 to 23:00, then Finish.
+    fn evenings() -> Schedule {
+        repeating("Evenings", &Weekday::ALL, &[window("18:00", "23:00")])
+    }
+
+    const PAUSED: bool = true;
+    const FOLDING: bool = false;
+
+    /// An App with `schedules` in its schedule file (in `dir`), its time for
+    /// schedules at `at` and a 12-hour clock, connected to the recording's
+    /// client, `PAUSED` or `FOLDING`. Notifications, questions, the editor
+    /// and confirmations are recorded instead of shown.
+    fn scheduled_app(
+        dir: &TempDir,
+        schedules: &Schedules,
+        at: i64,
+        paused: bool,
+    ) -> (App, Receiver<Command>) {
+        let paths = paths_in(dir);
+        schedule::save(schedules, paths.schedule_file.as_deref().unwrap()).unwrap();
+        let (mut app, commands, _control) = new_app_with(quick_config(), paths);
+        app.test_time = Some(at);
+        app.clock = Clock::twelve_hour();
+        app.notify = record_notification;
+        app.ask_missed = record_question;
+        app.open_editor = record_editor;
+        app.confirm = record_confirm;
+        let mut state: serde_json::Value = serde_json::from_str(RECORDING).unwrap();
+        state["initial"]["groups"][""]["config"]["paused"] = json!(paused);
+        connect(&mut app, state["initial"].clone());
+        (app, commands)
+    }
+
+    /// Moves the schedules' clock on to `at` and lets a second pass.
+    fn tick_at(app: &mut App, at: i64) {
+        app.test_time = Some(at);
+        app.handle(Event::Tick);
+    }
+
+    /// The fold states sent since the last call.
+    fn states(commands: &Receiver<Command>) -> Vec<Command> {
+        sent(commands)
+            .into_iter()
+            .filter(|command| matches!(command, Command::State { .. }))
+            .collect()
+    }
+
+    /// A command for every group.
+    fn to_all(state: FoldState) -> Command {
+        Command::State { state, group: None }
+    }
+
+    /// The schedule file in `dir`, read back.
+    fn saved_schedules(dir: &TempDir) -> Schedules {
+        schedule::load(&paths_in(dir).schedule_file.unwrap(), &causes::built_in()).unwrap()
+    }
+
+    /// The tooltip line about schedules, or "" if there is none.
+    fn schedule_line(app: &App) -> String {
+        let lines = app.view().lines;
+        let line = lines.iter().find(|line| line.starts_with("Scheduled"));
+        line.cloned().unwrap_or_default()
+    }
+
+    #[test]
+    fn a_window_folds_then_finishes_and_auto_pause_still_wins() {
+        let dir = TempDir::new("window");
+        let (mut app, commands) = scheduled_app(&dir, &only(evenings()), monday(17, 59), FOLDING);
+        assert_eq!(app.view().schedules.next, "Next: start folding at 6:00 PM");
+        assert_eq!(schedule_line(&app), "Scheduled: next fold at 6:00 PM");
+
+        // Someone paused in Web Control; at 18:00 the schedule folds.
+        client_reports_paused(&mut app, true);
+        tick_at(&mut app, monday(18, 0));
+        assert_eq!(sent(&commands), vec![to_all(FoldState::Fold)]);
+        client_reports_paused(&mut app, false);
+        assert_eq!(
+            schedule_line(&app),
+            "Scheduled: folding until 11:00 PM, then Finish"
+        );
+        assert_eq!(app.view().schedules.next, "Next: Finish at 11:00 PM");
+
+        // A game starts: auto-pause pauses as usual (the schedule's fold
+        // was not someone folding while a game runs).
+        app.handle(gpu(&[("steam", 50)]));
+        assert_eq!(sent(&commands), vec![command(FoldState::Pause, "")]);
+        pause_takes_effect(&mut app);
+
+        // 23:00, still auto-paused: nothing to finish now...
+        tick_at(&mut app, monday(23, 0));
+        assert_eq!(sent(&commands), vec![]);
+        // ...but the resume finishes the work unit.
+        app.handle(gpu(&[]));
+        assert_eq!(
+            sent(&commands),
+            vec![command(FoldState::Fold, ""), command(FoldState::Finish, "")]
+        );
+        assert_eq!(
+            app.view().schedules.next,
+            "Next: start folding at 6:00 PM tomorrow"
+        );
+    }
+
+    #[test]
+    fn a_window_that_ends_with_pause_takes_over_an_auto_pause() {
+        let dir = TempDir::new("window-pause");
+        let mut schedule = evenings();
+        schedule.end_action = EndAction::Pause;
+        let (mut app, commands) = scheduled_app(&dir, &only(schedule), monday(22, 59), FOLDING);
+        app.handle(gpu(&[("steam", 50)]));
+        pause_takes_effect(&mut app);
+        sent(&commands);
+        tick_at(&mut app, monday(23, 0));
+        assert_eq!(sent(&commands), vec![to_all(FoldState::Pause)]);
+        // The pause is the schedule's now: a free GPU does not fold.
+        app.handle(gpu(&[]));
+        app.handle(gpu(&[]));
+        assert_eq!(sent(&commands), vec![]);
+    }
+
+    #[test]
+    fn the_cause_is_set_for_the_window_and_switched_back() {
+        let dir = TempDir::new("cause");
+        let mut schedule = evenings();
+        schedule.cause = Some("cancer".to_string());
+        let (mut app, commands) = scheduled_app(&dir, &only(schedule), monday(17, 59), FOLDING);
+        tick_at(&mut app, monday(18, 0));
+        assert_eq!(
+            sent(&commands),
+            vec![
+                to_all(FoldState::Fold),
+                Command::Cause("cancer".to_string())
+            ]
+        );
+        change(&mut app, json!(["config", "cause", "cancer"]));
+        tick_at(&mut app, monday(18, 1));
+        assert_eq!(
+            schedule_line(&app),
+            "Scheduled: folding for Cancer until 11:00 PM, then Finish"
+        );
+        tick_at(&mut app, monday(23, 0));
+        assert_eq!(
+            sent(&commands),
+            vec![to_all(FoldState::Finish), Command::Cause("any".to_string())]
+        );
+    }
+
+    #[test]
+    fn schedules_never_start_a_stopped_client() {
+        let dir = TempDir::new("stopped");
+        let (mut app, commands) = scheduled_app(&dir, &only(evenings()), monday(17, 59), FOLDING);
+        app.handle(Event::ClientDisconnected);
+        tick_at(&mut app, monday(18, 0));
+        assert_eq!(sent(&commands), vec![]);
+        assert_eq!(
+            schedule_line(&app),
+            "Scheduled to fold until 11:00 PM, but the client is not running \
+             (schedules never start it)"
+        );
+        // Started by hand later: the change waited for it.
+        let recording: serde_json::Value = serde_json::from_str(RECORDING).unwrap();
+        connect(&mut app, recording["initial"].clone()); // paused
+        tick_at(&mut app, monday(18, 30));
+        assert_eq!(states(&commands), vec![to_all(FoldState::Fold)]);
+        assert!(QUESTIONS.with(|list| list.take()).is_empty());
+    }
+
+    /// Writes what the schedules remember into `dir`, as an earlier run
+    /// left it.
+    fn remembered(dir: &TempDir, memory: &Memory) {
+        let file = paths_in(dir).state_dir.unwrap().join(MEMORY_FILE);
+        scheduler::save_memory(memory, &file).unwrap();
+    }
+
+    /// Every day, 6:00 to 23:00, then Finish.
+    fn every_day() -> Schedules {
+        only(preset_schedule(Preset::EveryDay))
+    }
+
+    #[test]
+    fn a_missed_start_asks_once_and_the_answer_is_carried_out() {
+        let dir = TempDir::new("missed");
+        // The tray last ran on Sunday night; the computer was off at 6:00.
+        remembered(
+            &dir,
+            &Memory {
+                last_checked: Some(monday(0, 0) - 30 * 60),
+                ..Memory::default()
+            },
+        );
+        let (mut app, commands) = scheduled_app(&dir, &every_day(), monday(7, 0), PAUSED);
+        tick_at(&mut app, monday(7, 0) + 1);
+        tick_at(&mut app, monday(7, 0) + 2);
+        let questions = QUESTIONS.with(|list| list.take());
+        assert_eq!(questions.len(), 1, "asked once");
+        assert_eq!(
+            questions[0].text,
+            "Missed the 6:00 AM start (schedule \"Every day\"). The client is paused."
+        );
+        assert_eq!(sent(&commands), vec![]);
+
+        bodies();
+        app.handle(Event::MissedAnswer {
+            at: questions[0].at,
+            choice: Some(IfMissed::Apply),
+        });
+        assert_eq!(sent(&commands), vec![to_all(FoldState::Fold)]);
+        assert_eq!(bodies(), ["Missed the 6:00 AM start: folding now"]);
+    }
+
+    #[test]
+    fn a_missed_change_the_client_already_follows_asks_nothing() {
+        let dir = TempDir::new("missed-folding");
+        remembered(
+            &dir,
+            &Memory {
+                last_checked: Some(monday(5, 0)),
+                ..Memory::default()
+            },
+        );
+        let (mut app, commands) = scheduled_app(&dir, &every_day(), monday(7, 0), FOLDING);
+        tick_at(&mut app, monday(7, 1));
+        assert!(QUESTIONS.with(|list| list.take()).is_empty());
+        assert_eq!(states(&commands), vec![]);
+    }
+
+    #[test]
+    fn apply_it_does_a_missed_change_without_asking() {
+        let dir = TempDir::new("missed-apply");
+        remembered(
+            &dir,
+            &Memory {
+                last_checked: Some(monday(5, 0)),
+                ..Memory::default()
+            },
+        );
+        let mut schedules = every_day();
+        schedules.if_missed = IfMissed::Apply;
+        let (mut app, commands) = scheduled_app(&dir, &schedules, monday(7, 0), PAUSED);
+        tick_at(&mut app, monday(7, 1));
+        assert!(QUESTIONS.with(|list| list.take()).is_empty());
+        assert_eq!(states(&commands), vec![to_all(FoldState::Fold)]);
+        assert_eq!(bodies(), ["Missed the 6:00 AM start: folding now"]);
+    }
+
+    #[test]
+    fn what_the_runner_did_is_shown_and_memory_is_saved_on_quit() {
+        let dir = TempDir::new("reports");
+        remembered(
+            &dir,
+            &Memory {
+                last_checked: Some(monday(6, 59)),
+                reports: vec!["Missed the 6:00 AM start: folding now".to_string()],
+                ..Memory::default()
+            },
+        );
+        let (mut app, _commands) =
+            scheduled_app(&dir, &Schedules::default(), monday(7, 0), FOLDING);
+        assert_eq!(bodies(), ["Missed the 6:00 AM start: folding now"]);
+        tick_at(&mut app, monday(7, 0) + 5);
+        app.finish();
+        let file = paths_in(&dir).state_dir.unwrap().join(MEMORY_FILE);
+        let memory = scheduler::load_memory(&file);
+        assert_eq!(memory.reports, Vec::<String>::new());
+        assert_eq!(memory.last_checked, Some(monday(7, 0) + 5));
+    }
+
+    #[test]
+    fn presets_are_added_once_and_start_at_once() {
+        let dir = TempDir::new("presets");
+        let (mut app, commands) = scheduled_app(&dir, &Schedules::default(), monday(10, 0), PAUSED);
+        assert_eq!(
+            app.view().schedules.next,
+            "Next: nothing (no schedule is on)"
+        );
+        app.handle(Event::Menu(MenuAction::AddPreset(Preset::EveryDay)));
+        assert_eq!(states(&commands), vec![to_all(FoldState::Fold)]);
+        app.handle(Event::Menu(MenuAction::AddPreset(Preset::EveryDay)));
+        app.handle(Event::Menu(MenuAction::AddPreset(Preset::Weekdays)));
+        let names: Vec<String> = saved_schedules(&dir)
+            .list
+            .into_iter()
+            .map(|schedule| schedule.name)
+            .collect();
+        assert_eq!(names, ["Every day", "Weekdays"]);
+        let view = app.view().schedules;
+        assert_eq!(
+            view.list[0].summary,
+            "Every day, 6:00 AM to 11:00 PM, then Finish"
+        );
+        assert_eq!(view.list[0].cause, "Cause: your usual one");
+        assert_eq!(
+            view.presets,
+            vec![
+                (
+                    Preset::EveryDay,
+                    "Every day, 6:00 AM to 11:00 PM, then Finish".to_string()
+                ),
+                (
+                    Preset::Weekdays,
+                    "Weekdays only, 6:00 AM to 11:00 PM, then Finish".to_string()
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn switching_off_and_deleting_from_the_menu() {
+        let dir = TempDir::new("delete");
+        let mut schedules = every_day();
+        schedules.list.push(evenings());
+        let (mut app, _commands) = scheduled_app(&dir, &schedules, monday(10, 0), FOLDING);
+        let every_day = |on| MenuAction::ScheduleOn {
+            index: 0,
+            name: "Every day".to_string(),
+            on,
+        };
+        app.handle(Event::Menu(every_day(false)));
+        assert!(!saved_schedules(&dir).list[0].on);
+        assert_eq!(app.view().schedules.next, "Next: start folding at 6:00 PM");
+
+        // Delete asks first.
+        let ask = MenuAction::AskDeleteSchedule {
+            index: 1,
+            name: "Evenings".to_string(),
+        };
+        app.handle(Event::Menu(ask));
+        let confirms = CONFIRMS.with(|list| list.take());
+        assert_eq!(
+            confirms[0].0,
+            "Delete the schedule \u{201c}Evenings\u{201d}?"
+        );
+        // A click in a menu built before the list changed does nothing.
+        let stale = MenuAction::DeleteSchedule {
+            index: 0,
+            name: "Evenings".to_string(),
+        };
+        app.handle(Event::Menu(stale));
+        assert_eq!(saved_schedules(&dir).list.len(), 2);
+        app.handle(Event::Menu(confirms[0].1.clone()));
+        assert_eq!(saved_schedules(&dir).list.len(), 1);
+
+        // All schedules off, and the missed-schedule choice.
+        app.handle(Event::Menu(MenuAction::SchedulesOn(false)));
+        app.handle(Event::Menu(MenuAction::IfMissed(IfMissed::Skip)));
+        let saved = saved_schedules(&dir);
+        assert!(!saved.on);
+        assert_eq!(saved.if_missed, IfMissed::Skip);
+        assert_eq!(app.view().schedules.next, "Schedules are off");
+    }
+
+    #[test]
+    fn what_is_saved_in_the_editor_is_used() {
+        let dir = TempDir::new("editor");
+        let mut schedules = every_day();
+        // A "Fold until" that has run: replaced by the next one.
+        let mut old = once(
+            "Fold until 2:00 PM",
+            Date::parse("2026-12-01").unwrap(),
+            &[window("10:00", "14:00")],
+        );
+        old.on = false;
+        schedules.list.push(old);
+        let (mut app, commands) = scheduled_app(&dir, &schedules, monday(10, 0), PAUSED);
+        sent(&commands);
+
+        let edit = MenuAction::EditSchedule {
+            index: 0,
+            name: "Every day".to_string(),
+        };
+        app.handle(Event::Menu(edit.clone()));
+        let editors = EDITORS.with(|list| list.take());
+        assert_eq!(
+            editors[0].0,
+            Target::Edit {
+                index: 0,
+                name: "Every day".to_string()
+            }
+        );
+        // Only one editor at a time.
+        shown();
+        app.handle(Event::Menu(edit));
+        assert_eq!(shown(), ["The schedule editor is already open"]);
+
+        let mut changed = editors[0].1.clone();
+        changed.name = "Days".to_string();
+        changed.windows = vec![window("08:00", "20:00")];
+        app.handle(Event::EditorDone {
+            target: editors[0].0.clone(),
+            result: Ok(Some(changed)),
+            causes: causes::built_in(),
+        });
+        assert_eq!(saved_schedules(&dir).list[0].name, "Days");
+
+        app.handle(Event::Menu(MenuAction::FoldUntil));
+        let editors = EDITORS.with(|list| list.take());
+        assert_eq!(editors[0].0, Target::Until);
+        let until = once(
+            "Fold until 3:00 PM",
+            Date::parse("2026-12-07").unwrap(),
+            &[window("10:00", "15:00")],
+        );
+        app.handle(Event::EditorDone {
+            target: Target::Until,
+            result: Ok(Some(until)),
+            causes: causes::built_in(),
+        });
+        let names: Vec<String> = saved_schedules(&dir)
+            .list
+            .into_iter()
+            .map(|schedule| schedule.name)
+            .collect();
+        assert_eq!(names, ["Days", "Fold until 3:00 PM"]);
+
+        // A problem is shown, nothing is changed.
+        app.handle(Event::Menu(MenuAction::AddSchedule));
+        app.handle(Event::EditorDone {
+            target: Target::Add,
+            result: Err("the editor did not open: no display".to_string()),
+            causes: causes::built_in(),
+        });
+        assert_eq!(shown(), ["Schedule not saved"]);
+        assert_eq!(saved_schedules(&dir).list.len(), 2);
+    }
+
+    #[test]
+    fn a_one_time_schedule_switches_itself_off() {
+        let dir = TempDir::new("one-time");
+        let today = once(
+            "Today",
+            Date::parse("2026-12-07").unwrap(),
+            &[window("10:00", "11:00")],
+        );
+        let (mut app, commands) = scheduled_app(&dir, &only(today), monday(9, 59), FOLDING);
+        tick_at(&mut app, monday(10, 0));
+        tick_at(&mut app, monday(11, 0));
+        assert_eq!(
+            states(&commands),
+            vec![to_all(FoldState::Fold), to_all(FoldState::Finish)]
+        );
+        assert!(!saved_schedules(&dir).list[0].on);
+    }
+
+    #[test]
+    fn a_mistake_in_the_schedule_file_is_shown_and_kept() {
+        let dir = TempDir::new("schedule-mistake");
+        let (mut app, commands) = scheduled_app(&dir, &every_day(), monday(10, 0), FOLDING);
+        let file = paths_in(&dir).schedule_file.unwrap();
+        let broken = "on = true\n[[schedule]]\nname = \"x\"\nwindows = []\ncause = \"mars\"\n";
+        std::fs::write(&file, broken).unwrap();
+        tick_at(&mut app, monday(10, 1));
+        let view = app.view();
+        assert!(view.schedules.file_problem.is_some());
+        assert!(
+            view.lines
+                .iter()
+                .any(|line| line.starts_with("Schedules not used: the schedule file has a mistake"))
+        );
+        // Nothing is saved over it, and nothing is stopped.
+        app.handle(Event::Menu(MenuAction::AddPreset(Preset::Weekdays)));
+        app.handle(Event::Menu(MenuAction::AddSchedule));
+        assert!(EDITORS.with(|list| list.take()).is_empty());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), broken);
+        tick_at(&mut app, monday(23, 0));
+        assert_eq!(states(&commands), vec![]);
+
+        // "Start over" asks, then replaces the file.
+        app.handle(Event::Menu(MenuAction::AskResetSchedules));
+        let confirms = CONFIRMS.with(|list| list.take());
+        assert_eq!(confirms[0].1, MenuAction::ResetSchedules);
+        app.handle(Event::Menu(MenuAction::ResetSchedules));
+        assert_eq!(saved_schedules(&dir), Schedules::default());
+        assert_eq!(app.view().schedules.file_problem, None);
+    }
+
+    #[test]
+    fn a_file_edited_by_hand_is_read_again() {
+        let dir = TempDir::new("by-hand");
+        let (mut app, commands) = scheduled_app(&dir, &Schedules::default(), monday(10, 0), PAUSED);
+        let file = paths_in(&dir).schedule_file.unwrap();
+        schedule::save(&every_day(), &file).unwrap();
+        tick_at(&mut app, monday(10, 1));
+        assert_eq!(app.view().schedules.list.len(), 1);
+        // It wants folding now: that takes effect at once.
+        assert_eq!(states(&commands), vec![to_all(FoldState::Fold)]);
+    }
+
+    /// The schedule lock, held by someone else (the background runner).
+    fn lock_taken() -> Option<ScheduleLock> {
+        None
+    }
+
+    #[test]
+    fn the_tray_waits_while_the_runner_holds_the_lock() {
+        let dir = TempDir::new("lock");
+        let paths = paths_in(&dir);
+        schedule::save(&every_day(), paths.schedule_file.as_deref().unwrap()).unwrap();
+        // The tray last ran at 5:00; a question about the 6:00 start is due.
+        remembered(
+            &dir,
+            &Memory {
+                last_checked: Some(monday(5, 0)),
+                ..Memory::default()
+            },
+        );
+        let (mut app, commands, _control) = new_app_with(quick_config(), paths);
+        app.take_schedule_lock = lock_taken;
+        app.test_time = Some(monday(7, 0));
+        app.ask_missed = record_question;
+        app.notify = record_notification;
+        let recording: serde_json::Value = serde_json::from_str(RECORDING).unwrap();
+        connect(&mut app, recording["initial"].clone()); // paused
+        tick_at(&mut app, monday(7, 0) + 1);
+        assert!(QUESTIONS.with(|list| list.take()).is_empty());
+        assert_eq!(sent(&commands), vec![]);
+
+        // Meanwhile the runner (with "Apply it") folded and noted it down.
+        remembered(
+            &dir,
+            &Memory {
+                last_checked: Some(monday(7, 0) + 30),
+                reports: vec!["Missed the 6:00 AM start: folding now".to_string()],
+                ..Memory::default()
+            },
+        );
+        app.take_schedule_lock = ScheduleLock::for_tests;
+        tick_at(&mut app, monday(7, 1));
+        // The tray takes over from there: it shows what the runner did and
+        // asks nothing.
+        assert_eq!(bodies(), ["Missed the 6:00 AM start: folding now"]);
+        assert!(QUESTIONS.with(|list| list.take()).is_empty());
+    }
+
+    #[test]
+    fn running_when_logged_out_undoes_only_its_own_lingering() {
+        let dir = TempDir::new("logged-out");
+        let (mut app, _commands) =
+            scheduled_app(&dir, &Schedules::default(), monday(10, 0), FOLDING);
+        let switches = || -> Vec<String> {
+            boot_calls()
+                .into_iter()
+                .filter(|call| call.starts_with("logged out"))
+                .collect()
+        };
+        app.handle(Event::LoggedOut(LoggedOut::Off));
+        assert_eq!(app.view().schedules.logged_out, LoggedOut::Off);
+
+        app.handle(Event::Menu(MenuAction::RunWhenLoggedOut(true)));
+        assert_eq!(switches(), ["logged out true, undo linger false"]);
+        app.handle(Event::LoggedOutSwitched(Switched {
+            linger: Some(true),
+            problem: None,
+            now: LoggedOut::On,
+        }));
+        assert_eq!(app.view().schedules.logged_out, LoggedOut::On);
+        let file = paths_in(&dir).state_dir.unwrap().join(MEMORY_FILE);
+        assert!(scheduler::load_memory(&file).linger_by_tray);
+
+        app.handle(Event::Menu(MenuAction::RunWhenLoggedOut(false)));
+        assert_eq!(switches(), ["logged out false, undo linger true"]);
+        shown();
+        app.handle(Event::LoggedOutSwitched(Switched {
+            linger: Some(false),
+            problem: None,
+            now: LoggedOut::Off,
+        }));
+        assert!(!scheduler::load_memory(&file).linger_by_tray);
+        assert_eq!(shown(), Vec::<String>::new());
+
+        // A failure is shown.
+        app.handle(Event::LoggedOutSwitched(Switched {
+            linger: None,
+            problem: Some("systemctl --user enable --now fah-tray-schedule.timer failed".into()),
+            now: LoggedOut::Off,
+        }));
+        assert_eq!(shown(), ["Run schedules when logged out: not changed"]);
     }
 
     #[test]

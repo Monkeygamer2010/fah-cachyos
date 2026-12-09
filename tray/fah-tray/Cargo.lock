@@ -251,9 +251,10 @@ dependencies = [
 
 [[package]]
 name = "fah-tray"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "ksni",
+ "libc",
  "nvml-wrapper",
  "serde",
  "serde_json",

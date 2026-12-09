@@ -11,7 +11,9 @@ use ksni::{ToolTip, Tray};
 use std::sync::mpsc::Sender;
 
 use crate::config::Config;
-use crate::event::{Event, MenuAction};
+use crate::event::{Event, MenuAction, Preset};
+use crate::runner::LoggedOut;
+use crate::schedule::IfMissed;
 use crate::settings::{self, BootStart, Change, Number, Switch};
 use crate::state::Status;
 
@@ -23,6 +25,39 @@ pub struct View {
     pub lines: Vec<String>,
     /// What the Settings submenu shows.
     pub settings: SettingsView,
+    /// What the Schedule submenu shows.
+    pub schedules: ScheduleView,
+}
+
+/// What the Schedule submenu shows, prepared by the main loop (app.rs).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ScheduleView {
+    /// "Use schedules": all schedules on or off.
+    pub on: bool,
+    /// What is wrong with the schedule file. Then no schedule is used and
+    /// nothing can be changed until the file is fixed or started again.
+    pub file_problem: Option<String>,
+    /// The schedules, in the order of the file.
+    pub list: Vec<ScheduleLine>,
+    /// "Next: Finish at 11:00 PM", "Schedules are off", ...
+    pub next: String,
+    pub if_missed: IfMissed,
+    /// The ready-made schedules, in words: "Every day, 6:00 AM to 11:00 PM,
+    /// then Finish" (the times as the language setting writes them).
+    pub presets: Vec<(Preset, String)>,
+    /// "Run schedules when logged out" (runner.rs).
+    pub logged_out: LoggedOut,
+}
+
+/// One schedule in the Schedule submenu.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ScheduleLine {
+    pub name: String,
+    pub on: bool,
+    /// "Weekdays, 6:00 AM to 11:00 PM, then Finish".
+    pub summary: String,
+    /// "Cause: Cancer" or "Cause: your usual one".
+    pub cause: String,
 }
 
 /// What the Settings submenu shows, prepared by the main loop (app.rs).
@@ -59,6 +94,7 @@ impl FahTray {
             status: Status::NotRunning,
             lines: vec!["Connecting to the client...".to_string()],
             settings: SettingsView::default(),
+            schedules: ScheduleView::default(),
         };
         FahTray { view, events }
     }
@@ -198,6 +234,181 @@ fn settings_menu(view: &SettingsView) -> MenuItem<FahTray> {
         items.push(item("Reset to defaults…", MenuAction::AskReset));
     }
     submenu("Settings".to_string(), items, true)
+}
+
+/// The Schedule submenu: the switch for all schedules, the next change,
+/// each schedule (a submenu with its checkbox, Edit… and Delete…), ways to
+/// add one, and what to do about a missed schedule.
+fn schedule_menu(view: &ScheduleView) -> MenuItem<FahTray> {
+    let mut items = vec![
+        text("Fold at the times you choose. Fold, Pause and Finish"),
+        text("in this menu win until the next scheduled change."),
+        MenuItem::Separator,
+    ];
+    if let Some(problem) = &view.file_problem {
+        items.push(text(
+            "The schedule file has a mistake, so no schedule is used:",
+        ));
+        items.push(text(problem));
+        items.push(item("Open schedule file", MenuAction::OpenScheduleFile));
+        items.push(item(
+            "Start over without schedules…",
+            MenuAction::AskResetSchedules,
+        ));
+        return submenu("Schedule: not used".to_string(), items, true);
+    }
+
+    let on = view.on;
+    items.push(
+        CheckmarkItem {
+            label: "Use schedules".to_string(),
+            checked: on,
+            activate: Box::new(move |tray: &mut FahTray| {
+                let _ = tray.events.send(Event::Menu(MenuAction::SchedulesOn(!on)));
+            }),
+            ..Default::default()
+        }
+        .into(),
+    );
+    items.push(text(&view.next));
+    items.push(MenuItem::Separator);
+
+    for (index, line) in view.list.iter().enumerate() {
+        items.push(schedule_entry(index, line));
+    }
+    if view.list.is_empty() {
+        items.push(text("No schedules yet"));
+    }
+    items.push(MenuItem::Separator);
+
+    items.push(item("Add schedule…", MenuAction::AddSchedule));
+    for (preset, words) in &view.presets {
+        items.push(item(
+            &format!("Add \u{201c}{words}\u{201d}"),
+            MenuAction::AddPreset(*preset),
+        ));
+    }
+    items.push(item("Fold until…", MenuAction::FoldUntil));
+    items.push(MenuItem::Separator);
+
+    items.push(if_missed_menu(view.if_missed));
+    items.push(logged_out_menu(&view.logged_out));
+    items.push(MenuItem::Separator);
+    items.push(item("Open schedule file", MenuAction::OpenScheduleFile));
+
+    let label = if on { "Schedule: on" } else { "Schedule: off" };
+    submenu(label.to_string(), items, true)
+}
+
+/// One schedule: "Weekdays: on" with what it does, its checkbox, Edit…
+/// and Delete…. (A menu entry cannot be both a checkbox and open the
+/// editor, so each schedule gets a small submenu of its own.)
+fn schedule_entry(index: usize, line: &ScheduleLine) -> MenuItem<FahTray> {
+    let name = line.name.clone();
+    let on = line.on;
+    let switch = MenuAction::ScheduleOn {
+        index,
+        name: name.clone(),
+        on: !on,
+    };
+    let items = vec![
+        text(&line.summary),
+        text(&line.cause),
+        MenuItem::Separator,
+        CheckmarkItem {
+            label: "On".to_string(),
+            checked: on,
+            activate: Box::new(move |tray: &mut FahTray| {
+                let _ = tray.events.send(Event::Menu(switch.clone()));
+            }),
+            ..Default::default()
+        }
+        .into(),
+        item(
+            "Edit…",
+            MenuAction::EditSchedule {
+                index,
+                name: name.clone(),
+            },
+        ),
+        item("Delete…", MenuAction::AskDeleteSchedule { index, name }),
+    ];
+    let state = if on { "on" } else { "off" };
+    submenu(format!("{}: {state}", line.name), items, true)
+}
+
+/// "If a schedule was missed: Ask me", with one radio button per choice,
+/// each saying what it does.
+fn if_missed_menu(chosen: IfMissed) -> MenuItem<FahTray> {
+    let items = vec![
+        text("When a scheduled change was missed because the computer"),
+        text("was asleep or off, or you were logged out:"),
+        MenuItem::Separator,
+        RadioGroup {
+            selected: IfMissed::ALL
+                .iter()
+                .position(|choice| *choice == chosen)
+                .unwrap_or(0),
+            select: Box::new(|tray: &mut FahTray, index: usize| {
+                if let Some(choice) = IfMissed::ALL.get(index) {
+                    let _ = tray.events.send(Event::Menu(MenuAction::IfMissed(*choice)));
+                }
+            }),
+            options: IfMissed::ALL
+                .iter()
+                .map(|choice| RadioItem {
+                    label: format!("{}: {}", choice.name(), choice.description()),
+                    ..Default::default()
+                })
+                .collect(),
+        }
+        .into(),
+    ];
+    submenu(
+        format!("If a schedule was missed: {}", chosen.name()),
+        items,
+        true,
+    )
+}
+
+/// "Run schedules when logged out: off", with what it does and a checkbox,
+/// or why it is unavailable.
+fn logged_out_menu(state: &LoggedOut) -> MenuItem<FahTray> {
+    const NAME: &str = "Run schedules when logged out";
+    let mut items = vec![
+        text("Checks the schedules every minute, also while you are logged"),
+        text("out or before you log in (a systemd timer of your own; no"),
+        text("password needed). A missed change set to \u{201c}Ask me\u{201d} waits"),
+        text("for your next login."),
+        MenuItem::Separator,
+    ];
+    let label = match state {
+        LoggedOut::Unknown => {
+            items.push(text("Checking…"));
+            format!("{NAME}: checking")
+        }
+        LoggedOut::Unavailable(reason) => {
+            items.push(text(&format!("Unavailable: {reason}")));
+            format!("{NAME}: unavailable")
+        }
+        LoggedOut::On | LoggedOut::Off => {
+            let on = *state == LoggedOut::On;
+            items.push(
+                CheckmarkItem {
+                    label: NAME.to_string(),
+                    checked: on,
+                    activate: Box::new(move |tray: &mut FahTray| {
+                        let action = MenuAction::RunWhenLoggedOut(!on);
+                        let _ = tray.events.send(Event::Menu(action));
+                    }),
+                    ..Default::default()
+                }
+                .into(),
+            );
+            format!("{NAME}: {}", if on { "on" } else { "off" })
+        }
+    };
+    submenu(label, items, true)
 }
 
 /// "Debug log: off" with the description and a checkbox (plus `extra`
@@ -394,7 +605,8 @@ impl Tray for FahTray {
             menu.push(item("Start folding", MenuAction::StartFolding));
         }
         menu.push(MenuItem::Separator);
-        // Works whether or not the client runs.
+        // These work whether or not the client runs.
+        menu.push(schedule_menu(&self.view.schedules));
         menu.push(settings_menu(&self.view.settings));
         menu.push(item("About", MenuAction::About));
         menu.push(MenuItem::Separator);
@@ -495,6 +707,178 @@ mod tests {
         &[]
     }
 
+    /// A Schedule menu with two schedules, one of them off.
+    fn two_schedules() -> ScheduleView {
+        ScheduleView {
+            on: true,
+            file_problem: None,
+            list: vec![
+                ScheduleLine {
+                    name: "Weekdays".to_string(),
+                    on: true,
+                    summary: "Weekdays, 6:00 AM to 11:00 PM, then Finish".to_string(),
+                    cause: "Cause: your usual one".to_string(),
+                },
+                ScheduleLine {
+                    name: "Weekend".to_string(),
+                    on: false,
+                    summary: "Weekends, 8:00 AM to 6:00 PM, then Pause".to_string(),
+                    cause: "Cause: Cancer".to_string(),
+                },
+            ],
+            next: "Next: Finish at 11:00 PM".to_string(),
+            if_missed: IfMissed::Ask,
+            presets: vec![
+                (
+                    Preset::EveryDay,
+                    "Every day, 6:00 AM to 11:00 PM, then Finish".to_string(),
+                ),
+                (
+                    Preset::Weekdays,
+                    "Weekdays only, 6:00 AM to 11:00 PM, then Finish".to_string(),
+                ),
+            ],
+            logged_out: LoggedOut::Off,
+        }
+    }
+
+    /// The Schedule submenu showing `view`, as lines.
+    fn schedule_lines(view: &ScheduleView) -> Vec<String> {
+        let mut lines = Vec::new();
+        tree(&[schedule_menu(view)], 0, &mut lines);
+        lines
+    }
+
+    #[test]
+    fn the_schedule_menu() {
+        assert_eq!(
+            schedule_lines(&two_schedules()),
+            [
+                "Schedule: on >",
+                "  ~ Fold at the times you choose. Fold, Pause and Finish",
+                "  ~ in this menu win until the next scheduled change.",
+                "  ---",
+                "  [x] Use schedules",
+                "  ~ Next: Finish at 11:00 PM",
+                "  ---",
+                "  Weekdays: on >",
+                "    ~ Weekdays, 6:00 AM to 11:00 PM, then Finish",
+                "    ~ Cause: your usual one",
+                "    ---",
+                "    [x] On",
+                "    Edit…",
+                "    Delete…",
+                "  Weekend: off >",
+                "    ~ Weekends, 8:00 AM to 6:00 PM, then Pause",
+                "    ~ Cause: Cancer",
+                "    ---",
+                "    [ ] On",
+                "    Edit…",
+                "    Delete…",
+                "  ---",
+                "  Add schedule…",
+                "  Add \u{201c}Every day, 6:00 AM to 11:00 PM, then Finish\u{201d}",
+                "  Add \u{201c}Weekdays only, 6:00 AM to 11:00 PM, then Finish\u{201d}",
+                "  Fold until…",
+                "  ---",
+                "  If a schedule was missed: Ask me >",
+                "    ~ When a scheduled change was missed because the computer",
+                "    ~ was asleep or off, or you were logged out:",
+                "    ---",
+                "    (•) Ask me: a notification asks what to do (after login or wake-up)",
+                "    ( ) Apply it: do what the schedule wants now, without asking",
+                "    ( ) Pause: pause folding, without asking",
+                "    ( ) Finish: finish the current work unit, then stop, without asking",
+                "    ( ) Skip: leave folding as it is; a missed one-time schedule is deleted",
+                "  Run schedules when logged out: off >",
+                "    ~ Checks the schedules every minute, also while you are logged",
+                "    ~ out or before you log in (a systemd timer of your own; no",
+                "    ~ password needed). A missed change set to \u{201c}Ask me\u{201d} waits",
+                "    ~ for your next login.",
+                "    ---",
+                "    [ ] Run schedules when logged out",
+                "  ---",
+                "  Open schedule file",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_broken_schedule_file_only_offers_a_way_out() {
+        let broken = ScheduleView {
+            file_problem: Some("line 3: missing field `windows`".to_string()),
+            ..ScheduleView::default()
+        };
+        assert_eq!(
+            schedule_lines(&broken),
+            [
+                "Schedule: not used >",
+                "  ~ Fold at the times you choose. Fold, Pause and Finish",
+                "  ~ in this menu win until the next scheduled change.",
+                "  ---",
+                "  ~ The schedule file has a mistake, so no schedule is used:",
+                "  ~ line 3: missing field `windows`",
+                "  Open schedule file",
+                "  Start over without schedules…",
+            ]
+        );
+    }
+
+    #[test]
+    fn schedule_clicks_send_the_action() {
+        let (sender, receiver) = mpsc::channel();
+        let mut tray = FahTray::new(sender);
+        let menu = vec![schedule_menu(&two_schedules())];
+        // The "On" checkbox of the second schedule switches it on.
+        let weekend = find(&menu, "Weekend");
+        let MenuItem::Checkmark(on) = &weekend[3] else {
+            panic!("expected the On checkbox")
+        };
+        (on.activate)(&mut tray);
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(Event::Menu(MenuAction::ScheduleOn { index: 1, ref name, on: true })) if name == "Weekend"
+        ));
+        // Choosing "Skip" for missed schedules.
+        let missed = find(&menu, "If a schedule was missed");
+        let MenuItem::RadioGroup(group) = &missed[3] else {
+            panic!("expected the choices")
+        };
+        (group.select)(&mut tray, 4);
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(Event::Menu(MenuAction::IfMissed(IfMissed::Skip)))
+        ));
+        // "Run schedules when logged out" on.
+        let logged_out = find(&menu, "Run schedules when logged out");
+        let MenuItem::Checkmark(switch) = &logged_out[5] else {
+            panic!("expected the checkbox")
+        };
+        (switch.activate)(&mut tray);
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(Event::Menu(MenuAction::RunWhenLoggedOut(true)))
+        ));
+    }
+
+    #[test]
+    fn run_when_logged_out_says_why_it_is_unavailable() {
+        let view = ScheduleView {
+            logged_out: LoggedOut::Unavailable("fah-tray-schedule.timer is not installed".into()),
+            ..two_schedules()
+        };
+        let lines = schedule_lines(&view);
+        let at = lines
+            .iter()
+            .position(|line| line.starts_with("  Run schedules when logged out"))
+            .unwrap();
+        assert_eq!(lines[at], "  Run schedules when logged out: unavailable >");
+        assert_eq!(
+            lines[at + 6],
+            "    ~ Unavailable: fah-tray-schedule.timer is not installed"
+        );
+    }
+
     #[test]
     fn menu_while_running_and_stopped() {
         let (sender, _receiver) = mpsc::channel();
@@ -509,6 +893,7 @@ mod tests {
                 "Pause",
                 "Finish",
                 "---",
+                "Schedule: off >",
                 "Settings >",
                 "About",
                 "---",
@@ -524,6 +909,7 @@ mod tests {
                 "---",
                 "Start folding",
                 "---",
+                "Schedule: off >",
                 "Settings >",
                 "About",
                 "---",

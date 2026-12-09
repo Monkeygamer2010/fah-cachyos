@@ -1,0 +1,16 @@
+# Starts fah-tray-schedule.service at the start of every minute. Turned on
+# and off by "Run schedules when logged out" in the tray's Schedule menu
+# (systemctl --user enable --now fah-tray-schedule.timer), together with
+# lingering (loginctl enable-linger), which keeps your timers running while
+# you are logged out.
+
+[Unit]
+Description=Folding@home tray: check the folding schedules every minute
+Documentation=https://github.com/Monkeygamer2010/fah-cachyos/blob/main/tray/README.md
+
+[Timer]
+OnCalendar=*-*-* *:*:00
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target

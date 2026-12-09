@@ -55,8 +55,13 @@ impl Default for Config {
 pub struct Paths {
     /// ~/.config/fah-tray/config.toml
     pub config_file: Option<PathBuf>,
-    /// ~/.local/state/fah-tray: the pause file and the debug log.
+    /// ~/.local/state/fah-tray: the pause file, the debug log and what the
+    /// schedules remember (scheduler.rs).
     pub state_dir: Option<PathBuf>,
+    /// ~/.config/fah-tray/schedule.toml (schedule.rs).
+    pub schedule_file: Option<PathBuf>,
+    /// ~/.cache/fah-tray/causes.json: the list of causes (causes.rs).
+    pub cause_cache: Option<PathBuf>,
     /// ~/.config/autostart/fah-tray.desktop. A file there with the same name
     /// as the package's /etc/xdg/autostart/fah-tray.desktop replaces it, so
     /// one with `Hidden=true` turns starting at login off (desktop.rs).
@@ -70,6 +75,8 @@ impl Paths {
         Paths {
             config_file: config.clone().map(|dir| dir.join("fah-tray/config.toml")),
             state_dir: base_dir("XDG_STATE_HOME", ".local/state").map(|dir| dir.join("fah-tray")),
+            schedule_file: config.clone().map(|dir| dir.join("fah-tray/schedule.toml")),
+            cause_cache: crate::causes::cache_file(),
             autostart_file: config.map(|dir| dir.join("autostart/fah-tray.desktop")),
         }
     }
@@ -144,7 +151,7 @@ pub fn parse(text: &str) -> Result<Config, String> {
 /// The directory named by the environment variable `variable` (e.g.
 /// $XDG_CONFIG_HOME), or `under_home` inside the home directory if it is
 /// not set. `None` if HOME is not set either.
-fn base_dir(variable: &str, under_home: &str) -> Option<PathBuf> {
+pub fn base_dir(variable: &str, under_home: &str) -> Option<PathBuf> {
     choose_dir(
         std::env::var_os(variable),
         std::env::var_os("HOME"),

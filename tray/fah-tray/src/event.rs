@@ -7,7 +7,10 @@
 //! and the main loop (app.rs) handles the events one at a time. That way only
 //! one thread ever touches the state, so no locks are needed.
 
+use crate::editor::Target;
 use crate::gpu::GpuProcess;
+use crate::runner::{LoggedOut, Switched};
+use crate::schedule::{IfMissed, Schedule};
 use crate::settings::{BootStart, Change, Number};
 
 /// Something that happened, sent to the main loop.
@@ -35,6 +38,21 @@ pub enum Event {
         action: ServiceAction,
         success: bool,
     },
+    /// The schedule editor closed (editor.rs): the schedule saved in it
+    /// (`Ok(None)` if cancelled) and the list of causes it offered.
+    EditorDone {
+        target: Target,
+        result: Result<Option<Schedule>, String>,
+        causes: Vec<String>,
+    },
+    /// The answer to the question about the missed change at `at`
+    /// (desktop::ask_missed); `None` if it was closed without one.
+    MissedAnswer { at: i64, choice: Option<IfMissed> },
+    /// Whether schedules run when logged out, as systemd answered
+    /// (runner.rs).
+    LoggedOut(LoggedOut),
+    /// Turning that on or off has finished (runner::switch_logged_out).
+    LoggedOutSwitched(Switched),
 }
 
 /// The tray menu items. `Clone` lets every menu item keep its own copy.
@@ -58,6 +76,50 @@ pub enum MenuAction {
     AskReset,
     OpenSettingsFile,
     OpenDebugLog,
+    // --- The Schedule submenu ---
+    /// All schedules on or off.
+    SchedulesOn(bool),
+    /// One schedule on or off. Each schedule is named by its place in the
+    /// list and its name, so a click in a menu built before the list
+    /// changed does nothing.
+    ScheduleOn {
+        index: usize,
+        name: String,
+        on: bool,
+    },
+    EditSchedule {
+        index: usize,
+        name: String,
+    },
+    /// Asks first, then sends `DeleteSchedule`.
+    AskDeleteSchedule {
+        index: usize,
+        name: String,
+    },
+    DeleteSchedule {
+        index: usize,
+        name: String,
+    },
+    AddSchedule,
+    AddPreset(Preset),
+    FoldUntil,
+    IfMissed(IfMissed),
+    OpenScheduleFile,
+    /// The schedule file has a mistake: asks first, then sends
+    /// `ResetSchedules`, which replaces it with an empty one.
+    AskResetSchedules,
+    ResetSchedules,
+    /// "Run schedules when logged out" on or off.
+    RunWhenLoggedOut(bool),
+}
+
+/// The ready-made schedules in the Schedule menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Preset {
+    /// Every day, 6 AM to 11 PM, then Finish.
+    EveryDay,
+    /// Weekdays only, 6 AM to 11 PM, then Finish.
+    Weekdays,
 }
 
 /// What we asked systemd to do with the fah-client service.
