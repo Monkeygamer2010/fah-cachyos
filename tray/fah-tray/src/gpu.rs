@@ -29,18 +29,13 @@ pub struct GpuProcess {
 /// Where Linux lists PCI devices, GPUs included.
 const PCI_DEVICES: &str = "/sys/bus/pci/devices";
 
-/// Runs forever on its own thread. Reads the GPU every POLL_INTERVAL while
-/// the main loop wants readings, and sends each result back to it. The main
-/// loop switches readings on and off by sending `true` or `false` down
-/// `control` (see `should_read_gpu` in autopause.rs). Stops when the main
-/// loop is gone.
-pub fn monitor(events: Sender<Event>, control: Receiver<bool>) {
-    monitor_with(events, control, gpu_processes);
-}
-
-/// `monitor`, with the function that reads the GPU passed in, so a test can
-/// pass a fake one.
-fn monitor_with(
+/// Runs forever on its own thread. Reads the GPU with `read` (normally
+/// `gpu_processes`; tests pass a fake) every POLL_INTERVAL while the main
+/// loop wants readings, and sends each result back to it. The main loop
+/// switches readings on and off by sending `true` or `false` down `control`
+/// (see `should_read_gpu` in autopause.rs). Stops when the main loop is
+/// gone.
+pub fn monitor(
     events: Sender<Event>,
     control: Receiver<bool>,
     read: fn() -> Result<Vec<GpuProcess>, String>,
@@ -275,21 +270,33 @@ mod tests {
         assert_eq!(nvidia_gpus_asleep(&sysfs), Ok(false));
     }
 
+    /// A GPU reader for tests: one program using 50%. Tests never read the
+    /// real GPU (that could wake a sleeping laptop GPU, and its answer
+    /// depends on the machine).
+    fn one_program() -> Result<Vec<GpuProcess>, String> {
+        Ok(vec![GpuProcess {
+            name: "game".to_string(),
+            percent: 50,
+        }])
+    }
+
     #[test]
     fn the_monitor_reads_only_when_asked() {
         let (events, readings) = mpsc::channel();
         let (control, control_receiver) = mpsc::channel();
-        std::thread::spawn(move || monitor(events, control_receiver));
+        std::thread::spawn(move || monitor(events, control_receiver, one_program));
 
         // Off at first: nothing for longer than one poll interval.
         let quiet = POLL_INTERVAL + Duration::from_millis(500);
         assert!(readings.recv_timeout(quiet).is_err());
 
-        // On: a reading comes at once (an error on a machine without an
-        // NVIDIA GPU, a list on one with, but a reading either way).
+        // On: a reading comes at once.
         control.send(true).unwrap();
         let first = readings.recv_timeout(Duration::from_secs(1));
-        assert!(matches!(first, Ok(Event::Gpu(_))));
+        assert!(
+            matches!(&first, Ok(Event::Gpu(Ok(list))) if list[0].name == "game"),
+            "{first:?}"
+        );
 
         // Off again: quiet again.
         control.send(false).unwrap();
@@ -310,7 +317,7 @@ mod tests {
     fn the_monitor_survives_a_crash_while_reading() {
         let (events, readings) = mpsc::channel();
         let (control, control_receiver) = mpsc::channel();
-        std::thread::spawn(move || monitor_with(events, control_receiver, crashes_once));
+        std::thread::spawn(move || monitor(events, control_receiver, crashes_once));
         control.send(true).unwrap();
         let wait = POLL_INTERVAL + Duration::from_secs(1);
         let first = readings.recv_timeout(wait);
