@@ -2,13 +2,25 @@
 #
 # Only two downloads: cbang (Cauldron Development's C++ library, which the
 # client is built on) and fah-client-bastet (the client itself), each pinned
-# to the commit of the official release tag and checked against a checksum.
-# No prebuilt binaries are downloaded at build time. See README.md for the
-# full layout and how to bump to a new release.
+# to a commit and checked against a checksum. No prebuilt binaries are
+# downloaded at build time. See README.md for the full layout and how to
+# bump to a new release.
+#
+# 8.5.6.1 is not a Folding@home release. It is this package's name for a
+# snapshot of upstream's unreleased master branch, which already calls
+# itself 8.5.7 (fah-client --version prints 8.5.7). The name sorts after
+# 8.5.6 and before 8.5.7, so pacman upgrades to the real 8.5.7 once it is
+# packaged. The snapshot is here for the fixes for upstream issue #448 (a
+# folding core that does not stop when the client pauses it, mostly after
+# suspend) and for the client no longer waiting for a GPU it cannot use.
+# Once upstream tags v8.5.7, go back to release tags: see "Going back to
+# release tags" in README.md.
 
 pkgname=fah-cachyos-client
-pkgver=8.5.6
-pkgrel=5
+pkgver=8.5.6.1
+pkgrel=1
+# What the snapshot reports as its version, checked in check()
+_upstream_version=8.5.7
 pkgdesc='Folding@home v8 client (fah-client), built from official source'
 arch=(x86_64)
 url='https://foldingathome.org/'
@@ -45,9 +57,16 @@ backup=(etc/fah-client/config.xml)
 options=(!debug)
 install=fah-client.install
 
-# Release tags: cbang "bastet-v8.5.6", fah-client-bastet "v8.5.6".
-_cbang_commit=20224041bbf5e5f1ed6a3e4cd1a9e10dd08b1f1d
-_client_commit=93b96817a82ade9769fba3571ac697788f13357a
+# No release tags. fah-client-bastet: the head of master on 2026-12-09,
+# "Fix credit migration in macOS install scripts (#466)" of 2026-10-18.
+# Upstream records no cbang commit for an untagged master (its README
+# builds master against cbang's master). cbang: the newest commit on
+# cbang's master when that client commit was made, by commit date. Later
+# cbang commits are left out: no client commit has been made against them
+# yet, and some change behaviour the client relies on (stricter bzip2 and
+# LZ4 decompression). See README.md.
+_cbang_commit=0a1395931f7edd234037affa2b563aa3daee9c7e
+_client_commit=7c4363ae7981ece320047e26200fc244442a91bf
 source=(
   "git+https://github.com/cauldrondevelopmentllc/cbang#commit=$_cbang_commit"
   "git+https://github.com/foldingathome/fah-client-bastet#commit=$_client_commit"
@@ -59,10 +78,21 @@ source=(
 # work with the AUR's foldingathome.
 # makepkg checksums a git source as the "git archive" tarball of the pinned
 # commit, so these two values are reproducible from any clone.
-sha256sums=('7f683cdf6e7b4710ddb00d3a8709b2e548ff71e85df98ad9ec1e4105914cefcf'
-            '2c8f9cfaea57b268c5576cb08f539a5d3ef1daaddff6bd2786b9e8aba243e6cd'
+sha256sums=('859b585bc940abd51e7c231870f817eaab8cd70bdab1dd4f7ad2e7d140e4e091'
+            'c9d8e2a4370ba5d18481794f5040269a0c159f8eb373e56e856d143c00b2d5b0'
             '4a9017a33a1bde500a0b9544dcda2965b7e3165253c1958f7092bce199edab59'
             'c6fd64bde478f5dc3e61a79ae2490e3069518ba07c4d5bf070adad6c2f2f9d0b')
+
+prepare() {
+  # makepkg reuses $srcdir from the last build (unless makepkg -C), and scons
+  # keeps its state in the source trees (build/, .sconsign.dblite,
+  # .sconf_temp/). State from a build of other commits breaks the build:
+  # after 8.5.6, cbang deleted a bundled libevent file that the old state
+  # still lists. Start from clean trees; this removes only files git does
+  # not track.
+  git -C cbang clean -fdxq
+  git -C fah-client-bastet clean -fdxq
+}
 
 build() {
   # Same build as the AUR package: cbang first, then the client, which finds
@@ -94,8 +124,9 @@ build() {
 check() {
   local _version
   _version=$(fah-client-bastet/fah-client --version)
-  if [[ $_version != "$pkgver" ]]; then
-    printf 'fah-client reports version %s, expected %s\n' "$_version" "$pkgver" >&2
+  if [[ $_version != "$_upstream_version" ]]; then
+    printf 'fah-client reports version %s, expected %s\n' "$_version" \
+      "$_upstream_version" >&2
     return 1
   fi
 

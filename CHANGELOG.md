@@ -4,11 +4,40 @@ What changed in each version of the two packages, newest first.
 
 - **fah-cachyos-tray**: the tray icon. Its version is in `tray/PKGBUILD`.
 - **fah-cachyos-client**: the Folding@home client package. Its version is
-  Folding@home's (8.5.6) plus a package release number (`pkgrel`), which
+  normally Folding@home's plus a package release number (`pkgrel`), which
   goes up when this repository changes the package but Folding@home's
-  release stays the same.
+  release stays the same. 8.5.6.1 is the exception: a snapshot of
+  Folding@home's unreleased next version, 8.5.7.
 
 To update, see [Updating](docs/INSTALL.md#8-updating).
+
+## 2026-12-09: client 8.5.6.1-1
+
+### Client 8.5.6.1-1
+
+- **Built from Folding@home's development version**, which already calls
+  itself 8.5.7: fah-client-bastet `master` at `7c4363ae` (2026-10-18), with
+  cbang `0a139593`. 8.5.6.1 is this package's own name for it. It sorts
+  between 8.5.6 and 8.5.7, so the real 8.5.7 will install as an upgrade.
+  See [client/README.md](client/README.md#8561-a-snapshot-of-upstream-master)
+  for the exact commits, why these, and how the package goes back to
+  release tags once 8.5.7 is out.
+- **Why:** two fixes Folding@home has not released yet. A folding core that
+  does not stop when the client pauses it (upstream issue #448, mostly
+  after suspend) is now always killed after a minute, time asleep does not
+  count towards that minute, and the work unit carries on from its last
+  checkpoint instead of being dumped; a core that stops making progress is
+  restarted. And Fold no longer does nothing while a GPU that is ticked in
+  Web Control cannot be used: the client no longer waits for it.
+- **What you may notice:** Web Control works only from an `https://`
+  Folding@home address (such as https://v8-5.foldingathome.org/) or from the
+  client's own port, `client.db` becomes readable by the client only, and
+  the client checks the certificates of the servers it talks to. The full
+  list is in upstream's changelog, installed as
+  `/usr/share/doc/fah-cachyos-client/CHANGELOG.md`.
+- Going back to 8.5.6 is safe (same database format).
+- Still built against OpenSSL 3: the pinned cbang does not compile against
+  OpenSSL 4 either.
 
 ## 2026-12-07: tray 0.4.0
 

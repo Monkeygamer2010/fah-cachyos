@@ -95,8 +95,16 @@ makepkg -si
 What this does:
 
 - It downloads the source code of Folding@home's client and of cbang (the
-  library it is built on), at the exact commits of the official 8.5.6
-  release, and checks them against checksums.
+  library it is built on) at exact commits, and checks them against
+  checksums. The version is 8.5.6.1: not an official release, but a
+  snapshot of Folding@home's development version, which already calls
+  itself 8.5.7 (Web Control shows 8.5.7). It has two fixes Folding@home
+  has not released yet: for a folding core that does not stop when the
+  client pauses it (which can leave a work unit in place after Dump), and
+  for Fold doing nothing while a GPU ticked in Web Control cannot be used.
+  See
+  [8.5.6.1: a snapshot of upstream master](../client/README.md#8561-a-snapshot-of-upstream-master)
+  for the details and how to go back to 8.5.6.
 - `-s` installs what is needed to build (`scons`) and to run (for example
   `python-websocket-client` for the `fahctl` command).
 - It compiles the client (this takes a few minutes), runs a few checks, and
@@ -384,6 +392,13 @@ package", that package has not changed version, and installing it again is
 harmless. To build it again anyway, use `makepkg -sif`. See
 [CHANGELOG.md](../CHANGELOG.md) for what changed.
 
+**Client 8.5.6.1** (a snapshot of Folding@home's next version, 8.5.7, see
+section 3) only accepts Web Control from an `https://` Folding@home address,
+such as https://v8-5.foldingathome.org/, or from the client's own port
+(`http://127.0.0.1:7396`). The tray and `fahctl` are not affected. Going back
+to 8.5.6 is safe; see
+[Going back to 8.5.6](../client/README.md#8561-a-snapshot-of-upstream-master).
+
 Update both packages: since tray 0.3.0 and client 8.5.6-5, the battery
 check lives in the tray package. With only one of them updated, both the old
 and the new battery check run for a while, which is harmless.
@@ -462,6 +477,16 @@ sudo systemctl disable fah-client
   if you said no before). Ad blockers can block it too; for example uBlock
   Origin's filter list "Block Outsider Intrusion into LAN" does. Allow
   `v8-5.foldingathome.org` in your blocker.
+- **The address of Web Control.** Since client 8.5.6.1 the client only
+  answers Web Control at an `https://` Folding@home address (such as
+  https://v8-5.foldingathome.org/) or at its own port
+  (http://127.0.0.1:7396). It refuses `http://v8-5.foldingathome.org` and
+  pages on other local ports, and says so in its log:
+
+  ```bash
+  grep "Access denied by Origin" /var/log/fah-client/log.txt
+  ```
+
 - **A brand-new machine** shows up in your Folding@home account only after a
   signed-in Web Control page on that computer has reached it once.
 - **Right after booting** it can take a minute, longer if your Wi-Fi only
