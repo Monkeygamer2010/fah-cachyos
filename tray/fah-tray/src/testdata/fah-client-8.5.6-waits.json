@@ -1,0 +1,458 @@
+{
+ "_about": "Real states of fah-client 8.5.6 (93b9681), rebuilt from every message it sent on ws://127.0.0.1:7396/api/websocket, recorded 2026-12-09 in a throwaway test chroot with no account and 2 CPUs. Each moment is the whole state as a tray connected at that time would hold it, and \"now\" is the Unix time of that moment. Values that identify that client or its work (client id, host name, CPU model, process ids, work unit ids) were replaced, and each unit's \"assignment\" and \"wu\" (server names, project numbers, signatures) were removed.",
+ "moments": {
+  "asking_for_work_retrying": {
+   "about": "The client was restarted with no network, then Fold: the new unit cannot get an assignment and retries.",
+   "now": 1796851578,
+   "state": {
+    "config": {
+     "cause": "cancer",
+     "passkey": "",
+     "team": 0,
+     "user": "Anonymous"
+    },
+    "groups": {
+     "": {
+      "config": {
+       "beta": false,
+       "cpus": 2,
+       "cuda": true,
+       "finish": false,
+       "gpus": {
+        "gpu:01:00.0": {
+         "enabled": false
+        }
+       },
+       "hip": true,
+       "keep_awake": true,
+       "key": 0,
+       "on_battery": true,
+       "on_idle": false,
+       "paused": false
+      },
+      "failed": "",
+      "failed_wus": 0,
+      "lost_wus": 0,
+      "wait": "2026-12-09T21:25:36Z"
+     }
+    },
+    "info": {
+     "account": "",
+     "cpu": "amd64",
+     "cpu_brand": "Example CPU @ 2.10GHz",
+     "cpus": 4,
+     "cwd": "/var/lib/fah-client",
+     "gpus": {},
+     "has_battery": false,
+     "hostname": "example-host",
+     "id": "EXAMPLE-CLIENT-ID",
+     "mach_name": "example-host",
+     "mode": "Release",
+     "on_battery": false,
+     "os": "linux",
+     "os_version": "6.18",
+     "pid": 4242,
+     "revision": "93b96817a82ade9769fba3571ac697788f13357a",
+     "url": "https://v8-5.foldingathome.org/",
+     "version": "8.5.6"
+    },
+    "units": [
+     {
+      "cpus": 2,
+      "delay": 32,
+      "gpus": [],
+      "group": "",
+      "id": "EXAMPLE-WORK-UNIT-ID-8",
+      "number": 8,
+      "retries": 5,
+      "state": "ASSIGN",
+      "wait": "2026-12-09T21:26:38Z"
+     }
+    ]
+   }
+  },
+  "dump_report_retrying": {
+   "about": "Paused unit dumped while the network was down (the client was restarted with https_proxy pointing at a closed port): the dump report is retried.",
+   "now": 1796851310,
+   "state": {
+    "config": {
+     "cause": "any",
+     "passkey": "",
+     "team": 0,
+     "user": "Anonymous"
+    },
+    "groups": {
+     "": {
+      "config": {
+       "beta": false,
+       "cpus": 2,
+       "cuda": true,
+       "finish": false,
+       "gpus": {},
+       "hip": true,
+       "keep_awake": true,
+       "key": 0,
+       "on_battery": true,
+       "on_idle": false,
+       "paused": true
+      }
+     }
+    },
+    "info": {
+     "account": "",
+     "cpu": "amd64",
+     "cpu_brand": "Example CPU @ 2.10GHz",
+     "cpus": 4,
+     "cwd": "/var/lib/fah-client",
+     "gpus": {},
+     "has_battery": false,
+     "hostname": "example-host",
+     "id": "EXAMPLE-CLIENT-ID",
+     "mach_name": "example-host",
+     "mode": "Release",
+     "on_battery": false,
+     "os": "linux",
+     "os_version": "6.18",
+     "pid": 4242,
+     "revision": "93b96817a82ade9769fba3571ac697788f13357a",
+     "url": "https://v8-5.foldingathome.org/",
+     "version": "8.5.6"
+    },
+    "units": [
+     {
+      "cpus": 2,
+      "delay": 64,
+      "eta": "9h 35m",
+      "frames": 1,
+      "gpus": [],
+      "group": "",
+      "id": "EXAMPLE-WORK-UNIT-ID-5",
+      "number": 5,
+      "pause_reason": "Paused",
+      "paused": false,
+      "ppd": 68460,
+      "progress": 0,
+      "retries": 6,
+      "run_time": 7,
+      "state": "DUMP",
+      "wait": "2026-12-09T21:22:35Z",
+      "wu_progress": 0
+     }
+    ]
+   }
+  },
+  "dumping_core_still_running": {
+   "about": "The core was stopped with SIGSTOP (so it cannot react to the interrupt, like a core hung in the GPU driver), then Pause, then Dump 10 s ago. The client waits for the core to exit before it sends the dump report; it kills it 60 s after the pause.",
+   "now": 1796851061,
+   "state": {
+    "config": {
+     "cause": "any",
+     "passkey": "",
+     "team": 0,
+     "user": "Anonymous"
+    },
+    "groups": {
+     "": {
+      "config": {
+       "beta": false,
+       "cpus": 2,
+       "cuda": true,
+       "finish": false,
+       "gpus": {},
+       "hip": true,
+       "keep_awake": true,
+       "key": 0,
+       "on_battery": true,
+       "on_idle": false,
+       "paused": true
+      },
+      "failed": "",
+      "failed_wus": 0,
+      "lost_wus": 0,
+      "wait": "2026-12-09T21:17:06Z"
+     }
+    },
+    "info": {
+     "account": "",
+     "cpu": "amd64",
+     "cpu_brand": "Example CPU @ 2.10GHz",
+     "cpus": 4,
+     "cwd": "/var/lib/fah-client",
+     "gpus": {},
+     "has_battery": false,
+     "hostname": "example-host",
+     "id": "EXAMPLE-CLIENT-ID",
+     "mach_name": "example-host",
+     "mode": "Release",
+     "on_battery": false,
+     "os": "linux",
+     "os_version": "6.18",
+     "pid": 4242,
+     "revision": "93b96817a82ade9769fba3571ac697788f13357a",
+     "url": "https://v8-5.foldingathome.org/",
+     "version": "8.5.6"
+    },
+    "units": [
+     {
+      "cpus": 2,
+      "eta": "9h 35m",
+      "frames": 1,
+      "gpus": [],
+      "group": "",
+      "id": "EXAMPLE-WORK-UNIT-ID-3",
+      "number": 3,
+      "pause_reason": "Paused",
+      "paused": false,
+      "pid": 5003,
+      "ppd": 68457,
+      "progress": 0,
+      "start_time": "2026-12-09T21:17:11Z",
+      "state": "DUMP",
+      "wu_progress": 0
+     }
+    ]
+   }
+  },
+  "finish_while_paused": {
+   "about": "Same GPU ticked, group paused, then Finish: paused and finish are both set.",
+   "now": 1796851470,
+   "state": {
+    "config": {
+     "cause": "cancer",
+     "passkey": "",
+     "team": 0,
+     "user": "Anonymous"
+    },
+    "groups": {
+     "": {
+      "config": {
+       "beta": false,
+       "cpus": 2,
+       "cuda": true,
+       "finish": true,
+       "gpus": {
+        "gpu:01:00.0": {
+         "enabled": true
+        }
+       },
+       "hip": true,
+       "keep_awake": true,
+       "key": 0,
+       "on_battery": true,
+       "on_idle": false,
+       "paused": true
+      },
+      "failed": "",
+      "failed_wus": 0,
+      "lost_wus": 1,
+      "wait": "2026-12-09T21:22:18Z"
+     }
+    },
+    "info": {
+     "account": "",
+     "cpu": "amd64",
+     "cpu_brand": "Example CPU @ 2.10GHz",
+     "cpus": 4,
+     "cwd": "/var/lib/fah-client",
+     "gpus": {},
+     "has_battery": false,
+     "hostname": "example-host",
+     "id": "EXAMPLE-CLIENT-ID",
+     "mach_name": "example-host",
+     "mode": "Release",
+     "on_battery": false,
+     "os": "linux",
+     "os_version": "6.18",
+     "pid": 4242,
+     "revision": "93b96817a82ade9769fba3571ac697788f13357a",
+     "url": "https://v8-5.foldingathome.org/",
+     "version": "8.5.6"
+    },
+    "units": []
+   }
+  },
+  "folding_after_restart": {
+   "about": "The GPU was unticked, Fold, the client was stopped while folding and started again: the unit runs again.",
+   "now": 1796851508,
+   "state": {
+    "config": {
+     "cause": "cancer",
+     "passkey": "",
+     "team": 0,
+     "user": "Anonymous"
+    },
+    "groups": {
+     "": {
+      "config": {
+       "beta": false,
+       "cpus": 2,
+       "cuda": true,
+       "finish": false,
+       "gpus": {
+        "gpu:01:00.0": {
+         "enabled": false
+        }
+       },
+       "hip": true,
+       "keep_awake": true,
+       "key": 0,
+       "on_battery": true,
+       "on_idle": false,
+       "paused": false
+      }
+     }
+    },
+    "info": {
+     "account": "",
+     "cpu": "amd64",
+     "cpu_brand": "Example CPU @ 2.10GHz",
+     "cpus": 4,
+     "cwd": "/var/lib/fah-client",
+     "gpus": {},
+     "has_battery": false,
+     "hostname": "example-host",
+     "id": "EXAMPLE-CLIENT-ID",
+     "mach_name": "example-host",
+     "mode": "Release",
+     "on_battery": false,
+     "os": "linux",
+     "os_version": "6.18",
+     "pid": 4242,
+     "revision": "93b96817a82ade9769fba3571ac697788f13357a",
+     "url": "https://v8-5.foldingathome.org/",
+     "version": "8.5.6"
+    },
+    "units": [
+     {
+      "cpus": 2,
+      "eta": "9h 35m",
+      "gpus": [],
+      "group": "",
+      "id": "EXAMPLE-WORK-UNIT-ID-7",
+      "number": 7,
+      "paused": false,
+      "pid": 5007,
+      "ppd": 2719,
+      "progress": 0,
+      "run_time": 17,
+      "start_time": "2026-12-09T21:25:05Z",
+      "state": "RUN",
+      "wu_progress": 0
+     }
+    ]
+   }
+  },
+  "paused_after_dump": {
+   "about": "Paused, then Dump: the unit is gone, nothing waits.",
+   "now": 1796850842,
+   "state": {
+    "config": {
+     "cause": "any",
+     "passkey": "",
+     "team": 0,
+     "user": "Anonymous"
+    },
+    "groups": {
+     "": {
+      "config": {
+       "beta": false,
+       "cpus": 2,
+       "cuda": true,
+       "finish": false,
+       "gpus": {},
+       "hip": true,
+       "keep_awake": true,
+       "key": 0,
+       "on_battery": true,
+       "on_idle": false,
+       "paused": true
+      },
+      "failed": "",
+      "failed_wus": 0,
+      "lost_wus": 1,
+      "wait": "2026-12-09T21:13:44Z"
+     }
+    },
+    "info": {
+     "account": "",
+     "cpu": "amd64",
+     "cpu_brand": "Example CPU @ 2.10GHz",
+     "cpus": 4,
+     "cwd": "/var/lib/fah-client",
+     "gpus": {},
+     "has_battery": false,
+     "hostname": "example-host",
+     "id": "EXAMPLE-CLIENT-ID",
+     "mach_name": "example-host",
+     "mode": "Release",
+     "on_battery": false,
+     "os": "linux",
+     "os_version": "6.18",
+     "pid": 4242,
+     "revision": "93b96817a82ade9769fba3571ac697788f13357a",
+     "url": "https://v8-5.foldingathome.org/",
+     "version": "8.5.6"
+    },
+    "units": []
+   }
+  },
+  "waiting_for_gpu_after_fold": {
+   "about": "A GPU id the client cannot use (gpu:01:00.0, not present) was ticked in the default group, then Fold 60 s ago: no work unit, no error, nothing in the log.",
+   "now": 1796851398,
+   "state": {
+    "config": {
+     "cause": "any",
+     "passkey": "",
+     "team": 0,
+     "user": "Anonymous"
+    },
+    "groups": {
+     "": {
+      "config": {
+       "beta": false,
+       "cpus": 2,
+       "cuda": true,
+       "finish": false,
+       "gpus": {
+        "gpu:01:00.0": {
+         "enabled": true
+        }
+       },
+       "hip": true,
+       "keep_awake": true,
+       "key": 0,
+       "on_battery": true,
+       "on_idle": false,
+       "paused": false
+      },
+      "failed": "",
+      "failed_wus": 0,
+      "lost_wus": 0,
+      "wait": "2026-12-09T21:22:18Z"
+     }
+    },
+    "info": {
+     "account": "",
+     "cpu": "amd64",
+     "cpu_brand": "Example CPU @ 2.10GHz",
+     "cpus": 4,
+     "cwd": "/var/lib/fah-client",
+     "gpus": {},
+     "has_battery": false,
+     "hostname": "example-host",
+     "id": "EXAMPLE-CLIENT-ID",
+     "mach_name": "example-host",
+     "mode": "Release",
+     "on_battery": false,
+     "os": "linux",
+     "os_version": "6.18",
+     "pid": 4242,
+     "revision": "93b96817a82ade9769fba3571ac697788f13357a",
+     "url": "https://v8-5.foldingathome.org/",
+     "version": "8.5.6"
+    },
+    "units": []
+   }
+  }
+ }
+}

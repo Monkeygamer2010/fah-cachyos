@@ -245,6 +245,16 @@ fails it if `a != b`. `include_str!` puts the file
 test program, so the tests replay real messages.
 [Writing Tests](https://doc.rust-lang.org/book/ch11-01-writing-tests.html)
 
+**`src/waits.rs`: what the client does not say.** The summary also carries
+`waits`, tooltip lines for times the client waits silently (a GPU it
+cannot use, a dump waiting for its core, a request it keeps retrying). Each
+rule in that file names the place in the client's source it mirrors. The
+client writes times as text ("2026-12-09T21:26:38Z"), and whether a wait
+is over depends on the clock, so `summary_at(now)` takes the time as an
+argument and `summary()` passes the real one: the tests use the times the
+recordings were made at. The test data, `testdata/fah-client-8.5.6-waits.json`,
+holds real states of the client at those moments.
+
 ## 5. `src/gpu.rs`: asking the NVIDIA driver
 
 **The boundary.** All calls to NVIDIA's library are in one function,

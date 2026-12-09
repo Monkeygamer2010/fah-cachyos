@@ -29,6 +29,15 @@ To update, see [Updating](docs/INSTALL.md#8-updating).
   Control uses.
 - **Missed schedules** (computer asleep or off, or you were logged out): a
   new setting decides what happens. By default a notification asks.
+- **The tooltip says when the client waits without showing it**, in plain
+  words and from the client's own state: a ticked GPU it cannot use (client
+  8.5.6 then asks for no work at all, so Fold seems to do nothing), a
+  dump waiting for its folding core or for the server, retries when asking
+  for work, a wait after failed work units, Finish with nothing left, and a
+  stop after too many failures. Troubleshooting in
+  [docs/INSTALL.md](docs/INSTALL.md#10-troubleshooting) now covers a dump
+  that does not go away, Fold doing nothing, and saving the client's log
+  before restarting or reinstalling (Linux and Windows).
 - **Run schedules when logged out** (off by default): a systemd timer of
   your own user makes the scheduled changes while nobody is logged in. It
   normally asks for no password, and turning it off cleans up after

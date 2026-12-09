@@ -18,6 +18,7 @@
 //! tests at the bottom replay it.
 
 use serde_json::Value;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// What the tray icon shows. The first three match the Windows tray's icons
 /// (WinOSImpl::updateIcon); `NotRunning` is new.
@@ -77,6 +78,9 @@ pub struct Summary {
     /// The cause the client folds for ("any" lets Folding@home choose), a
     /// machine-wide setting that schedules can change (scheduler.rs).
     pub cause: String,
+    /// Plain-words lines about waits the client does not show, such as a
+    /// GPU it waits for or a dump report it cannot send (waits.rs).
+    pub waits: Vec<String>,
 }
 
 impl Summary {
@@ -128,6 +132,15 @@ impl ClientState {
     /// Boils the JSON down to a `Summary`. Returns `None` before the first
     /// state message.
     pub fn summary(&self) -> Option<Summary> {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |time| time.as_secs());
+        self.summary_at(now)
+    }
+
+    /// `summary` at the Unix time `now` (the client's waits end at a time
+    /// of day, so the lines about them depend on it).
+    pub fn summary_at(&self, now: u64) -> Option<Summary> {
         if !self.has_data() {
             return None;
         }
@@ -161,6 +174,7 @@ impl ClientState {
                 cause if cause.is_empty() => "any".to_string(),
                 cause => cause,
             },
+            waits: crate::waits::silent_waits(&self.data, now),
         })
     }
 }
@@ -380,6 +394,26 @@ mod tests {
             }
         }
         state
+    }
+
+    #[test]
+    fn the_summary_lists_the_waits_at_the_given_time() {
+        // A real dump report that could not be sent (no network), retried
+        // at 21:22:35; the moment was taken at 21:21:50.
+        let all: Value =
+            serde_json::from_str(include_str!("testdata/fah-client-8.5.6-waits.json")).unwrap();
+        let moment = &all["moments"]["dump_report_retrying"];
+        let mut state = ClientState::new();
+        state.apply(moment["state"].clone());
+        let now = moment["now"].as_u64().unwrap();
+        assert_eq!(
+            state.summary_at(now).unwrap().waits,
+            vec!["Work unit 5: sending the dump report failed 6 times; next try in 45 s"]
+        );
+        assert_eq!(
+            state.summary_at(now + 45).unwrap().waits,
+            vec!["Work unit 5: sending the dump report"]
+        );
     }
 
     #[test]

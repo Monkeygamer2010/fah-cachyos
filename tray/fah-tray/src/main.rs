@@ -33,6 +33,7 @@ mod settings;
 mod state;
 mod timetable;
 mod tray;
+mod waits;
 
 use ksni::blocking::TrayMethods;
 use std::os::unix::net::UnixListener;
