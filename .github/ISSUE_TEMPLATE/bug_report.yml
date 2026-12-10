@@ -102,7 +102,7 @@ body:
       description: |
         The client's log: see [Saving the client's log](https://github.com/Monkeygamer2010/fah-cachyos/blob/main/docs/INSTALL.md#saving-the-clients-log) for where it is and how to copy it. Paste the part around the problem, not the whole file.
 
-        If the tray's debug log is on (Settings → Debug log), add the lines around the problem from `~/.local/state/fah-tray/debug.log`.
+        If the tray's debug log is on, open it from the tray with Settings → Debug log → Open debug log (shown once the debug log is on), and add the lines around the problem. That always opens the right file (usually `~/.local/state/fah-tray/debug.log`).
 
         **Remove your passkey, machine names, user names, e-mail and IP addresses first.**
       render: text
