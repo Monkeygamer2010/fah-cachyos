@@ -1,0 +1,44 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+language: en-GB
+tone_instructions: "Plain, short sentences. Most readers are Linux beginners."
+reviews:
+  profile: chill
+  auto_review:
+    enabled: true
+    auto_incremental_review: true
+    drafts: false
+  # Less walkthrough noise
+  suggested_reviewers: false
+  sequence_diagrams: false
+  estimate_code_review_effort: false
+  related_prs: false
+  in_progress_fortune: false
+  enable_prompt_for_ai_agents: false
+  finishing_touches:
+    unit_tests:
+      enabled: false
+    autofix:
+      enabled: false
+  path_instructions:
+    - path: "**/*.md"
+      instructions: |
+        Docs are for beginners on Arch Linux and CachyOS. Prefer plain wording
+        and short sentences. Check every path, command, menu label and default
+        against the code before flagging it. When you suggest replacement text,
+        make sure it adds no new claim that the code contradicts. Shell commands
+        must work in both fish and bash. Never ask for a passkey or other
+        private details in examples.
+    - path: ".github/ISSUE_TEMPLATE/**"
+      instructions: |
+        GitHub issue forms. Keep them valid against GitHub's issue form schema
+        and keep the privacy warning near the top.
+    - path: "**/PKGBUILD"
+      instructions: |
+        Arch packaging. Check against Arch's package guidelines and the Rust
+        package guidelines. Pinned commits and checksums must not change
+        without a reason in the PR.
+    - path: "tray/fah-tray/src/**"
+      instructions: |
+        Tests must never call the real systemctl, NVML, the GPU or a running
+        client; they use stand-ins. User-facing strings appear in the docs, so
+        flag a changed menu label or tooltip that the docs still quote.
