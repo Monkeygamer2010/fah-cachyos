@@ -111,8 +111,10 @@ makepkg -si
 setsid -f fah-tray >/dev/null 2>&1
 ```
 
-Then click the tray icon and choose **Web Control** to set up folding. The
-**[full installation guide](docs/INSTALL.md)** explains each step, GPU
+Then click the tray icon and choose **Web Control** to set up folding. If
+it says "No folding machines found", your browser is probably blocking it:
+see [this troubleshooting section](docs/INSTALL.md#web-control-says-no-folding-machines-found).
+The **[full installation guide](docs/INSTALL.md)** explains each step, GPU
 drivers, first-time setup, laptops, updating, uninstalling and
 troubleshooting, and how to install from the AUR instead (`foldingathome`
 plus `fah-tray`) once the tray is published there.
