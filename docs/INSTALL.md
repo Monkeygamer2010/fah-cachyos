@@ -802,6 +802,6 @@ logs, work in progress and credits.
 - [tray/README.md](../tray/README.md): every tray feature, its debug log,
   battery handling, Web Control timing and known limits.
 - Still stuck?
-  [Open an issue](https://github.com/Monkeygamer2010/fah-cachyos/issues).
+  [Report a bug](https://github.com/Monkeygamer2010/fah-cachyos/issues/new?template=bug_report.yml).
   Please leave out your passkey, and anything else private, from logs and
   screenshots.

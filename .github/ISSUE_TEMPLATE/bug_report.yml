@@ -1,0 +1,115 @@
+name: Bug report
+description: Something in this repository's packages or tray icon does not work as it should.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Privacy first.** Everything you write here is public.
+        - **Never paste your passkey**, anywhere: not in the text, not in logs, not in screenshots.
+        - **Remove machine names, user names, e-mail addresses and IP addresses** from logs and screenshots before you add them.
+
+        Is the problem in the Folding@home client itself (it also happens with Folding@home's own packages, on other systems or on Windows)? Then Folding@home's own support is the better place; see the links on the previous page. This form is for the packaging and the tray icon here.
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: What went wrong, in your own words. Error messages help, copied as text.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: What to do, step by step, to make it happen again. Say if it happens every time or only sometimes (after sleep, after booting, on battery, …).
+      placeholder: |
+        1. …
+        2. …
+        3. …
+    validations:
+      required: true
+  - type: textarea
+    id: versions
+    attributes:
+      label: Versions
+      description: |
+        Paste the output of these two commands. With the packages from this repository:
+
+        `pacman -Q fah-cachyos-client fah-cachyos-tray`
+
+        With the AUR packages instead: `pacman -Q foldingathome fah-tray`. Then:
+
+        `fah-client --version`
+      render: text
+    validations:
+      required: true
+  - type: input
+    id: distro
+    attributes:
+      label: Distribution
+      placeholder: CachyOS, Arch Linux, EndeavourOS, …
+    validations:
+      required: true
+  - type: input
+    id: desktop
+    attributes:
+      label: Desktop
+      placeholder: KDE Plasma 6, Wayland
+    validations:
+      required: true
+  - type: input
+    id: gpus
+    attributes:
+      label: GPU(s)
+      description: All graphics chips, including the built-in one, and the NVIDIA driver version if you have one.
+      placeholder: Intel UHD (built in) + NVIDIA RTX …, driver 5xx
+    validations:
+      required: true
+  - type: textarea
+    id: tooltip
+    attributes:
+      label: Tray tooltip
+      description: Hover over the tray icon and copy what the tooltip says. It often says what the client is waiting for.
+      render: text
+  - type: dropdown
+    id: web-control
+    attributes:
+      label: Does your machine appear in Web Control?
+      description: Only if the problem is about Web Control. If it says "No folding machines found", see [Web Control says "No folding machines found"](https://github.com/Monkeygamer2010/fah-cachyos/blob/main/docs/INSTALL.md#web-control-says-no-folding-machines-found) first.
+      options:
+        - The problem is not about Web Control
+        - Yes, directly ("Direct client at 127.0.0.1:7396" when you hover over its name)
+        - Yes, through my account ("F@H ID …" when you hover over its name)
+        - No, it says "No folding machines found"
+        - Not sure
+  - type: input
+    id: browser
+    attributes:
+      label: Browser
+      description: Only if the problem is about Web Control. Also name any ad blocker.
+      placeholder: Firefox 15x, Chrome 14x, Brave, Zen, …
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: |
+        The client's log: see [Saving the client's log](https://github.com/Monkeygamer2010/fah-cachyos/blob/main/docs/INSTALL.md#saving-the-clients-log) for where it is and how to copy it. Paste the part around the problem, not the whole file.
+
+        If the tray's debug log is on (Settings → Debug log), add the lines around the problem from `~/.local/state/fah-tray/debug.log`.
+
+        **Remove your passkey, machine names, user names, e-mail and IP addresses first.**
+      render: text
+  - type: checkboxes
+    id: privacy
+    attributes:
+      label: Privacy check
+      options:
+        - label: I removed my passkey, machine names, user names, e-mail addresses and IP addresses from everything above and from any screenshots.
+          required: true
