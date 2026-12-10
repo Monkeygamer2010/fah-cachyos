@@ -11,6 +11,14 @@ What changed in each version of the two packages, newest first.
 
 To update, see [Updating](docs/INSTALL.md#8-updating).
 
+## 2026-12-10: documentation
+
+- **Docs:** [docs/INSTALL.md](docs/INSTALL.md#web-control-says-no-folding-machines-found)
+  explains Web Control's "No folding machines found": the direct and
+  account routes, checking the client, and what to allow in Firefox, Zen,
+  Chrome and Brave. "Fold does nothing" now says that client 8.5.6.1 fixes
+  the GPU wait. No package changes.
+
 ## 2026-12-09: client 8.5.6.1-1
 
 ### Client 8.5.6.1-1

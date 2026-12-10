@@ -202,9 +202,11 @@ client on your computer. Click the tray icon and choose **Web Control**. It
 opens https://v8-5.foldingathome.org/ in your browser. Do this on the same
 computer the first time.
 
-If the browser asks whether the page may connect to devices on your local
-network, allow it: that is how the page reaches the client. If the page does
-not find your machine, see [Troubleshooting](#10-troubleshooting).
+The first time, the page must reach the client directly on your computer.
+If the browser asks whether the page may connect to apps and services on
+your device (or devices on your local network), allow it: that is how the
+page reaches the client. If the page says "No folding machines found", see
+[Web Control says "No folding machines found"](#web-control-says-no-folding-machines-found).
 
 Then set it up. The exact names of buttons and fields can differ a little
 between Folding@home versions.
@@ -467,16 +469,108 @@ Start folding at boot** (it asks for your password), or run:
 sudo systemctl disable fah-client
 ```
 
+### Web Control says "No folding machines found"
+
+Usually the client is fine and the browser is blocking the page from
+reaching it.
+
+**Two ways in.** Web Control can reach your client in two ways. To see
+which one it uses, hover over the machine's name at the top of the
+machine's page in Web Control:
+
+- **Directly**, shown as "Direct client at 127.0.0.1:7396": the page in your
+  browser talks to the client on your own computer. This works without an
+  account, but only in a browser on that computer.
+- **Through your account**, shown as "F@H ID" followed by the machine's ID:
+  the client stays connected to Folding@home's servers, and the page reaches
+  it through them. This works from any browser where you are signed in, but
+  only for machines linked to your account, and only while both the client
+  and the browser can reach Folding@home's servers.
+
+A new client has a new identity and is not linked to your account yet, and
+so is a reinstalled one whose `/var/lib/fah-client` was deleted. The first
+time, Web Control must therefore reach it directly. When it does and you are
+signed in, Web Control links the machine to your account by itself and says
+"Auto-linking client".
+
+**1. Check that the client answers.**
+
+```bash
+timeout 10 fahctl state | head -3
+```
+
+If this prints the first lines of the client's state, the client is running
+and answering. If it prints an error or nothing, the client is the problem:
+see `systemctl status fah-client` and
+[Web Control does not show my machine](#web-control-does-not-show-my-machine).
+
+**2. Check whether the browser reaches the client.** Watch the client's log:
+
+```bash
+tail -f /var/log/fah-client/log.txt
+```
+
+Reload Web Control, then look at the new lines. A line with `REQ` and
+`GET /api/websocket` means the page reached the client. No new `REQ` line
+means the browser never sent anything: it blocked the page. Press Ctrl+C to
+stop watching.
+
+**3. Allow Web Control in your browser.** Browsers now ask before a web page
+may connect to programs on your own computer or to devices on your network.
+If you said no, or the browser blocks it without asking, allow it for
+`https://v8-5.foldingathome.org` only. Browsers rename and move these
+settings often, so the steps below stick to what each browser's own pages
+say; if your menus look different, follow the linked page.
+
+- **Firefox and Firefox-based browsers such as Zen.** Firefox has two
+  permissions. Web Control needs **Device apps and services** (apps and
+  services on your own computer). **Local network devices** (other devices
+  on your network) is not needed, because the client only listens on
+  127.0.0.1. Mozilla explains both, and where to change them, in
+  [Control personal device and local network permissions in Firefox](https://support.mozilla.org/kb/control-personal-device-local-network-permissions-firefox):
+  in Firefox's settings, under **Privacy & Security**, **Permissions**, open
+  the settings for **Device apps and services** and allow
+  `v8-5.foldingathome.org`. Zen uses Firefox's permissions, but its menus
+  can look different.
+- **Chrome and Chromium.** Google's help page
+  [Change site settings permissions](https://support.google.com/chrome/answer/114662?hl=en&co=GENIE.Platform%3DDesktop)
+  calls this permission **Local network access** ("find and connect to any
+  device on your local network or services on your local device"). To
+  change it for Web Control only: on the Web Control page, select **View
+  site information** to the left of the web address, then **Site
+  settings**. Google's developer guide
+  [Local Network Access](https://developer.chrome.com/docs/modern-web-guidance/guides/security/local-network-access)
+  describes newer versions with two settings instead, **Local network** and
+  **Loopback network**; Web Control needs **Loopback network**. Which names
+  you see depends on your Chrome version.
+- **Brave.** Web Control's own page says: "If you are using Brave browser,
+  please use "Shields Down" for this site." Brave's own permission for this
+  is called **localhost** ([Brave's announcement](https://brave.com/privacy-updates/27-localhost-permission/),
+  2023: `brave://settings/content/localhostAccess`), and Brave's developers
+  have said Brave is moving to Chrome's permission instead
+  ([brave-browser issue 49608](https://github.com/brave/brave-browser/issues/49608)).
+  Which one your version shows could not be checked here; look for both.
+
+Ad blockers can block the page too: see the next section.
+
+**4. Once the machine is linked.** After Web Control has linked the machine
+to your account, it also finds it through your account. You can then block
+the permission again if you prefer: the machine stays in the list, shown
+as "F@H ID …". That way needs the internet: while your computer or
+Folding@home's servers are offline, only the direct way works, and only
+with the permission allowed. The tray is not affected by any of this. It is
+a program on your computer, not a web page, and always connects to the
+client directly.
+
 ### Web Control does not show my machine
 
 - **Is the client running?** `systemctl status fah-client` should say
   "active (running)" (press `q` to leave).
-- **The browser may block it.** Web Control reaches the client at
-  `127.0.0.1` on your own computer. Some browsers ask first whether the page
-  may access devices on your local network: allow it (in the site settings,
-  if you said no before). Ad blockers can block it too; for example uBlock
-  Origin's filter list "Block Outsider Intrusion into LAN" does. Allow
-  `v8-5.foldingathome.org` in your blocker.
+- **The browser may block it.** See
+  [Web Control says "No folding machines found"](#web-control-says-no-folding-machines-found).
+  Ad blockers can block it too; for example uBlock Origin's filter list
+  "Block Outsider Intrusion into LAN" does. Allow `v8-5.foldingathome.org`
+  in your blocker.
 - **The address of Web Control.** Since client 8.5.6.1 the client only
   answers Web Control at an `https://` Folding@home address (such as
   https://v8-5.foldingathome.org/) or at its own port
@@ -624,12 +718,18 @@ Control keeps showing "Paused" for a paused unit while the client dumps it.
 
 ### Fold does nothing: no work unit, no error
 
-Hover over the tray icon. The most common cause is **"Waiting for GPU …,
-which the client cannot use"**: a GPU is ticked in Web Control, but the
-client could not use it when it started, for example because it started
-while the NVIDIA driver was not ready yet. Client 8.5.6 then asks for no
-work at all, not even for the CPU, and shows nothing, until it is
-restarted. Save the log (next section), then:
+Hover over the tray icon. On client 8.5.6, the most common cause is
+**"Waiting for GPU …, which the client cannot use"**: a GPU is ticked in Web
+Control, but the client could not use it when it started, for example
+because it started while the NVIDIA driver was not ready yet. Client 8.5.6
+then asks for no work at all, not even for the CPU, and shows nothing, until
+it is restarted.
+
+This package's client 8.5.6.1 (it reports 8.5.7) fixes this: it no longer
+waits for a GPU it cannot use, and folds on the CPU meanwhile. `fah-client
+--version` shows which one you have. The rest of this section is for 8.5.6,
+which the AUR's `foldingathome` still builds. On 8.5.6, save the log (next
+section), then:
 
 ```bash
 sudo systemctl restart fah-client
