@@ -1,0 +1,10 @@
+# Blank issues stay allowed: this form covers bugs only, so ideas and
+# questions need a place too.
+blank_issues_enabled: true
+contact_links:
+  - name: Folding Forum (Folding@home's support forum)
+    url: https://forum.foldingathome.org/
+    about: Problems with the Folding@home client itself, work units, points or your account, which also happen with Folding@home's own packages.
+  - name: Folding@home client issues (fah-client-bastet)
+    url: https://github.com/FoldingAtHome/fah-client-bastet/issues
+    about: Bugs in the Folding@home client's own code. Please search the existing issues first.

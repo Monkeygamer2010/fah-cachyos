@@ -11,18 +11,22 @@ Folding@home v8 client for **Arch Linux and CachyOS**, built from
 Folding@home's official source code, and adds a **KDE Plasma tray icon**. The
 icon shows what folding is doing, pauses it while a game needs the NVIDIA
 GPU, can fold on a schedule, and has a Settings menu. On laptops, the client stops on battery so the
-NVIDIA GPU can sleep.
+NVIDIA GPU can sleep. See [Works on](#works-on) for which systems it is
+for.
 
 If you run into a problem, especially with the tray icon, please
-[open an issue](https://github.com/Monkeygamer2010/fah-cachyos/issues).
+[report a bug](https://github.com/Monkeygamer2010/fah-cachyos/issues/new?template=bug_report.yml).
 
 ## Features
 
 - **Built from official source.** The client package (`fah-cachyos-client`)
-  builds Folding@home's `fah-client` 8.5.6 and its `cbang` library from the
-  official release commits, each checked against a checksum. No prebuilt
-  client binary is downloaded. It replaces the AUR `foldingathome` package,
-  which builds the same commits but currently fails against Arch's
+  builds Folding@home's `fah-client` and its `cbang` library from
+  Folding@home's own source, at pinned commits, each checked against a
+  checksum. No prebuilt client binary is downloaded. The current version,
+  8.5.6.1, is a snapshot of Folding@home's next version (8.5.7), for fixes
+  not released yet; see [client/README.md](client/README.md#8561-a-snapshot-of-upstream-master).
+  It replaces the AUR `foldingathome` package, which builds the 8.5.6
+  release and, at the time of writing, fails to build against Arch's
   OpenSSL 4.
 - **A KDE Plasma tray icon** (`fah-cachyos-tray`, written in Rust; it will
   be `fah-tray` in the AUR), which works with either client package:
@@ -48,6 +52,20 @@ If you run into a problem, especially with the tray icon, please
 - **Fast Web Control at boot.** The tray package makes the client wait for
   the network before it starts, so your machine shows up in Folding@home's
   Web Control right away instead of minutes later.
+
+## Works on
+
+| | |
+| --- | --- |
+| **Tested** | CachyOS with KDE Plasma, on a laptop with hybrid graphics (an NVIDIA GPU next to the built-in one). Everything else is untested. |
+| **Arch Linux and distros that use Arch's repositories** (CachyOS, EndeavourOS, Garuda) | Should work: both packages are built with `makepkg` from Arch's packages. |
+| **Manjaro** | Should work, untested. Its stable branch has every package both builds need, including `openssl-3` (the client needs OpenSSL 3, because cbang does not compile against OpenSSL 4); checked in December 2026. Manjaro's packages arrive later than Arch's, so a future version here may need one Manjaro does not have yet. |
+| **Fedora, Ubuntu, openSUSE and others** | Not packaged here. Folding@home publishes its own client packages (`.deb` and `.rpm`) on its [download page](https://foldingathome.org/download). The tray is not packaged for them, and building it by hand is not documented or supported. |
+| **systemd** | Required: the client runs as a systemd service, and the battery handling, **Start folding at boot**, the wait for the network at boot and running schedules while logged out all use systemd. |
+| **Desktop** | Made for KDE Plasma. Elsewhere the icon needs a system tray that supports StatusNotifierItem (on GNOME, the "AppIndicator and KStatusNotifierItem Support" extension), the tray pulls in KDE parts (`kdialog`, `qqc2-desktop-style`), and password prompts need a polkit agent. Whether notifications show buttons depends on the desktop; if they cannot, a small `kdialog` window asks instead. |
+| **GPU** | The client folds on NVIDIA GPUs, and on AMD and Intel GPUs that Folding@home supports (Web Control shows whether yours is); AMD and Intel are untested here. The tray's auto-pause for games needs an NVIDIA GPU (NVIDIA's NVML library) and turns itself off otherwise; everything else works. |
+| **Laptops** | Stopping the client on battery works when the laptop reports its charger as a "Mains" power supply, as most do. A laptop that reports only USB-C chargers is never seen as on battery, by the client's own "on battery" setting either. |
+| **Processor** | x86_64 only. |
 
 ## How it works
 

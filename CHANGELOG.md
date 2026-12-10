@@ -11,6 +11,14 @@ What changed in each version of the two packages, newest first.
 
 To update, see [Updating](docs/INSTALL.md#8-updating).
 
+## 2026-12-10: documentation, issue form
+
+- **Docs:** the README says which systems the packages are for
+  ([Works on](README.md#works-on)), and bugs are reported with a
+  [form](https://github.com/Monkeygamer2010/fah-cachyos/issues/new?template=bug_report.yml)
+  that asks for versions, the tray's tooltip and logs, and reminds you to
+  leave out your passkey and other private details. No package changes.
+
 ## 2026-12-10: documentation
 
 - **Docs:** [docs/INSTALL.md](docs/INSTALL.md#web-control-says-no-folding-machines-found)

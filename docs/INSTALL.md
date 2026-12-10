@@ -452,6 +452,14 @@ pacman leaves your data behind. Delete what you no longer want:
 | `~/.cache/fah-tray` | The list of causes for the schedule editor | `rm -rf ~/.cache/fah-tray` |
 | `~/.config/autostart/fah-tray.desktop` | Only there if you turned "Start the tray at login" off | `rm -f ~/.config/autostart/fah-tray.desktop` |
 
+If you have set the XDG variables, each of the tray's folders follows its
+own one, and only when it is an absolute path: `~/.config/fah-tray` is then
+`$XDG_CONFIG_HOME/fah-tray`, `~/.local/state/fah-tray` is
+`$XDG_STATE_HOME/fah-tray`, and `~/.cache/fah-tray` is
+`$XDG_CACHE_HOME/fah-tray`. With an absolute `$XDG_CONFIG_HOME`, the
+autostart file is `$XDG_CONFIG_HOME/autostart/fah-tray.desktop` instead;
+remove that one rather than the path in the table.
+
 Deleting `/var/lib/fah-client` also deletes the machine's identity: if you
 install again later, it shows up as a new machine. With `fah-cachyos-client`
 the `fah-client` system user is also left in place, which is usual on Arch
@@ -802,6 +810,6 @@ logs, work in progress and credits.
 - [tray/README.md](../tray/README.md): every tray feature, its debug log,
   battery handling, Web Control timing and known limits.
 - Still stuck?
-  [Open an issue](https://github.com/Monkeygamer2010/fah-cachyos/issues).
+  [Report a bug](https://github.com/Monkeygamer2010/fah-cachyos/issues/new?template=bug_report.yml).
   Please leave out your passkey, and anything else private, from logs and
   screenshots.
