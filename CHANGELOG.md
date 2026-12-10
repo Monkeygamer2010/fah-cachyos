@@ -38,6 +38,13 @@ To update, see [Updating](docs/INSTALL.md#8-updating).
   schedule never starts a stopped client.
 - New dependencies: `curl`, `qt6-declarative` (`qml6`, which shows the
   schedule editor) and `qqc2-desktop-style` (its Plasma look).
+- Fixed: building the package could fail in `check()` on a computer where
+  the tray was not installed yet (every first install, and AUR builds):
+  `turning_auto_pause_on_starts_the_gpu_monitor` asked the real systemd
+  about the schedule timer and got that answer instead of a GPU reading.
+  Every test now gets its App from one helper that replaces everything
+  reaching the real system (systemd, the schedule lock, notifications,
+  dialogs, the browser, the GPU, the battery marker).
 
 ## 2026-12-07: tray 0.3.0, client 8.5.6-5
 

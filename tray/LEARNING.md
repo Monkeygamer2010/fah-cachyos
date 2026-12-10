@@ -288,9 +288,11 @@ means the main loop has gone, so the thread ends. One `match` on the result
 covers all three cases. [Message
 passing](https://doc.rust-lang.org/book/ch16-02-message-passing.html)
 
-**Functions as arguments.** `monitor()` only calls `monitor_with(events,
-control, gpu_processes)`: the function that reads the GPU is passed in, as a
-value of type `fn() -> Result<...>`. The test passes a fake one instead.
+**Functions as arguments.** `monitor(events, control, read)` does not call
+`gpu_processes` itself: the function that reads the GPU is passed in as
+`read`, a value of type `fn() -> Result<...>`. The tray passes
+`gpu_processes`; the tests pass fake ones, so they never touch the real
+GPU.
 
 **Panics.** When Rust code hits a bug it cannot handle, it *panics*: the
 thread stops. Here that would end the GPU monitor for good, and a pause of
@@ -506,6 +508,15 @@ other's notifications.
 *function*. Normally it is `desktop::notify`; the tests store a function that
 does nothing, so running the tests does not pop up notifications.
 [Function pointers](https://doc.rust-lang.org/book/ch20-04-advanced-functions-and-closures.html#function-pointers)
+
+The same goes for every other field that reaches outside the program:
+systemd (`read_boot`, `change_boot`, `read_logged_out`,
+`switch_logged_out`, `run_service`), the schedule lock, the browser
+(`open_url`), the GPU (`read_gpu`) and the dialogs. The tests never call
+`App::new` themselves: they call `test_app`, which swaps *all* of them at
+once, so no test can forget one. (One did, once: on computers without
+the tray installed it failed now and then, whenever the real systemd's
+answer arrived before the event the test was waiting for.)
 
 **`std::mem::take`** moves a value out of a field and leaves an empty one
 behind. `resume` uses it to take the list of paused groups.

@@ -202,6 +202,16 @@ pub struct App {
     take_schedule_lock: fn() -> Option<ScheduleLock>,
     read_logged_out: fn(Sender<Event>),
     switch_logged_out: fn(bool, bool, Sender<Event>),
+    /// Reads which programs use the GPU, on the GPU monitor's thread
+    /// (gpu::gpu_processes); opens a file or web page (desktop::open_url);
+    /// starts or stops the client (desktop::systemctl). Swapped in tests.
+    ///
+    /// Every field here that reaches the real system (a program, systemd,
+    /// the GPU, a lock, a file outside `paths`) must also be swapped in
+    /// `tests::test_app`, the only way the tests make an App.
+    read_gpu: fn() -> Result<Vec<GpuProcess>, String>,
+    open_url: fn(&str),
+    run_service: fn(ServiceAction, Sender<Event>),
 }
 
 impl App {
@@ -245,7 +255,7 @@ impl App {
         let causes = causes::known(paths.cause_cache.as_deref());
         let (schedules, schedule_problem) = load_schedules(paths.schedule_file.as_deref(), &causes);
         let schedule_modified = paths.schedule_file.as_deref().and_then(schedule::modified);
-        let mut app = App {
+        let app = App {
             config,
             connected: false,
             state: ClientState::new(),
@@ -298,14 +308,16 @@ impl App {
             take_schedule_lock: ScheduleLock::take,
             read_logged_out: runner::read_logged_out,
             switch_logged_out: runner::switch_logged_out,
+            read_gpu: gpu::gpu_processes,
+            open_url: desktop::open_url,
+            run_service: desktop::systemctl,
         };
         if let Some(problem) = &app.schedule_problem {
             app.log
                 .write(&format!("the schedule file was not used: {problem}"));
         }
-        if app.config.auto_pause {
-            app.start_gpu_monitor();
-        }
+        // The GPU monitor starts with the first event (handle_at), not
+        // here, so that nothing runs before a test has swapped `read_gpu`.
         app
     }
 
@@ -315,7 +327,8 @@ impl App {
         if let GpuMonitor::NotStarted = self.gpu {
             let (control, control_receiver) = mpsc::channel::<bool>();
             let events = self.events.clone();
-            thread::spawn(move || gpu::monitor(events, control_receiver));
+            let read = self.read_gpu;
+            thread::spawn(move || gpu::monitor(events, control_receiver, read));
             self.gpu = GpuMonitor::Running(control);
             self.log.write("GPU monitor started");
         }
@@ -337,6 +350,11 @@ impl App {
 
     /// `handle` with the time passed in, so tests can pretend time passes.
     pub fn handle_at(&mut self, event: Event, now: Instant) -> Flow {
+        // With auto-pause on, the GPU monitor runs from the first event on
+        // (the main loop's first event comes within a second of starting).
+        if self.config.auto_pause {
+            self.start_gpu_monitor();
+        }
         self.now = now;
         let flow = match event {
             Event::ClientConnected | Event::ClientDisconnected => {
@@ -878,7 +896,7 @@ impl App {
                 .write(&format!("you chose {action:?} in the tray menu"));
         }
         match action {
-            MenuAction::WebControl => desktop::open_url(&self.web_url()),
+            MenuAction::WebControl => (self.open_url)(&self.web_url()),
             MenuAction::Fold => {
                 // Auto-pause notices on its own that folding resumed. Our
                 // pause (if any) is over: update_pause_file deletes the file.
@@ -911,9 +929,9 @@ impl App {
                 "fah-tray-folding",
             ),
             MenuAction::StartFolding => {
-                desktop::systemctl(ServiceAction::Start, self.events.clone())
+                (self.run_service)(ServiceAction::Start, self.events.clone())
             }
-            MenuAction::QuitAndStop => desktop::systemctl(ServiceAction::Stop, self.events.clone()),
+            MenuAction::QuitAndStop => (self.run_service)(ServiceAction::Stop, self.events.clone()),
             MenuAction::CloseTray => return Flow::Quit,
             MenuAction::Change(change) => self.change_setting(change),
             MenuAction::AskNumber(number) => {
@@ -924,13 +942,13 @@ impl App {
             MenuAction::AskReset => (self.ask)(Dialog::Reset, self.events.clone()),
             MenuAction::OpenSettingsFile => {
                 if let Some(path) = &self.paths.config_file {
-                    desktop::open_url(&path.display().to_string());
+                    (self.open_url)(&path.display().to_string());
                 }
             }
             MenuAction::OpenDebugLog => {
                 if let Some(dir) = &self.paths.state_dir {
                     self.log.write("opening the debug log");
-                    desktop::open_url(&dir.join("debug.log").display().to_string());
+                    (self.open_url)(&dir.join("debug.log").display().to_string());
                 }
             }
             action => self.on_schedule_menu(action),
@@ -1144,7 +1162,7 @@ impl App {
                     if !path.exists() && self.schedule_problem.is_none() {
                         self.save_schedules();
                     }
-                    desktop::open_url(&path.display().to_string());
+                    (self.open_url)(&path.display().to_string());
                 }
                 return;
             }
@@ -2083,21 +2101,63 @@ mod tests {
 
     /// Like `new_app`, keeping every file where `paths` says.
     fn new_app_with(config: Config, paths: Paths) -> (App, Receiver<Command>, Receiver<bool>) {
-        let (commands, command_receiver) = mpsc::channel();
-        let (events, _event_receiver) = mpsc::channel();
         let (gpu_control, gpu_control_receiver) = mpsc::channel();
-        let gpu = GpuMonitor::Running(gpu_control);
+        let (app, commands, _events) = test_app(config, GpuMonitor::Running(gpu_control), paths);
+        (app, commands, gpu_control_receiver)
+    }
+
+    /// The only way the tests make an App (never `App::new` directly).
+    /// Everything that would reach the real system is swapped for a stub:
+    /// notifications, dialogs, the schedule editor and its questions,
+    /// systemd (starting at boot, running schedules when logged out,
+    /// starting and stopping the client), the schedule lock, the browser,
+    /// the battery marker in /run and the GPU. `paths` says where files go:
+    /// `Paths::default()` keeps none, `paths_in` keeps them in a test
+    /// directory. Returns the App, what it sends to the client, and the
+    /// events its threads send back.
+    ///
+    /// A test that hands an App the real thing again, or builds one any
+    /// other way, depends on the machine it runs on. A test that missed
+    /// one stub once failed in package builds on computers without the
+    /// tray installed, whenever the real systemd's answer ("the timer is
+    /// not installed") arrived before the GPU reading it waited for.
+    fn test_app(
+        config: Config,
+        gpu: GpuMonitor,
+        paths: Paths,
+    ) -> (App, Receiver<Command>, Receiver<Event>) {
+        let (commands, command_receiver) = mpsc::channel();
+        let (events, event_receiver) = mpsc::channel();
         let mut app = App::new(config, commands, events, gpu, paths);
         app.notify = no_notification;
         app.ask = no_dialog;
         app.read_boot = record_boot_read;
         app.change_boot = record_boot_change;
-        // Never the real schedule lock or systemd.
+        app.open_editor = record_editor;
+        app.ask_missed = record_question;
+        app.confirm = record_confirm;
         app.take_schedule_lock = ScheduleLock::for_tests;
         app.read_logged_out = no_logged_out_read;
         app.switch_logged_out = record_logged_out_switch;
-        (app, command_receiver, gpu_control_receiver)
+        app.read_gpu = no_gpu_in_use;
+        app.open_url = no_browser;
+        app.run_service = no_systemctl;
+        // An empty path never exists: never "stopped on battery", whatever
+        // the machine running the tests is doing.
+        app.battery_marker = PathBuf::new();
+        (app, command_receiver, event_receiver)
     }
+
+    /// Instead of reading the GPU: nothing uses it.
+    fn no_gpu_in_use() -> Result<Vec<GpuProcess>, String> {
+        Ok(Vec::new())
+    }
+
+    /// Instead of xdg-open.
+    fn no_browser(_url: &str) {}
+
+    /// Instead of systemctl start/stop fah-client.
+    fn no_systemctl(_action: ServiceAction, _events: Sender<Event>) {}
 
     /// Connects the App to a client whose whole state is `state`.
     fn connect(app: &mut App, state: serde_json::Value) {
@@ -2402,11 +2462,8 @@ mod tests {
 
     #[test]
     fn no_nvidia_gpu_switches_auto_pause_off() {
-        let (commands, _command_receiver) = mpsc::channel();
-        let (events, _event_receiver) = mpsc::channel();
-        let gpu = GpuMonitor::NoNvidiaGpu;
-        let mut app = App::new(Config::default(), commands, events, gpu, Paths::default());
-        app.read_boot = record_boot_read;
+        let (mut app, _commands, _events) =
+            test_app(Config::default(), GpuMonitor::NoNvidiaGpu, Paths::default());
         app.handle(Event::ClientConnected);
         let recording: serde_json::Value = serde_json::from_str(RECORDING).unwrap();
         app.handle(Event::ClientMessage(recording["initial"].clone()));
@@ -2421,11 +2478,8 @@ mod tests {
             auto_pause: false,
             ..Config::default()
         };
-        let (commands, _command_receiver) = mpsc::channel();
-        let (events, _event_receiver) = mpsc::channel();
-        let gpu = GpuMonitor::NoNvidiaGpu;
-        let mut app = App::new(config, commands, events, gpu, Paths::default());
-        app.read_boot = record_boot_read;
+        let (mut app, _commands, _events) =
+            test_app(config, GpuMonitor::NoNvidiaGpu, Paths::default());
         app.handle(Event::ClientConnected);
         app.handle(Event::ClientMessage(recording["initial"].clone()));
         assert_eq!(app.view().lines, vec!["Paused"]);
@@ -3008,17 +3062,8 @@ mod tests {
             auto_pause: false,
             ..quick_config()
         };
-        let (commands, _command_receiver) = mpsc::channel();
-        let (events, event_receiver) = mpsc::channel();
-        let mut app = App::new(
-            config,
-            commands,
-            events,
-            GpuMonitor::NotStarted,
-            Paths::default(),
-        );
-        app.read_boot = record_boot_read;
-        app.notify = no_notification;
+        let (mut app, _commands, events) =
+            test_app(config, GpuMonitor::NotStarted, Paths::default());
         let recording: serde_json::Value = serde_json::from_str(RECORDING).unwrap();
         connect(&mut app, recording["initial"].clone());
         for message in recording["steps"][0]["received"].as_array().unwrap() {
@@ -3029,10 +3074,17 @@ mod tests {
 
         app.handle(setting(Change::Switch(Switch::AutoPause, true)));
         assert!(matches!(app.gpu, GpuMonitor::Running(_)));
-        // The real monitor now reads the GPU (on a machine without an NVIDIA
-        // GPU the reading is an error, but a reading all the same).
-        let reading = event_receiver.recv_timeout(Duration::from_secs(5));
-        assert!(matches!(reading, Ok(Event::Gpu(_))), "{reading:?}");
+        // The monitor thread now reads the GPU (with test_app's stand-in
+        // reader). Other events may come first: skip them, for up to 5 s.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let reading = loop {
+            match events.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                Ok(Event::Gpu(reading)) => break Some(reading),
+                Ok(_) => continue,
+                Err(_) => break None,
+            }
+        };
+        assert_eq!(reading, Some(Ok(Vec::new())));
     }
 
     #[test]
@@ -3146,12 +3198,8 @@ mod tests {
 
     #[test]
     fn the_settings_menu_works_without_a_client_or_a_gpu() {
-        let (commands, _command_receiver) = mpsc::channel();
-        let (events, _event_receiver) = mpsc::channel();
-        let gpu = GpuMonitor::NoNvidiaGpu;
-        let mut app = App::new(Config::default(), commands, events, gpu, Paths::default());
-        app.read_boot = record_boot_read;
-        app.notify = no_notification;
+        let (mut app, _commands, _events) =
+            test_app(Config::default(), GpuMonitor::NoNvidiaGpu, Paths::default());
         app.handle(Event::ClientDisconnected);
         let settings = app.view().settings;
         assert_eq!(settings.config, Config::default());
@@ -3277,9 +3325,6 @@ mod tests {
         app.test_time = Some(at);
         app.clock = Clock::twelve_hour();
         app.notify = record_notification;
-        app.ask_missed = record_question;
-        app.open_editor = record_editor;
-        app.confirm = record_confirm;
         let mut state: serde_json::Value = serde_json::from_str(RECORDING).unwrap();
         state["initial"]["groups"][""]["config"]["paused"] = json!(paused);
         connect(&mut app, state["initial"].clone());
