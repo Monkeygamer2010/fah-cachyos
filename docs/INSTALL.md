@@ -452,9 +452,10 @@ pacman leaves your data behind. Delete what you no longer want:
 | `~/.cache/fah-tray` | The list of causes for the schedule editor | `rm -rf ~/.cache/fah-tray` |
 | `~/.config/autostart/fah-tray.desktop` | Only there if you turned "Start the tray at login" off | `rm -f ~/.config/autostart/fah-tray.desktop` |
 
-If you have set `$XDG_CONFIG_HOME`, `$XDG_STATE_HOME` or `$XDG_CACHE_HOME`,
+If you have set an absolute `$XDG_CONFIG_HOME`, `$XDG_STATE_HOME` or `$XDG_CACHE_HOME`,
 the tray's folders are under those instead of `~/.config`, `~/.local/state`
-and `~/.cache`.
+and `~/.cache`. The autostart file is then `$XDG_CONFIG_HOME/autostart/fah-tray.desktop`.
+Remove that file instead of the `~/.config/autostart/fah-tray.desktop` path in the table.
 
 Deleting `/var/lib/fah-client` also deletes the machine's identity: if you
 install again later, it shows up as a new machine. With `fah-cachyos-client`
