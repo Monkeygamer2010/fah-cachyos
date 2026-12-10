@@ -42,6 +42,21 @@ Hover over the icon for the tooltip:
   follow auto-pause's Fold (see [Resuming](#auto-pause))
 - "Auto-pause turned off: folding again" for a minute after you turn
   auto-pause off in the Settings menu while it holds a pause
+- what the client waits for without showing it in Web Control, read from
+  the client's own state (`waits.rs` says which part of the client each
+  line comes from; see also
+  [Troubleshooting](../docs/INSTALL.md#fold-does-nothing-no-work-unit-no-error)):
+  - "Waiting for GPU …, which the client cannot use: no new work until the
+    client restarts or the GPU is unticked in Web Control": client 8.5.6
+    asks for no work at all while a ticked GPU is not usable
+  - "Work unit 3 is being dumped, but its folding core has not stopped
+    yet": the dump waits for the folding program to exit
+  - "Work unit 5: sending the dump report failed 6 times; next try in
+    45 s", and the same for asking for work, downloads and results
+  - "3 work units failed: waiting 4 min before asking for new work"
+  - "Finish is set and no work is left: choose Fold to get new work"
+  - "The client stopped after too many failed work units; choose Fold to
+    try again"
 - progress of each work unit ("CPU work unit: 42.4%")
 - points per day, when the client reports them
 - "Stopped on battery" while the battery check has stopped the client

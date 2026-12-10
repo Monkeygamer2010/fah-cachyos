@@ -1806,6 +1806,8 @@ impl App {
         if self.resume_failed {
             lines.push("Auto-pause could not restart folding: choose Fold".to_string());
         }
+        // What the client waits for without saying so (waits.rs).
+        lines.extend(summary.waits.iter().cloned());
         for unit in &summary.units {
             lines.push(format!("{} work unit: {:.1}%", unit.kind, unit.percent));
         }
@@ -2436,6 +2438,28 @@ mod tests {
         assert_eq!(states, vec![FoldState::Pause, FoldState::Fold]);
         // Until the client reports folding again, nothing needs the GPU.
         assert_eq!(control.try_iter().collect::<Vec<_>>(), vec![false]);
+    }
+
+    #[test]
+    fn the_tooltip_says_what_the_client_waits_for() {
+        // A real client 8.5.6 that was told to fold while a GPU it cannot
+        // use is ticked: it shows no unit, no error, and gets no work.
+        let all: serde_json::Value =
+            serde_json::from_str(include_str!("testdata/fah-client-8.5.6-waits.json")).unwrap();
+        let (mut app, _commands, _control) = new_app(Config::default(), None);
+        connect(
+            &mut app,
+            all["moments"]["waiting_for_gpu_after_fold"]["state"].clone(),
+        );
+        assert_eq!(
+            app.view().lines,
+            vec![
+                "Waiting for work".to_string(),
+                "Waiting for GPU gpu:01:00.0, which the client cannot use: no new work \
+                 until the client restarts or the GPU is unticked in Web Control"
+                    .to_string(),
+            ]
+        );
     }
 
     #[test]

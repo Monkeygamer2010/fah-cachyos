@@ -1030,6 +1030,7 @@ mod tests {
             version: String::new(),
             web_url: String::new(),
             cause: "any".to_string(),
+            waits: Vec::new(),
         };
         assert_eq!(Doing::of(&summary(&[(true, false)])), Doing::Paused);
         assert_eq!(Doing::of(&summary(&[(false, false)])), Doing::Folding);

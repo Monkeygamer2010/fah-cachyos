@@ -574,6 +574,103 @@ sudo pacman -S --needed qt6-declarative qqc2-desktop-style
   journalctl --user -u fah-tray-schedule
   ```
 
+### A work unit does not go away when I dump it
+
+Hover over the tray icon first: it says what the client waits for. Web
+Control keeps showing "Paused" for a paused unit while the client dumps it.
+
+- **"…its folding core has not stopped yet"**: the client sends the dump
+  only once the folding program has exited. It asks it to stop, and kills
+  it a minute later. A program stuck in the GPU driver (this can happen
+  after the laptop wakes from sleep) may not even die then. Save the log
+  (see the next section), then restart the client:
+
+  ```bash
+  sudo systemctl restart fah-client
+  ```
+
+  If the unit is still there, reboot. After a restart the client sends the
+  dump at once.
+- **"…sending the dump report failed …; next try in …"**: the work server
+  could not be reached, for example because Wi-Fi was not back yet after
+  waking up. The client keeps trying, waiting longer each time (up to about
+  8 minutes between tries, for about 6 hours). Nothing is lost by waiting.
+  Once the network works, restarting the client sends it at once.
+
+### Fold does nothing: no work unit, no error
+
+Hover over the tray icon. The most common cause is **"Waiting for GPU …,
+which the client cannot use"**: a GPU is ticked in Web Control, but the
+client could not use it when it started, for example because it started
+while the NVIDIA driver was not ready yet. Client 8.5.6 then asks for no
+work at all, not even for the CPU, and shows nothing, until it is
+restarted. Save the log (next section), then:
+
+```bash
+sudo systemctl restart fah-client
+```
+
+If the GPU is still not usable, see [The GPU is not detected](#the-gpu-is-not-detected),
+or untick it in Web Control so the CPU folds meanwhile. Other waits the
+tooltip names:
+
+- **"N work units failed: waiting … before asking for new work"**: the
+  client waits up to 17 minutes after failed units. Pause, then Fold, ends
+  the wait.
+- **"Asking for a work unit failed N times"**: usually no network; the
+  client keeps trying.
+- **"Finish is set and no work is left"**: choose Fold.
+
+### Saving the client's log
+
+The client writes `/var/log/fah-client/log.txt`. Each start, and each new
+day, moves the old one aside in the same folder, and the last 90 are kept.
+pacman keeps them when the package is removed, but deleting that folder,
+or reinstalling the system, loses them. Copy them before you do, and
+before asking for help:
+
+```bash
+mkdir -p ~/fah-logs
+```
+
+```bash
+sudo cp -r /var/log/fah-client/. ~/fah-logs/
+```
+
+```bash
+sudo chown -R "$USER": ~/fah-logs
+```
+
+When the client started and stopped (also by the battery handling or a
+schedule) is in systemd's journal:
+
+```bash
+journalctl -u fah-client --since "3 days ago" > ~/fah-logs/journal.txt
+```
+
+Before you share them, check that no passkey is in them. The client
+writes it as `*****`, so this should show only stars:
+
+```bash
+grep -ri passkey ~/fah-logs
+```
+
+The logs also hold your Folding@home user name and team, and the
+computer's name.
+
+**On Windows** the log is `%APPDATA%\FAHClient\log.txt`, older ones are in
+`%APPDATA%\FAHClient\logs` (or in the data folder you chose when
+installing). In PowerShell:
+
+```powershell
+New-Item -ItemType Directory -Force "$HOME\Desktop\fah-logs"
+Copy-Item "$env:APPDATA\FAHClient\log.txt", "$env:APPDATA\FAHClient\logs" "$HOME\Desktop\fah-logs" -Recurse
+Get-ChildItem "$HOME\Desktop\fah-logs" -Recurse -File | Select-String passkey
+```
+
+When uninstalling on Windows, leave **Data** unticked: it deletes the
+logs, work in progress and credits.
+
 ### More help
 
 - [client/README.md](../client/README.md): how the client package works.
