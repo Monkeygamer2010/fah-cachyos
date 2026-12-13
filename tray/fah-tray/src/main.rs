@@ -23,6 +23,7 @@ mod debuglog;
 mod desktop;
 mod editor;
 mod event;
+mod fans;
 mod gpu;
 mod localtime;
 mod pause_file;
