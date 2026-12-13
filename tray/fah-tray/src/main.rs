@@ -68,6 +68,11 @@ fn main() {
         return;
     };
 
+    // Quit cleanly on SIGTERM (logout, shutdown), SIGINT and SIGHUP, so the
+    // fans are put back: block them here, before any thread starts (every
+    // thread inherits that), and let one thread wait for them below.
+    let quit_signals = block_quit_signals();
+
     let paths = Paths::for_this_user();
     let (config, config_problem) = config::load(paths.config_file.as_deref());
 
@@ -81,6 +86,10 @@ fn main() {
     // The WebSocket thread. `move` hands the sender and receiver over to it.
     let sender = event_sender.clone();
     thread::spawn(move || client::run(sender, command_receiver));
+
+    // The thread that turns a quit signal into "Close tray".
+    let sender = event_sender.clone();
+    thread::spawn(move || wait_for_quit_signal(quit_signals, sender));
 
     // The GPU monitor thread is started by the main loop (App::new, or when
     // auto-pause is turned on in the Settings menu), and only if there is an
@@ -127,6 +136,34 @@ fn main() {
     app.finish();
 
     handle.shutdown().wait();
+}
+
+/// Blocks SIGTERM, SIGINT and SIGHUP in this thread and every thread
+/// started from it; `wait_for_quit_signal` then receives them. Programs the
+/// tray starts get the usual signals back (Rust resets the signal mask of
+/// a new process).
+fn block_quit_signals() -> libc::sigset_t {
+    // SAFETY: plain calls on a signal set owned here; pthread_sigmask only
+    // changes this thread's mask, and no other thread runs yet.
+    unsafe {
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+            libc::sigaddset(&mut set, signal);
+        }
+        libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+        set
+    }
+}
+
+/// Waits for a quit signal, then asks the main loop to close the tray (which
+/// puts the fans back first).
+fn wait_for_quit_signal(set: libc::sigset_t, events: mpsc::Sender<Event>) {
+    let mut signal = 0;
+    // SAFETY: sigwait only reads the set and writes the signal number.
+    if unsafe { libc::sigwait(&set, &mut signal) } == 0 {
+        let _ = events.send(Event::Menu(event::MenuAction::CloseTray));
+    }
 }
 
 /// Makes sure only one fah-tray runs per user (autostart plus a click on

@@ -14,6 +14,8 @@ use crate::debuglog::DebugLog;
 use crate::desktop::{self, Dialog};
 use crate::editor::{self, Request, Target};
 use crate::event::{Event, MenuAction, Preset, ServiceAction};
+use crate::fans::plan::WindowNow;
+use crate::fans::worker::{self, FanInput, FanLine, FanReport, FanSettings, Places, ToFans};
 use crate::gpu::{self, GpuProcess};
 use crate::localtime::{self, Clock, LocalZone, Utc, Weekday, Zone};
 use crate::pause_file::{self, SavedGroup, SavedPause, SavedUnit};
@@ -58,6 +60,25 @@ const BOOT_CHECK_INTERVAL: Duration = Duration::from_secs(60);
 /// at most this often when only the time of the last check changed. (It is
 /// saved at once when anything else changed, and when the tray quits.)
 const MEMORY_SAVE_INTERVAL: Duration = Duration::from_secs(60);
+
+/// How long to wait, when the tray quits, for the fan thread to put the
+/// fans back.
+const FAN_QUIT_WAIT: Duration = Duration::from_secs(15);
+
+/// Starts the fan thread (fans/worker.rs) and returns its channel.
+pub fn start_fans(
+    places: Places,
+    settings: FanSettings,
+    events: Sender<Event>,
+) -> Option<Sender<ToFans>> {
+    let (sender, receiver) = mpsc::channel();
+    let worker = worker::Worker::new(places, settings, crate::fans::open, true);
+    thread::Builder::new()
+        .name("fans".to_string())
+        .spawn(move || worker::run(worker, receiver, events))
+        .ok()?;
+    Some(sender)
+}
 
 /// The GPU monitor thread (gpu.rs), as the main loop sees it.
 pub enum GpuMonitor {
@@ -146,6 +167,19 @@ pub struct App {
     boot_checked_at: Option<Instant>,
     /// What the fan settings show (from the fan thread).
     fan_view: FanView,
+    /// What the tooltip says about the fans.
+    fan_line: FanLine,
+    /// The fan thread's channel, once started (with the first event).
+    fans: Option<Sender<ToFans>>,
+    fans_started: bool,
+    /// What was last sent to it, and when.
+    fan_input_sent: Option<(FanInput, Instant)>,
+    /// Asked once whether to measure the fan speeds.
+    asked_to_measure: bool,
+    /// Starts the fan thread (start_fans); swapped in tests, with how long
+    /// to wait for it when quitting.
+    start_fans: fn(Places, FanSettings, Sender<Event>) -> Option<Sender<ToFans>>,
+    fan_quit_wait: Duration,
     /// A short note for the tooltip and when it was made, e.g. "Auto-pause
     /// turned off: folding again". Shown for NOTE_TIME.
     note: Option<(String, Instant)>,
@@ -288,6 +322,13 @@ impl App {
             boot_start: BootStart::Unknown,
             boot_checked_at: None,
             fan_view: FanView::default(),
+            fan_line: FanLine::Nothing,
+            fans: None,
+            fans_started: false,
+            fan_input_sent: None,
+            asked_to_measure: false,
+            start_fans,
+            fan_quit_wait: FAN_QUIT_WAIT,
             note: None,
             commands,
             events,
@@ -364,6 +405,16 @@ impl App {
         if self.config.auto_pause {
             self.start_gpu_monitor();
         }
+        // The fan thread too, from the first event on.
+        if !self.fans_started {
+            self.fans_started = true;
+            let setup = crate::fans::Setup::real(
+                self.paths.coolercontrol_token.clone(),
+                self.config.fan_settings().custom,
+            );
+            let places = Places::real(self.paths.state_dir.clone(), setup);
+            self.fans = (self.start_fans)(places, self.config.fan_settings(), self.events.clone());
+        }
         self.now = now;
         let flow = match event {
             Event::ClientConnected | Event::ClientDisconnected => {
@@ -422,6 +473,10 @@ impl App {
                 self.logged_out_switched(switched);
                 Flow::Continue
             }
+            Event::Fans(report) => {
+                self.on_fan_report(report);
+                Flow::Continue
+            }
             Event::MissedAnswer { at, choice } => {
                 self.log.write(&format!(
                     "answer about the missed schedule: {}",
@@ -456,12 +511,20 @@ impl App {
         self.write_auto_pause_notes();
         self.check_boot_start_now_and_then();
         self.check_schedules();
+        self.feed_fans();
         flow
     }
 
-    /// Call when the main loop ends: saves what the schedules remember.
+    /// Call when the main loop ends: saves what the schedules remember and
+    /// lets the fan thread put the fans back.
     pub fn finish(&mut self) {
         self.save_memory(true);
+        if let Some(fans) = self.fans.take() {
+            let (done, wait) = mpsc::channel();
+            if fans.send(ToFans::Quit(done)).is_ok() {
+                let _ = wait.recv_timeout(self.fan_quit_wait);
+            }
+        }
     }
 
     /// Asks systemd whether the client starts at boot (and whether schedules
@@ -998,9 +1061,71 @@ impl App {
 
     /// "Measure now" (after the warning) and "Stop measuring".
     fn on_fan_menu(&mut self, action: MenuAction) {
-        self.log.write(&format!(
-            "fan action {action:?}: fan control is not running yet"
-        ));
+        let message = match action {
+            MenuAction::MeasureFans => ToFans::Measure,
+            _ => ToFans::StopMeasuring,
+        };
+        self.log.write(&format!("fans: {action:?}"));
+        if let Some(fans) = &self.fans {
+            let _ = fans.send(message);
+        }
+    }
+
+    /// Tells the fan thread what the client does and which window is open,
+    /// once a second (or at once when that changed).
+    fn feed_fans(&mut self) {
+        let Some(fans) = &self.fans else { return };
+        let window = if self.schedule_problem.is_some() {
+            None
+        } else {
+            let (zone, now) = self.schedule_time();
+            timetable::wanted_at(&self.schedules, &*zone, now).map(|folding| WindowNow {
+                fans: folding.fans,
+                until: folding.until,
+                schedule: folding.fans_schedule,
+            })
+        };
+        let input = FanInput {
+            doing: self.client_now().map(|client| client.doing),
+            window,
+            active: self.schedule_lock.is_some(),
+        };
+        let due = match &self.fan_input_sent {
+            Some((sent, at)) => {
+                *sent != input || self.now.duration_since(*at) >= Duration::from_secs(1)
+            }
+            None => true,
+        };
+        if due {
+            let _ = fans.send(ToFans::Input(input.clone()));
+            self.fan_input_sent = Some((input, self.now));
+        }
+    }
+
+    /// What the fan thread reported.
+    fn on_fan_report(&mut self, report: FanReport) {
+        for line in &report.log {
+            self.log.write(&format!("fans: {line}"));
+        }
+        if let Some(notice) = &report.notice {
+            (self.notify)(&notice.title, &notice.body, "fah-tray-error");
+        }
+        if report.ask_measure && !self.asked_to_measure {
+            self.asked_to_measure = true;
+            (self.confirm)(
+                format!(
+                    "The fans should go to a speed in RPM, but this laptop's fan speeds were \
+                     not measured yet, so the tray does not know which level gives which \
+                     speed.\n\n{}",
+                    MEASURE_WARNING.trim_start_matches("Measure the fan speeds now?\n\n")
+                ),
+                "Measure",
+                MenuAction::MeasureFans,
+                self.events.clone(),
+            );
+        }
+        self.fan_view = report.view;
+        self.fan_line = report.line;
     }
 
     // --- Settings ---------------------------------------------------------
@@ -1113,6 +1238,11 @@ impl App {
         if old.debug != self.config.debug {
             self.log = DebugLog::new(self.paths.state_dir.clone(), self.config.debug);
             self.log.write("debug log turned on");
+        }
+        if old.fan_settings() != self.config.fan_settings()
+            && let Some(fans) = &self.fans
+        {
+            let _ = fans.send(ToFans::Settings(self.config.fan_settings()));
         }
     }
 
@@ -1814,6 +1944,12 @@ impl App {
         let mut view = self.client_view();
         let (schedule_line, next) = self.describe_schedules();
         view.lines.extend(schedule_line);
+        let clock = &self.clock;
+        let time = |moment: i64| {
+            let (_, minute) = localtime::local_day_and_minute(&LocalZone::now(), moment);
+            clock.show(minute)
+        };
+        view.lines.extend(self.fan_line.text(&time));
         if let Some((note, at)) = &self.note
             && self.now.duration_since(*at) < NOTE_TIME
         {
@@ -2223,10 +2359,40 @@ mod tests {
         app.read_gpu = no_gpu_in_use;
         app.open_url = no_browser;
         app.run_service = no_systemctl;
+        app.start_fans = record_fans_start;
+        app.fan_quit_wait = Duration::ZERO;
         // An empty path never exists: never "stopped on battery", whatever
         // the machine running the tests is doing.
         app.battery_marker = PathBuf::new();
         (app, command_receiver, event_receiver)
+    }
+
+    thread_local! {
+        /// What the App sent to the fan thread (which tests never start).
+        static FAN_MESSAGES: std::cell::RefCell<Option<Receiver<ToFans>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// Instead of starting the fan thread: keeps what would reach it.
+    fn record_fans_start(
+        _places: Places,
+        _settings: FanSettings,
+        _events: Sender<Event>,
+    ) -> Option<Sender<ToFans>> {
+        let (sender, receiver) = mpsc::channel();
+        FAN_MESSAGES.with(|messages| *messages.borrow_mut() = Some(receiver));
+        Some(sender)
+    }
+
+    /// The messages sent to the fan thread since the last call.
+    fn fan_messages() -> Vec<ToFans> {
+        FAN_MESSAGES.with(|messages| {
+            messages
+                .borrow()
+                .as_ref()
+                .map(|receiver| receiver.try_iter().collect())
+                .unwrap_or_default()
+        })
     }
 
     /// Instead of reading the GPU: nothing uses it.
@@ -3978,6 +4144,144 @@ mod tests {
             now: LoggedOut::Off,
         }));
         assert_eq!(shown(), ["Run schedules when logged out: not changed"]);
+    }
+
+    // --- Fans ----------------------------------------------------------------
+
+    /// The inputs sent to the fan thread since the last call.
+    fn fan_inputs() -> Vec<FanInput> {
+        fan_messages()
+            .into_iter()
+            .filter_map(|message| match message {
+                ToFans::Input(input) => Some(input),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_fan_thread_hears_what_the_client_does_and_which_window_is_open() {
+        use crate::fans::{Goal, ScheduleFans};
+        let dir = TempDir::new("fan-input");
+        let mut work = repeating("Work", &Weekday::ALL, &[window("08:00", "17:00")]);
+        work.fans = ScheduleFans::Goal(Goal::Max);
+        let schedules = Schedules {
+            list: vec![work],
+            ..Schedules::default()
+        };
+        let (mut app, _commands) = scheduled_app(&dir, &schedules, monday(9, 0), FOLDING);
+        tick_at(&mut app, monday(9, 0) + 1);
+        let input = fan_inputs().pop().expect("an input");
+        assert_eq!(input.doing, Some(Doing::Folding));
+        assert!(input.active, "the tray acts on schedules");
+        let window = input.window.expect("the window");
+        assert_eq!(window.fans, ScheduleFans::Goal(Goal::Max));
+        assert_eq!(window.until, Some(monday(17, 0)));
+        assert_eq!(window.schedule, "Work");
+
+        // After the window: none, and the client still reported.
+        tick_at(&mut app, monday(17, 30));
+        let input = fan_inputs().pop().expect("an input");
+        assert_eq!(input.window, None);
+        assert_eq!(input.doing, Some(Doing::Folding));
+    }
+
+    #[test]
+    fn fan_settings_and_measuring_reach_the_fan_thread() {
+        use crate::fans::Goal;
+        let dir = TempDir::new("fan-settings");
+        let (mut app, _commands) =
+            scheduled_app(&dir, &Schedules::default(), monday(9, 0), FOLDING);
+        fan_messages();
+        app.handle(Event::Menu(MenuAction::Change(Change::Fans(Some(
+            Goal::Rpm(5000),
+        )))));
+        let settings: Vec<FanSettings> = fan_messages()
+            .into_iter()
+            .filter_map(|message| match message {
+                ToFans::Settings(settings) => Some(settings),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(settings.len(), 1);
+        assert_eq!(settings[0].general, Some(Goal::Rpm(5000)));
+        // Saved in the settings file.
+        let (saved, _) = config::load(paths_in(&dir).config_file.as_deref());
+        assert_eq!(saved.fans_while_folding, Some(Goal::Rpm(5000)));
+
+        // Measuring asks first.
+        app.handle(Event::Menu(MenuAction::AskMeasureFans));
+        let confirms = CONFIRMS.with(|list| list.take());
+        assert_eq!(confirms.len(), 1);
+        assert!(confirms[0].0.contains("two or three minutes"));
+        assert_eq!(confirms[0].1, MenuAction::MeasureFans);
+        app.handle(Event::Menu(MenuAction::MeasureFans));
+        app.handle(Event::Menu(MenuAction::StopMeasuringFans));
+        let kinds: Vec<&str> = fan_messages()
+            .iter()
+            .filter_map(|message| match message {
+                ToFans::Measure => Some("measure"),
+                ToFans::StopMeasuring => Some("stop"),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(kinds, ["measure", "stop"]);
+    }
+
+    #[test]
+    fn what_the_fan_thread_reports_is_shown() {
+        use crate::fans::Goal;
+        use crate::fans::plan::Notice;
+        let dir = TempDir::new("fan-report");
+        let (mut app, _commands) =
+            scheduled_app(&dir, &Schedules::default(), monday(9, 0), FOLDING);
+        shown();
+        let report = FanReport {
+            view: FanView {
+                app: Some("DAMX".to_string()),
+                ..FanView::default()
+            },
+            line: FanLine::Up {
+                goal: Goal::Max,
+                app: "DAMX".to_string(),
+                until: None,
+            },
+            notice: Some(Notice {
+                title: "Fans not put back".to_string(),
+                body: "…".to_string(),
+            }),
+            ask_measure: true,
+            log: Vec::new(),
+        };
+        app.handle(Event::Fans(report.clone()));
+        let view = app.view();
+        assert!(
+            view.lines
+                .contains(&"Fans: Max (DAMX) while folding".to_string()),
+            "{:?}",
+            view.lines
+        );
+        assert_eq!(view.settings.fans.app.as_deref(), Some("DAMX"));
+        assert_eq!(shown(), ["Fans not put back"]);
+        // Asked once whether to measure, not every time.
+        app.handle(Event::Fans(report));
+        let confirms = CONFIRMS.with(|list| list.take());
+        assert_eq!(confirms.len(), 1);
+        assert!(confirms[0].0.contains("not measured yet"));
+    }
+
+    #[test]
+    fn quitting_lets_the_fan_thread_put_the_fans_back() {
+        let dir = TempDir::new("fan-quit");
+        let (mut app, _commands) =
+            scheduled_app(&dir, &Schedules::default(), monday(9, 0), FOLDING);
+        fan_messages();
+        app.finish();
+        assert!(
+            fan_messages()
+                .iter()
+                .any(|message| matches!(message, ToFans::Quit(_)))
+        );
     }
 
     #[test]

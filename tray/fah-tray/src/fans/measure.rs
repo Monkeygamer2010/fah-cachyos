@@ -55,6 +55,8 @@ pub struct Measuring<'a> {
     /// "damx", stored with the table.
     pub app: &'a str,
     pub sensors: &'a [Sensor],
+    /// How many fans the app sets (each step sets them all to the level).
+    pub app_fans: usize,
     /// The highest custom level: 99 for DAMX (100 for both fans would be
     /// its Max mode), 100 for the others.
     pub top_level: u8,
@@ -80,13 +82,7 @@ pub fn measure(probe: &mut dyn Probe, measuring: &Measuring) -> Result<Table, St
 
     for level in levels {
         done += 1;
-        let speeds = step(
-            probe,
-            &Setting::Levels(vec![level; count]),
-            count,
-            done,
-            total,
-        )?;
+        let speeds = step(probe, &levels_of(measuring, level), count, done, total)?;
         for (fan, rpm) in speeds.into_iter().enumerate() {
             points[fan].push((level, rpm));
         }
@@ -99,13 +95,7 @@ pub fn measure(probe: &mut dyn Probe, measuring: &Measuring) -> Result<Table, St
             break;
         };
         done += 1;
-        let speeds = step(
-            probe,
-            &Setting::Levels(vec![level; count]),
-            count,
-            done,
-            total,
-        )?;
+        let speeds = step(probe, &levels_of(measuring, level), count, done, total)?;
         for (fan, rpm) in speeds.into_iter().enumerate() {
             points[fan].push((level, rpm));
             points[fan].sort();
@@ -151,6 +141,11 @@ pub fn measure(probe: &mut dyn Probe, measuring: &Measuring) -> Result<Table, St
         fans,
         learned: Default::default(),
     })
+}
+
+/// The same level for every fan of the app.
+fn levels_of(measuring: &Measuring, level: u8) -> Setting {
+    Setting::Levels(vec![level; measuring.app_fans.max(1)])
 }
 
 /// Sets one level, waits until every fan's speed has settled, and returns
@@ -319,6 +314,7 @@ mod tests {
         Measuring {
             app: "damx",
             sensors,
+            app_fans: 2,
             top_level: 99,
             has_max_mode: true,
             now: 1_800_000_000,

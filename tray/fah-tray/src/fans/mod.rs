@@ -16,10 +16,6 @@
 //! fans up, when to put them back, noticing that you changed them yourself
 //! — is decided elsewhere, the same way for every app.
 
-// Until the tray uses all of this (the fan wiring commit), some of it is
-// only used by the tests.
-#![allow(dead_code)]
-
 pub mod asusctl;
 pub mod commands;
 pub mod coolercontrol;
@@ -27,7 +23,10 @@ pub mod custom;
 pub mod damx;
 pub mod measure;
 pub mod nbfc;
+pub mod plan;
+pub mod power;
 pub mod rpm;
+pub mod worker;
 
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};

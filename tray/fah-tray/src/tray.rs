@@ -86,7 +86,7 @@ pub struct SettingsView {
 }
 
 /// What the fan settings show, prepared from the fan thread's reports.
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct FanView {
     /// The fan app in use, if one was found: "DAMX".
     pub app: Option<String>,

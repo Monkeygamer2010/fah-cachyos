@@ -53,6 +53,8 @@ pub enum Event {
     LoggedOut(LoggedOut),
     /// Turning that on or off has finished (runner::switch_logged_out).
     LoggedOutSwitched(Switched),
+    /// What the fan thread reports (fans/worker.rs).
+    Fans(crate::fans::worker::FanReport),
 }
 
 /// The tray menu items. `Clone` lets every menu item keep its own copy.

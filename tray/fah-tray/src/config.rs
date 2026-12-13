@@ -46,6 +46,22 @@ pub struct Config {
     pub fan_command_read: String,
 }
 
+impl Config {
+    /// The fan settings, as the fan thread takes them.
+    pub fn fan_settings(&self) -> fans::worker::FanSettings {
+        fans::worker::FanSettings {
+            general: self.fans_while_folding,
+            after: self.fans_after_folding,
+            app: self.fan_app,
+            custom: fans::custom::CustomCommands {
+                up: self.fan_command_up.clone(),
+                down: self.fan_command_down.clone(),
+                read: self.fan_command_read.clone(),
+            },
+        }
+    }
+}
+
 /// Reads `fans_while_folding`: "off", "max", "6000 rpm" or "70%".
 fn read_fans<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Goal>, D::Error> {
     let text = String::deserialize(deserializer)?;

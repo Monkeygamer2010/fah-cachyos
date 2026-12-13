@@ -20,6 +20,7 @@
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
 
+use crate::fans::ScheduleFans;
 use crate::localtime::{self, DAY, MINUTE, Zone, weekday_of};
 use crate::schedule::{EndAction, Schedule, Schedules};
 
@@ -38,6 +39,7 @@ struct Run {
     window: usize,
     end_action: EndAction,
     cause: Option<String>,
+    fans: ScheduleFans,
 }
 
 impl Run {
@@ -98,6 +100,10 @@ pub struct Folding {
     pub cause: Option<String>,
     /// The schedule that asks for folding now (for the tooltip).
     pub schedule: String,
+    /// What the windows going on now want from the fans, and the schedule
+    /// that decides it.
+    pub fans: ScheduleFans,
+    pub fans_schedule: String,
 }
 
 /// The blocks between two moments, worked out once.
@@ -199,12 +205,15 @@ impl<'a> Timetable<'a> {
             .iter()
             .find(|block| block.start <= moment && moment < block.end)?;
         let run = run_at(block, moment);
+        let fans_run = fans_run(block, moment).unwrap_or(run);
         Some(Folding {
             since: block.start,
             until: (block.end < self.horizon).then_some(block.end),
             then: block.last.end_action,
             cause: cause_at(block, moment),
             schedule: self.name(run),
+            fans: fans_run.fans,
+            fans_schedule: self.name(fans_run),
         })
     }
 }
@@ -247,6 +256,7 @@ fn add_runs(
                     window: number,
                     end_action: schedule.end_action,
                     cause: schedule.cause.clone(),
+                    fans: schedule.fans,
                 });
             }
         }
@@ -303,6 +313,17 @@ fn run_at(block: &Block, moment: i64) -> &Run {
                 .max_by_key(|run| (run.start, Reverse(run.listed())))
         })
         .unwrap_or(&block.runs[0])
+}
+
+/// The run that decides the fans at `moment`, like the cause: of the runs
+/// going on then that make a choice of their own (not "the general
+/// setting"), the one that started last. `None` if none does.
+fn fans_run(block: &Block, moment: i64) -> Option<&Run> {
+    block
+        .runs
+        .iter()
+        .filter(|run| run.start <= moment && moment < run.end && run.fans != ScheduleFans::General)
+        .max_by_key(|run| (run.start, Reverse(run.listed())))
 }
 
 /// The cause wanted at `moment` in `block`; `None` for the usual cause.
@@ -475,6 +496,37 @@ mod tests {
         let last = last_change(&schedules, &zone, noon - 7 * 3600, noon).unwrap();
         assert_eq!(last.kind, ChangeKind::Start);
         assert_eq!(last_change(&schedules, &zone, noon - 60, noon), None);
+    }
+
+    #[test]
+    fn the_fans_of_overlapping_windows_follow_the_latest_choice() {
+        use crate::fans::{Goal, ScheduleFans};
+        let zone = TestZone::utc();
+        // Work 08:00-17:00 with Max; a lunch window 12:00-13:00 that
+        // leaves the fans alone; an evening 16:00-20:00 on the general
+        // setting.
+        let mut work = repeating("Work", &Weekday::ALL, &[window("08:00", "17:00")]);
+        work.fans = ScheduleFans::Goal(Goal::Max);
+        let mut lunch = repeating("Lunch", &Weekday::ALL, &[window("12:00", "13:00")]);
+        lunch.fans = ScheduleFans::Leave;
+        let evening = repeating("Evening", &Weekday::ALL, &[window("16:00", "20:00")]);
+        let schedules = with(vec![work, lunch, evening]);
+        let at = |hour, minute| wanted_at(&schedules, &zone, utc_of(2026, 12, 7, hour, minute));
+        let morning = at(9, 0).unwrap();
+        assert_eq!(morning.fans, ScheduleFans::Goal(Goal::Max));
+        assert_eq!(morning.fans_schedule, "Work");
+        // One block from 08:00 to 20:00: the fans go back at 20:00.
+        assert_eq!(morning.until, Some(utc_of(2026, 12, 7, 20, 0)));
+        let noon = at(12, 30).unwrap();
+        assert_eq!(noon.fans, ScheduleFans::Leave);
+        assert_eq!(noon.fans_schedule, "Lunch");
+        // Evening makes no choice of its own: Work's Max still counts.
+        assert_eq!(at(16, 30).unwrap().fans, ScheduleFans::Goal(Goal::Max));
+        // After Work ends only Evening is left: the general setting.
+        let late = at(18, 0).unwrap();
+        assert_eq!(late.fans, ScheduleFans::General);
+        assert_eq!(late.fans_schedule, "Evening");
+        assert_eq!(at(20, 0), None);
     }
 
     #[test]
