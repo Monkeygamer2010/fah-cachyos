@@ -12,9 +12,10 @@ use std::sync::mpsc::Sender;
 
 use crate::config::Config;
 use crate::event::{Event, MenuAction, Preset};
+use crate::fans::{AfterFolding, AppKind, Goal};
 use crate::runner::LoggedOut;
 use crate::schedule::IfMissed;
-use crate::settings::{self, BootStart, Change, Number, Switch};
+use crate::settings::{self, BootStart, Change, FanCommand, Number, Switch};
 use crate::state::Status;
 
 /// Everything the tray displays, prepared by the main loop (app.rs).
@@ -58,6 +59,8 @@ pub struct ScheduleLine {
     pub summary: String,
     /// "Cause: Cancer" or "Cause: your usual one".
     pub cause: String,
+    /// "Fans: the general setting (Max)", "Fans: 6,000 RPM".
+    pub fans: String,
 }
 
 /// What the Settings submenu shows, prepared by the main loop (app.rs).
@@ -78,6 +81,26 @@ pub struct SettingsView {
     pub autostart: bool,
     /// The client starts when the computer boots (systemd).
     pub boot_start: BootStart,
+    /// What the fan settings show (from the fan thread).
+    pub fans: FanView,
+}
+
+/// What the fan settings show, prepared from the fan thread's reports.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct FanView {
+    /// The fan app in use, if one was found: "DAMX".
+    pub app: Option<String>,
+    /// What auto-detect (or the chosen app) found, one line per app.
+    pub found: Vec<String>,
+    /// The measured speeds: "CPU fan up to 5,400 RPM (Max mode 6,100)".
+    pub table: Vec<String>,
+    /// The fastest the fans went when measured, if they were.
+    pub top_rpm: Option<u32>,
+    /// Why speeds in RPM cannot be used here (no fan speed sensors): then
+    /// levels are chosen in percent.
+    pub no_rpm: Option<String>,
+    /// Measuring now: how far it got.
+    pub measuring: Option<String>,
 }
 
 /// The value ksni owns. Menu clicks are sent to the main loop through
@@ -188,6 +211,9 @@ fn settings_menu(view: &SettingsView) -> MenuItem<FahTray> {
     items.push(ignore_menu(view, can_change, auto_pause_problem));
     items.push(MenuItem::Separator);
 
+    items.extend(fan_menus(view, can_change));
+    items.push(MenuItem::Separator);
+
     items.push(switch_menu(
         Switch::Notifications,
         config.notifications,
@@ -234,6 +260,216 @@ fn settings_menu(view: &SettingsView) -> MenuItem<FahTray> {
         items.push(item("Reset to defaults…", MenuAction::AskReset));
     }
     submenu("Settings".to_string(), items, true)
+}
+
+/// The fan settings: "Fans while folding", "After folding, fans go", "Fan
+/// app" and "Measure fan speeds", each a submenu starting with its
+/// description, like the other settings.
+fn fan_menus(view: &SettingsView, can_change: bool) -> Vec<MenuItem<FahTray>> {
+    let fans = &view.fans;
+    let config = &view.config;
+    vec![
+        fans_while_folding_menu(config.fans_while_folding, fans, can_change),
+        after_folding_menu(config.fans_after_folding, can_change),
+        fan_app_menu(config, fans, can_change),
+        measure_menu(fans),
+    ]
+}
+
+/// The speeds offered in RPM: every 1,000 from 2,000 up to the fastest the
+/// fans went when measured.
+pub fn rpm_choices(top: u32) -> Vec<u32> {
+    (2..=20)
+        .map(|thousands| thousands * 1000)
+        .filter(|rpm| *rpm <= top)
+        .collect()
+}
+
+/// "Fans while folding: 6,000 RPM" with its description, Off, Max, speeds
+/// in RPM (or levels in percent where speeds cannot be read) and a custom
+/// value.
+fn fans_while_folding_menu(
+    chosen: Option<Goal>,
+    fans: &FanView,
+    can_change: bool,
+) -> MenuItem<FahTray> {
+    let mut items = vec![text(settings::FANS_DESCRIPTION), MenuItem::Separator];
+    let mut choices: Vec<Option<Goal>> = vec![None, Some(Goal::Max)];
+    let custom = match (&fans.no_rpm, fans.top_rpm) {
+        (Some(reason), _) => {
+            items.push(text(&format!("Speeds in RPM cannot be used: {reason}.")));
+            items.push(text("Choose a level in percent instead."));
+            choices.extend([50, 70, 85].map(|percent| Some(Goal::Percent(percent))));
+            item("Custom level…", MenuAction::AskFanPercent)
+        }
+        (None, Some(top)) => {
+            for line in &fans.table {
+                items.push(text(line));
+            }
+            choices.extend(rpm_choices(top).into_iter().map(|rpm| Some(Goal::Rpm(rpm))));
+            item("Custom speed…", MenuAction::AskFanRpm)
+        }
+        (None, None) => {
+            items.push(text(
+                "To choose a speed in RPM, measure the fan speeds first.",
+            ));
+            item("Custom speed…", MenuAction::AskFanRpm)
+        }
+    };
+    if !choices.contains(&chosen) {
+        choices.push(chosen);
+    }
+    let words = |goal: &Option<Goal>| goal.map_or_else(|| "Off".to_string(), Goal::words);
+    let selected = choices.iter().position(|goal| *goal == chosen).unwrap_or(0);
+    let labels: Vec<String> = choices.iter().map(words).collect();
+    items.push(
+        RadioGroup {
+            selected,
+            select: Box::new(move |tray: &mut FahTray, index: usize| {
+                if let Some(goal) = choices.get(index) {
+                    send_change(tray, Change::Fans(*goal));
+                }
+            }),
+            options: labels
+                .into_iter()
+                .map(|label| RadioItem {
+                    label,
+                    ..Default::default()
+                })
+                .collect(),
+        }
+        .into(),
+    );
+    items.push(MenuItem::Separator);
+    items.push(custom);
+    submenu(
+        format!("{}: {}", settings::FANS_NAME, words(&chosen)),
+        items,
+        can_change,
+    )
+}
+
+/// "After folding, fans go: back to how they were".
+fn after_folding_menu(chosen: AfterFolding, can_change: bool) -> MenuItem<FahTray> {
+    let items = vec![
+        text(settings::FANS_AFTER_DESCRIPTION),
+        MenuItem::Separator,
+        RadioGroup {
+            selected: AfterFolding::ALL
+                .iter()
+                .position(|after| *after == chosen)
+                .unwrap_or(0),
+            select: Box::new(|tray: &mut FahTray, index: usize| {
+                if let Some(after) = AfterFolding::ALL.get(index) {
+                    send_change(tray, Change::FansAfter(*after));
+                }
+            }),
+            options: AfterFolding::ALL
+                .iter()
+                .map(|after| RadioItem {
+                    label: after.name().to_string(),
+                    ..Default::default()
+                })
+                .collect(),
+        }
+        .into(),
+    ];
+    submenu(
+        format!("{}: {}", settings::FANS_AFTER_NAME, chosen.name()),
+        items,
+        can_change,
+    )
+}
+
+/// "Fan app: Auto-detect (DAMX)", with every app (untested ones marked),
+/// what was found, the CoolerControl token and the custom commands.
+fn fan_app_menu(config: &Config, fans: &FanView, can_change: bool) -> MenuItem<FahTray> {
+    let chosen = config.fan_app;
+    let mut items = vec![
+        text(settings::FAN_APP_DESCRIPTION),
+        MenuItem::Separator,
+        RadioGroup {
+            selected: AppKind::ALL
+                .iter()
+                .position(|kind| *kind == chosen)
+                .unwrap_or(0),
+            select: Box::new(|tray: &mut FahTray, index: usize| {
+                if let Some(kind) = AppKind::ALL.get(index) {
+                    send_change(tray, Change::FanApp(*kind));
+                }
+            }),
+            options: AppKind::ALL
+                .iter()
+                .map(|kind| RadioItem {
+                    label: kind.menu_name(),
+                    ..Default::default()
+                })
+                .collect(),
+        }
+        .into(),
+        MenuItem::Separator,
+    ];
+    if fans.found.is_empty() {
+        items.push(text("Looking for fan apps…"));
+    }
+    for line in &fans.found {
+        items.push(text(line));
+    }
+    items.push(MenuItem::Separator);
+    items.push(item(
+        "CoolerControl access token…",
+        MenuAction::AskCoolerControlToken,
+    ));
+    items.push(text("Custom commands, for any other fan app:"));
+    for command in FanCommand::ALL {
+        let current = command.get(config);
+        let shown = if current.is_empty() {
+            "not set".to_string()
+        } else if current.chars().count() > 40 {
+            format!("{}…", current.chars().take(40).collect::<String>())
+        } else {
+            current.to_string()
+        };
+        items.push(item(
+            &format!("{}: {shown}…", command.name()),
+            MenuAction::AskFanCommand(command),
+        ));
+    }
+    let in_use = match (chosen, &fans.app) {
+        (AppKind::Auto, Some(app)) => format!("Auto-detect ({app})"),
+        (AppKind::Auto, None) => "Auto-detect (none found)".to_string(),
+        (kind, _) => kind.menu_name(),
+    };
+    submenu(
+        format!("{}: {in_use}", settings::FAN_APP_NAME),
+        items,
+        can_change,
+    )
+}
+
+/// "Measure fan speeds": its description, what was measured, and the
+/// button (or how far it got, and Stop).
+fn measure_menu(fans: &FanView) -> MenuItem<FahTray> {
+    let mut items = vec![text(settings::MEASURE_DESCRIPTION), MenuItem::Separator];
+    if let Some(progress) = &fans.measuring {
+        items.push(text(progress));
+        items.push(item("Stop measuring", MenuAction::StopMeasuringFans));
+    } else {
+        if fans.table.is_empty() {
+            items.push(text("Not measured yet."));
+        }
+        for line in &fans.table {
+            items.push(text(line));
+        }
+        items.push(item("Measure now…", MenuAction::AskMeasureFans));
+    }
+    let label = settings::MEASURE_NAME.trim_end_matches('…');
+    let label = if fans.measuring.is_some() {
+        format!("{label}: measuring now")
+    } else {
+        label.to_string()
+    };
+    submenu(label, items, true)
 }
 
 /// The Schedule submenu: the switch for all schedules, the next change,
@@ -314,6 +550,7 @@ fn schedule_entry(index: usize, line: &ScheduleLine) -> MenuItem<FahTray> {
     let items = vec![
         text(&line.summary),
         text(&line.cause),
+        text(&line.fans),
         MenuItem::Separator,
         CheckmarkItem {
             label: "On".to_string(),
@@ -718,12 +955,14 @@ mod tests {
                     on: true,
                     summary: "Weekdays, 6:00 AM to 11:00 PM, then Finish".to_string(),
                     cause: "Cause: your usual one".to_string(),
+                    fans: "Fans: the general setting (off)".to_string(),
                 },
                 ScheduleLine {
                     name: "Weekend".to_string(),
                     on: false,
                     summary: "Weekends, 8:00 AM to 6:00 PM, then Pause".to_string(),
                     cause: "Cause: Cancer".to_string(),
+                    fans: "Fans: Max".to_string(),
                 },
             ],
             next: "Next: Finish at 11:00 PM".to_string(),
@@ -764,6 +1003,7 @@ mod tests {
                 "  Weekdays: on >",
                 "    ~ Weekdays, 6:00 AM to 11:00 PM, then Finish",
                 "    ~ Cause: your usual one",
+                "    ~ Fans: the general setting (off)",
                 "    ---",
                 "    [x] On",
                 "    Edit…",
@@ -771,6 +1011,7 @@ mod tests {
                 "  Weekend: off >",
                 "    ~ Weekends, 8:00 AM to 6:00 PM, then Pause",
                 "    ~ Cause: Cancer",
+                "    ~ Fans: Max",
                 "    ---",
                 "    [ ] On",
                 "    Edit…",
@@ -831,7 +1072,7 @@ mod tests {
         let menu = vec![schedule_menu(&two_schedules())];
         // The "On" checkbox of the second schedule switches it on.
         let weekend = find(&menu, "Weekend");
-        let MenuItem::Checkmark(on) = &weekend[3] else {
+        let MenuItem::Checkmark(on) = &weekend[4] else {
             panic!("expected the On checkbox")
         };
         (on.activate)(&mut tray);
@@ -952,6 +1193,11 @@ mod tests {
                 "Resume after: 30 s >",
                 "Ignored programs: 1 >",
                 "---",
+                "Fans while folding: Off >",
+                "After folding, fans go: back to how they were >",
+                "Fan app: Auto-detect (none found) >",
+                "Measure fan speeds >",
+                "---",
                 "Pause/resume notifications: on >",
                 "Debug log: off >",
                 "Start folding at boot: on >",
@@ -992,6 +1238,101 @@ mod tests {
         assert!(has("    Add by name…"));
         assert!(has("    [ ] Debug log"));
         assert!(!lines.iter().any(|l| l.contains("Open debug log")));
+    }
+
+    /// The fan view of a laptop like the one DAMX was tried on.
+    fn measured() -> FanView {
+        FanView {
+            app: Some("DAMX".to_string()),
+            found: vec!["DAMX: found (daemon 0.5.2)".to_string()],
+            table: vec![
+                "CPU fan up to 5,400 RPM (Max mode 6,100)".to_string(),
+                "GPU fan up to 5,100 RPM (Max mode 5,800)".to_string(),
+            ],
+            top_rpm: Some(6100),
+            no_rpm: None,
+            measuring: None,
+        }
+    }
+
+    #[test]
+    fn the_fan_settings() {
+        let mut view = laptop();
+        view.fans = measured();
+        view.config.fans_while_folding = Some(Goal::Rpm(6000));
+        let lines = settings_lines(view);
+        let start = lines
+            .iter()
+            .position(|l| l == "  Fans while folding: 6,000 RPM >")
+            .unwrap();
+        assert_eq!(
+            lines[start + 1..start + 14],
+            [
+                "    ~ Turn the laptop's fans up through your fan app while the client folds, and put them back about a minute after it stops; schedules can choose their own.",
+                "    ---",
+                "    ~ CPU fan up to 5,400 RPM (Max mode 6,100)",
+                "    ~ GPU fan up to 5,100 RPM (Max mode 5,800)",
+                "    ( ) Off",
+                "    ( ) Max",
+                "    ( ) 2,000 RPM",
+                "    ( ) 3,000 RPM",
+                "    ( ) 4,000 RPM",
+                "    ( ) 5,000 RPM",
+                "    (•) 6,000 RPM",
+                "    ---",
+                "    Custom speed…",
+            ]
+        );
+        let has = |line: &str| lines.iter().any(|l| l == line);
+        assert!(has("  After folding, fans go: back to how they were >"));
+        assert!(has("    (•) back to how they were"));
+        assert!(has("    ( ) to auto"));
+        assert!(has("  Fan app: Auto-detect (DAMX) >"));
+        assert!(has("    ( ) DAMX"));
+        assert!(has("    ( ) NBFC-Linux (untested)"));
+        assert!(has("    ( ) CoolerControl (untested)"));
+        assert!(has("    ( ) Custom commands"));
+        assert!(has("    ~ DAMX: found (daemon 0.5.2)"));
+        assert!(has("    CoolerControl access token…"));
+        assert!(has("    Command to turn the fans up: not set…"));
+        assert!(has("  Measure fan speeds >"));
+        assert!(has("    Measure now…"));
+    }
+
+    #[test]
+    fn fans_in_percent_without_speed_sensors() {
+        let mut view = laptop();
+        view.fans.no_rpm = Some("no fan speed sensors found".to_string());
+        view.config.fans_while_folding = Some(Goal::Percent(60));
+        let lines = settings_lines(view);
+        let has = |line: &str| lines.iter().any(|l| l == line);
+        assert!(has("  Fans while folding: 60% >"));
+        assert!(has(
+            "    ~ Speeds in RPM cannot be used: no fan speed sensors found."
+        ));
+        assert!(has("    ( ) 70%"));
+        assert!(has("    (•) 60%"));
+        assert!(has("    Custom level…"));
+        assert!(!has("    Custom speed…"));
+    }
+
+    #[test]
+    fn measuring_shows_its_progress_and_stop() {
+        let mut view = laptop();
+        view.fans = measured();
+        view.fans.measuring = Some("Measuring fan speeds: step 3 of 15 (30%)".to_string());
+        let lines = settings_lines(view);
+        let has = |line: &str| lines.iter().any(|l| l == line);
+        assert!(has("  Measure fan speeds: measuring now >"));
+        assert!(has("    ~ Measuring fan speeds: step 3 of 15 (30%)"));
+        assert!(has("    Stop measuring"));
+        assert!(!has("    Measure now…"));
+    }
+
+    #[test]
+    fn rpm_choices_stop_at_the_top_speed() {
+        assert_eq!(rpm_choices(5400), vec![2000, 3000, 4000, 5000]);
+        assert_eq!(rpm_choices(1500), Vec::<u32>::new());
     }
 
     #[test]

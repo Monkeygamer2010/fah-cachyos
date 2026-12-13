@@ -25,7 +25,13 @@ use crate::scheduler::{
 use crate::settings::{BootStart, Change, Switch};
 use crate::state::{ClientState, Status, Summary};
 use crate::timetable::{self, ChangeKind};
-use crate::tray::{ScheduleLine, ScheduleView, SettingsView, View};
+use crate::tray::{FanView, ScheduleLine, ScheduleView, SettingsView, View};
+
+/// The warning before measuring the fan speeds.
+const MEASURE_WARNING: &str = "Measure the fan speeds now?\n\nThe fans will spin up and down, \
+     loudly, for two or three minutes, while the tray learns which speed in RPM each level gives \
+     on this laptop. Folding goes on meanwhile. Keep the laptop plugged in: unplugging the \
+     charger stops measuring. Afterwards the fans go back to how they are now.";
 
 /// Used when the client has not told us its web control address.
 const DEFAULT_WEB_URL: &str = "https://v8-5.foldingathome.org/";
@@ -138,6 +144,8 @@ pub struct App {
     boot_start: BootStart,
     /// When we last asked systemd about that.
     boot_checked_at: Option<Instant>,
+    /// What the fan settings show (from the fan thread).
+    fan_view: FanView,
     /// A short note for the tooltip and when it was made, e.g. "Auto-pause
     /// turned off: folding again". Shown for NOTE_TIME.
     note: Option<(String, Instant)>,
@@ -279,6 +287,7 @@ impl App {
             autostart,
             boot_start: BootStart::Unknown,
             boot_checked_at: None,
+            fan_view: FanView::default(),
             note: None,
             commands,
             events,
@@ -940,6 +949,35 @@ impl App {
             }
             MenuAction::AskProgramName => (self.ask)(Dialog::ProgramName, self.events.clone()),
             MenuAction::AskReset => (self.ask)(Dialog::Reset, self.events.clone()),
+            MenuAction::AskFanRpm => {
+                let current = match self.config.fans_while_folding {
+                    Some(crate::fans::Goal::Rpm(rpm)) => Some(rpm),
+                    _ => None,
+                };
+                let top = self.fan_view.top_rpm;
+                (self.ask)(Dialog::FanRpm { current, top }, self.events.clone());
+            }
+            MenuAction::AskFanPercent => {
+                let current = match self.config.fans_while_folding {
+                    Some(crate::fans::Goal::Percent(percent)) => Some(percent),
+                    _ => None,
+                };
+                (self.ask)(Dialog::FanPercent(current), self.events.clone());
+            }
+            MenuAction::AskFanCommand(command) => {
+                let current = command.get(&self.config).to_string();
+                (self.ask)(Dialog::FanCommand(command, current), self.events.clone());
+            }
+            MenuAction::AskCoolerControlToken => {
+                (self.ask)(Dialog::CoolerControlToken, self.events.clone())
+            }
+            MenuAction::AskMeasureFans => (self.confirm)(
+                MEASURE_WARNING.to_string(),
+                "Measure",
+                MenuAction::MeasureFans,
+                self.events.clone(),
+            ),
+            MenuAction::MeasureFans | MenuAction::StopMeasuringFans => self.on_fan_menu(action),
             MenuAction::OpenSettingsFile => {
                 if let Some(path) = &self.paths.config_file {
                     (self.open_url)(&path.display().to_string());
@@ -954,6 +992,15 @@ impl App {
             action => self.on_schedule_menu(action),
         }
         Flow::Continue
+    }
+
+    // --- Fans ---------------------------------------------------------------
+
+    /// "Measure now" (after the warning) and "Stop measuring".
+    fn on_fan_menu(&mut self, action: MenuAction) {
+        self.log.write(&format!(
+            "fan action {action:?}: fan control is not running yet"
+        ));
     }
 
     // --- Settings ---------------------------------------------------------
@@ -995,9 +1042,33 @@ impl App {
                 config = Config::default();
                 self.config_problem = None;
             }
+            Change::Fans(goal) => config.fans_while_folding = goal,
+            Change::FansAfter(after) => config.fans_after_folding = after,
+            Change::FanApp(kind) => config.fan_app = kind,
+            Change::FanCommand(command, text) => command.set(&mut config, text),
+            Change::CoolerControlToken(token) => {
+                // Kept in a file of its own, never in the settings file.
+                self.save_coolercontrol_token(&token);
+                return;
+            }
         }
         self.use_config(config);
         self.save_config();
+    }
+
+    /// Saves CoolerControl's access token where only you can read it.
+    fn save_coolercontrol_token(&mut self, token: &str) {
+        let Some(path) = self.paths.coolercontrol_token.clone() else {
+            return;
+        };
+        match crate::fans::coolercontrol::save_token(&path, token) {
+            Ok(()) => self.log.write("CoolerControl access token saved"),
+            Err(error) => (self.notify)(
+                "Access token not saved",
+                &format!("{}: {error}", path.display()),
+                "fah-tray-error",
+            ),
+        }
     }
 
     /// Starts using `config`. Only what changed takes effect, and a pause
@@ -1111,6 +1182,7 @@ impl App {
             using_gpu,
             autostart: self.autostart,
             boot_start: self.boot_start.clone(),
+            fans: self.fan_view.clone(),
         }
     }
 
@@ -1241,6 +1313,11 @@ impl App {
             clock: self.clock.clone(),
             today,
             now_minute,
+            fans: editor::EditorFans {
+                general: self.config.fans_while_folding,
+                top_rpm: self.fan_view.top_rpm,
+                percent_only: self.fan_view.no_rpm.is_some(),
+            },
         };
         self.log.write("opening the schedule editor");
         self.editor_open = true;
@@ -1665,6 +1742,7 @@ impl App {
                     Some(cause) => format!("Cause: {}", causes::friendly_name(cause)),
                     None => "Cause: your usual one".to_string(),
                 },
+                fans: schedule.fans.words(self.config.fans_while_folding),
             })
             .collect();
         let presets = [Preset::EveryDay, Preset::Weekdays]
@@ -1887,6 +1965,7 @@ fn preset_schedule(preset: Preset) -> Schedule {
         }],
         end_action: EndAction::Finish,
         cause: None,
+        fans: crate::fans::ScheduleFans::General,
     }
 }
 
@@ -2942,6 +3021,7 @@ mod tests {
             autostart_file: Some(dir.0.join("config/autostart/fah-tray.desktop")),
             schedule_file: Some(dir.0.join("config/fah-tray/schedule.toml")),
             cause_cache: Some(dir.0.join("cache/fah-tray/causes.json")),
+            coolercontrol_token: Some(dir.0.join("config/fah-tray/coolercontrol-token")),
         }
     }
 

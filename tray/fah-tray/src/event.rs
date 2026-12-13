@@ -11,7 +11,7 @@ use crate::editor::Target;
 use crate::gpu::GpuProcess;
 use crate::runner::{LoggedOut, Switched};
 use crate::schedule::{IfMissed, Schedule};
-use crate::settings::{BootStart, Change, Number};
+use crate::settings::{BootStart, Change, FanCommand, Number};
 
 /// Something that happened, sent to the main loop.
 #[derive(Debug)]
@@ -76,6 +76,19 @@ pub enum MenuAction {
     AskReset,
     OpenSettingsFile,
     OpenDebugLog,
+    // --- Fans (Settings) ---
+    /// Ask for a speed in RPM ("Custom speed…").
+    AskFanRpm,
+    /// Ask for a level in percent, where RPM cannot be read.
+    AskFanPercent,
+    /// Ask for one of the custom commands.
+    AskFanCommand(FanCommand),
+    /// Ask for CoolerControl's access token.
+    AskCoolerControlToken,
+    /// "Measure fan speeds…": warns first, then sends `MeasureFans`.
+    AskMeasureFans,
+    MeasureFans,
+    StopMeasuringFans,
     // --- The Schedule submenu ---
     /// All schedules on or off.
     SchedulesOn(bool),

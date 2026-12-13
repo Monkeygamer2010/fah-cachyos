@@ -14,9 +14,10 @@ use std::thread;
 
 use crate::config::Config;
 use crate::event::{Event, MenuAction, ServiceAction};
+use crate::fans::Goal;
 use crate::schedule::IfMissed;
 use crate::scheduler::{Act, Question};
-use crate::settings::{self, BootStart, Change, Number};
+use crate::settings::{self, BootStart, Change, FanCommand, Number};
 
 /// Name of the systemd service that runs the client (see client/).
 const SERVICE: &str = "fah-client";
@@ -80,6 +81,18 @@ pub enum Dialog {
     ProgramName,
     /// Whether to reset every setting to its default.
     Reset,
+    /// "Fans while folding" as a speed in RPM, up to the fastest the fans
+    /// went when measured (if known).
+    FanRpm {
+        current: Option<u32>,
+        top: Option<u32>,
+    },
+    /// "Fans while folding" as a level in percent (no fan speed sensors).
+    FanPercent(Option<u8>),
+    /// One of the custom fan commands, with the current one filled in.
+    FanCommand(FanCommand, String),
+    /// CoolerControl's access token (typed in a password box).
+    CoolerControlToken,
 }
 
 /// Asks `dialog` with kdialog, on a thread of its own, and sends a valid
@@ -109,6 +122,11 @@ fn answer(dialog: &Dialog) -> Result<Option<Change>, String> {
     }
     let mut text = match dialog {
         Dialog::Number(_, current) => current.to_string(),
+        Dialog::FanRpm {
+            current: Some(rpm), ..
+        } => rpm.to_string(),
+        Dialog::FanPercent(Some(percent)) => percent.to_string(),
+        Dialog::FanCommand(_, current) => current.clone(),
         _ => String::new(),
     };
     loop {
@@ -138,6 +156,23 @@ pub fn check(dialog: &Dialog, typed: &str) -> Result<Change, String> {
             .map(|value| Change::Number(*number, value)),
         Dialog::ProgramName => settings::check_program_name(typed).map(Change::AddIgnored),
         Dialog::Reset => Ok(Change::ResetToDefaults),
+        Dialog::FanRpm { top, .. } => {
+            settings::check_rpm(typed, *top).map(|rpm| Change::Fans(Some(Goal::Rpm(rpm))))
+        }
+        Dialog::FanPercent(_) => {
+            settings::check_percent(typed).map(|percent| Change::Fans(Some(Goal::Percent(percent))))
+        }
+        Dialog::FanCommand(command, _) => command
+            .check(typed)
+            .map(|text| Change::FanCommand(*command, text)),
+        Dialog::CoolerControlToken => {
+            let token = typed.trim();
+            if token.is_empty() || token.contains(char::is_whitespace) {
+                Err("Paste the access token as CoolerControl showed it, on one line.".to_string())
+            } else {
+                Ok(Change::CoolerControlToken(token.to_string()))
+            }
+        }
     }
 }
 
@@ -145,7 +180,37 @@ pub fn check(dialog: &Dialog, typed: &str) -> Result<Change, String> {
 /// The window shows the setting's name and description and what to type.
 /// (Plain words only: kdialog takes text in angle brackets for HTML.)
 pub fn input_args(dialog: &Dialog, text: &str) -> Vec<String> {
+    let mut kind = "--inputbox";
     let question = match dialog {
+        Dialog::FanRpm { top, .. } => {
+            let (min, max) = crate::fans::RPM_RANGE;
+            let max = top.map_or(max, |top| top.clamp(min, max));
+            format!(
+                "{}\n\n{}\n\nA speed in RPM for both fans, from {min} to {max}. A fan that \
+                 cannot spin that fast runs at its own top speed.",
+                settings::FANS_NAME,
+                settings::FANS_DESCRIPTION
+            )
+        }
+        Dialog::FanPercent(_) => format!(
+            "{}\n\n{}\n\nA level from 1 to 100 percent (the fan speeds cannot be read on \
+             this computer, so RPM cannot be used).",
+            settings::FANS_NAME,
+            settings::FANS_DESCRIPTION
+        ),
+        Dialog::FanCommand(command, _) => format!(
+            "{}\n\n{}\n\nIt runs with sh -c, as you, without a password, so it must not \
+             need one.",
+            command.name(),
+            command.description()
+        ),
+        Dialog::CoolerControlToken => {
+            kind = "--password";
+            "CoolerControl access token\n\nIn CoolerControl, open Settings, then Access \
+             Tokens, and make a token with write access. Paste it here. The tray keeps it in a \
+             file only you can read."
+                .to_string()
+        }
         Dialog::Number(number, _) => {
             let (min, max) = number.range();
             format!(
@@ -162,13 +227,17 @@ pub fn input_args(dialog: &Dialog, text: &str) -> Vec<String> {
             settings::IGNORE_DESCRIPTION
         ),
     };
-    vec![
+    let mut args = vec![
         "--title".to_string(),
         DIALOG_TITLE.to_string(),
-        "--inputbox".to_string(),
+        kind.to_string(),
         question,
-        text.to_string(),
-    ]
+    ];
+    // A password box starts empty: the token is never shown.
+    if kind == "--inputbox" {
+        args.push(text.to_string());
+    }
+    args
 }
 
 /// kdialog's arguments for "Reset to defaults?", listing the defaults.

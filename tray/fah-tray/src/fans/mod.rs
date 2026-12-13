@@ -87,6 +87,163 @@ impl Setting {
     }
 }
 
+/// The lowest and highest RPM target accepted.
+pub const RPM_RANGE: (u32, u32) = (500, 20_000);
+
+/// How fast the fans should spin while folding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Goal {
+    /// The app's Max mode.
+    Max,
+    /// A speed in RPM, for both fans; each fan is capped at its own top
+    /// speed.
+    Rpm(u32),
+    /// A level in percent, when RPM cannot be read on this laptop.
+    Percent(u8),
+}
+
+impl Goal {
+    /// Reads "max", "6000 rpm" or "70%" (as in the config and schedule
+    /// files). `None` for anything else.
+    pub fn parse(text: &str) -> Option<Goal> {
+        let text = text.trim().to_lowercase().replace([',', ' '], "");
+        if text == "max" {
+            return Some(Goal::Max);
+        }
+        if let Some(number) = text.strip_suffix("rpm") {
+            let rpm: u32 = number.parse().ok()?;
+            return (RPM_RANGE.0..=RPM_RANGE.1)
+                .contains(&rpm)
+                .then_some(Goal::Rpm(rpm));
+        }
+        if let Some(number) = text.strip_suffix('%') {
+            let percent: u8 = number.parse().ok()?;
+            return (1..=100)
+                .contains(&percent)
+                .then_some(Goal::Percent(percent));
+        }
+        None
+    }
+
+    /// As the files write it: "max", "6000 rpm", "70%".
+    pub fn key(self) -> String {
+        match self {
+            Goal::Max => "max".to_string(),
+            Goal::Rpm(rpm) => format!("{rpm} rpm"),
+            Goal::Percent(percent) => format!("{percent}%"),
+        }
+    }
+
+    /// As the menu and tooltip say it: "Max", "6,000 RPM", "70%".
+    pub fn words(self) -> String {
+        match self {
+            Goal::Max => "Max".to_string(),
+            Goal::Rpm(rpm) => format!("{} RPM", rpm::commas(rpm)),
+            Goal::Percent(percent) => format!("{percent}%"),
+        }
+    }
+}
+
+/// Reads the general setting: "off", or a goal.
+pub fn parse_general(text: &str) -> Result<Option<Goal>, String> {
+    if text.trim().eq_ignore_ascii_case("off") {
+        return Ok(None);
+    }
+    Goal::parse(text).map(Some).ok_or_else(|| {
+        format!(
+            "\"{text}\" is not a fan setting: use \"off\", \"max\", a speed such as \"6000 rpm\" \
+             ({} to {}) or a level such as \"70%\"",
+            RPM_RANGE.0, RPM_RANGE.1
+        )
+    })
+}
+
+/// The general setting as the file writes it: "off", "max", "6000 rpm".
+pub fn general_key(goal: Option<Goal>) -> String {
+    goal.map_or_else(|| "off".to_string(), Goal::key)
+}
+
+/// What a schedule's window does with the fans.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ScheduleFans {
+    /// Whatever "Fans while folding" says.
+    #[default]
+    General,
+    /// This, whatever the general setting says.
+    Goal(Goal),
+    /// The tray leaves the fans alone during this window (and puts back
+    /// anything it turned up).
+    Leave,
+}
+
+impl ScheduleFans {
+    /// Reads "general", "leave", or a goal.
+    pub fn parse(text: &str) -> Result<ScheduleFans, String> {
+        match text.trim().to_lowercase().as_str() {
+            "general" | "" => Ok(ScheduleFans::General),
+            "leave" => Ok(ScheduleFans::Leave),
+            _ => Goal::parse(text).map(ScheduleFans::Goal).ok_or_else(|| {
+                format!(
+                    "\"{text}\" is not a fan choice: use \"general\", \"max\", a speed such as \
+                     \"6000 rpm\", a level such as \"70%\", or \"leave\""
+                )
+            }),
+        }
+    }
+
+    /// As the file writes it.
+    pub fn key(self) -> String {
+        match self {
+            ScheduleFans::General => "general".to_string(),
+            ScheduleFans::Goal(goal) => goal.key(),
+            ScheduleFans::Leave => "leave".to_string(),
+        }
+    }
+
+    /// For the menu: "Fans: the general setting (Max)", "Fans: 6,000 RPM".
+    pub fn words(self, general: Option<Goal>) -> String {
+        match self {
+            ScheduleFans::General => format!(
+                "Fans: the general setting ({})",
+                general.map_or_else(|| "off".to_string(), Goal::words)
+            ),
+            ScheduleFans::Goal(goal) => format!("Fans: {}", goal.words()),
+            ScheduleFans::Leave => "Fans: not changed".to_string(),
+        }
+    }
+}
+
+/// Where the fans go when folding stops.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AfterFolding {
+    /// Back to what they were before the tray turned them up.
+    #[default]
+    Back,
+    /// To the app's automatic mode, whatever they were before.
+    Auto,
+}
+
+impl AfterFolding {
+    pub const ALL: [AfterFolding; 2] = [AfterFolding::Back, AfterFolding::Auto];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            AfterFolding::Back => "back",
+            AfterFolding::Auto => "auto",
+        }
+    }
+
+    /// "back to how they were".
+    pub fn name(self) -> &'static str {
+        match self {
+            AfterFolding::Back => "back to how they were",
+            AfterFolding::Auto => "to auto",
+        }
+    }
+}
+
 /// What a fan app said when it was asked.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Reading {
@@ -403,6 +560,43 @@ mod tests {
         assert_eq!(found.lines, vec!["Custom commands: found"]);
         // Auto-detect never picks your commands on its own.
         assert!(open(AppKind::Auto, &setup).0.is_none());
+    }
+
+    #[test]
+    fn goals_in_the_files() {
+        assert_eq!(Goal::parse("max"), Some(Goal::Max));
+        assert_eq!(Goal::parse(" 6000 RPM "), Some(Goal::Rpm(6000)));
+        assert_eq!(Goal::parse("6,000 rpm"), Some(Goal::Rpm(6000)));
+        assert_eq!(Goal::parse("70%"), Some(Goal::Percent(70)));
+        assert_eq!(Goal::parse("100 rpm"), None);
+        assert_eq!(Goal::parse("0%"), None);
+        assert_eq!(Goal::parse("fast"), None);
+        assert_eq!(Goal::Rpm(6000).key(), "6000 rpm");
+        assert_eq!(Goal::Rpm(6000).words(), "6,000 RPM");
+        assert_eq!(parse_general("Off"), Ok(None));
+        assert_eq!(parse_general("max"), Ok(Some(Goal::Max)));
+        assert!(
+            parse_general("loud")
+                .unwrap_err()
+                .contains("not a fan setting")
+        );
+        assert_eq!(general_key(None), "off");
+    }
+
+    #[test]
+    fn schedule_fan_choices() {
+        assert_eq!(ScheduleFans::parse("general"), Ok(ScheduleFans::General));
+        assert_eq!(ScheduleFans::parse("leave"), Ok(ScheduleFans::Leave));
+        assert_eq!(
+            ScheduleFans::parse("5500 rpm"),
+            Ok(ScheduleFans::Goal(Goal::Rpm(5500)))
+        );
+        assert!(ScheduleFans::parse("off").is_err());
+        assert_eq!(
+            ScheduleFans::General.words(Some(Goal::Max)),
+            "Fans: the general setting (Max)"
+        );
+        assert_eq!(ScheduleFans::Leave.words(None), "Fans: not changed");
     }
 
     #[test]

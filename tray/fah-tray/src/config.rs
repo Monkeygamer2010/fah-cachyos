@@ -2,12 +2,13 @@
 //! on first run and rewritten by the Settings menu (see settings.rs for
 //! what each setting means).
 
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use std::ffi::OsString;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use crate::fans::{self, AfterFolding, AppKind, Goal};
 use crate::settings;
 
 /// The settings. `#[derive(Deserialize)]` lets the `toml` crate fill this in
@@ -31,6 +32,24 @@ pub struct Config {
     pub notifications: bool,
     /// Write what auto-pause sees and does to a log file (debuglog.rs).
     pub debug: bool,
+    /// "Fans while folding": `None` for off (fans/mod.rs).
+    #[serde(deserialize_with = "read_fans")]
+    pub fans_while_folding: Option<Goal>,
+    /// "After folding, fans go".
+    pub fans_after_folding: AfterFolding,
+    /// "Fan app": which fan-control app to ask.
+    pub fan_app: AppKind,
+    /// Custom commands (fans/custom.rs): turn the fans up, put them back,
+    /// and (optional) read what they are set to.
+    pub fan_command_up: String,
+    pub fan_command_down: String,
+    pub fan_command_read: String,
+}
+
+/// Reads `fans_while_folding`: "off", "max", "6000 rpm" or "70%".
+fn read_fans<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Goal>, D::Error> {
+    let text = String::deserialize(deserializer)?;
+    fans::parse_general(&text).map_err(serde::de::Error::custom)
 }
 
 impl Default for Config {
@@ -46,6 +65,12 @@ impl Default for Config {
             ignore: Vec::new(),
             notifications: true,
             debug: false,
+            fans_while_folding: None,
+            fans_after_folding: AfterFolding::Back,
+            fan_app: AppKind::Auto,
+            fan_command_up: String::new(),
+            fan_command_down: String::new(),
+            fan_command_read: String::new(),
         }
     }
 }
@@ -66,6 +91,9 @@ pub struct Paths {
     /// as the package's /etc/xdg/autostart/fah-tray.desktop replaces it, so
     /// one with `Hidden=true` turns starting at login off (desktop.rs).
     pub autostart_file: Option<PathBuf>,
+    /// ~/.config/fah-tray/coolercontrol-token: CoolerControl's access
+    /// token, readable only by you (fans/coolercontrol.rs).
+    pub coolercontrol_token: Option<PathBuf>,
 }
 
 impl Paths {
@@ -77,7 +105,10 @@ impl Paths {
             state_dir: base_dir("XDG_STATE_HOME", ".local/state").map(|dir| dir.join("fah-tray")),
             schedule_file: config.clone().map(|dir| dir.join("fah-tray/schedule.toml")),
             cause_cache: crate::causes::cache_file(),
-            autostart_file: config.map(|dir| dir.join("autostart/fah-tray.desktop")),
+            autostart_file: config
+                .clone()
+                .map(|dir| dir.join("autostart/fah-tray.desktop")),
+            coolercontrol_token: config.map(|dir| dir.join("fah-tray/coolercontrol-token")),
         }
     }
 }

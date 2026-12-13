@@ -8,6 +8,7 @@
 //! drift apart.
 
 use crate::config::Config;
+use crate::fans::{self, AfterFolding, AppKind, Goal};
 
 /// The settings that are a number.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,6 +83,132 @@ pub enum Change {
     AddIgnored(String),
     RemoveIgnored(String),
     ResetToDefaults,
+    /// "Fans while folding": `None` for off.
+    Fans(Option<Goal>),
+    /// "After folding, fans go".
+    FansAfter(AfterFolding),
+    /// "Fan app".
+    FanApp(AppKind),
+    /// One of the custom commands.
+    FanCommand(FanCommand, String),
+    /// CoolerControl's access token, kept in a file of its own (never in
+    /// the settings file).
+    CoolerControlToken(String),
+}
+
+/// The fan settings' names and descriptions.
+pub const FANS_NAME: &str = "Fans while folding";
+pub const FANS_DESCRIPTION: &str = "Turn the laptop's fans up through your fan app while the \
+     client folds, and put them back about a minute after it stops; schedules can choose their \
+     own.";
+pub const FANS_AFTER_NAME: &str = "After folding, fans go";
+pub const FANS_AFTER_DESCRIPTION: &str = "Where the fans go when folding stops: back to how they \
+     were before the tray turned them up, or to the fan app's automatic mode.";
+pub const FAN_APP_NAME: &str = "Fan app";
+pub const FAN_APP_DESCRIPTION: &str = "The fan-control app the tray asks to change the fans; only \
+     DAMX has been tried on a real laptop, the others are marked untested.";
+pub const MEASURE_NAME: &str = "Measure fan speeds…";
+pub const MEASURE_DESCRIPTION: &str = "Spins the fans up and down for two or three minutes (only \
+     on AC power) to learn which RPM each level gives on this laptop.";
+
+/// The custom commands (fans/custom.rs).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FanCommand {
+    Up,
+    Down,
+    Read,
+}
+
+impl FanCommand {
+    pub const ALL: [FanCommand; 3] = [FanCommand::Up, FanCommand::Down, FanCommand::Read];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            FanCommand::Up => "Command to turn the fans up",
+            FanCommand::Down => "Command to put the fans back",
+            FanCommand::Read => "Command to read the fans",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            FanCommand::Up => {
+                "Runs to turn the fans up; {percent} becomes the level (1 to 100) and {rpm} the \
+                 target in RPM (or max)."
+            }
+            FanCommand::Down => "Runs to put the fans back, also when the tray quits.",
+            FanCommand::Read => {
+                "Optional: prints what the fans are set to now, so the tray can tell when you \
+                 changed them yourself."
+            }
+        }
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            FanCommand::Up => "fan_command_up",
+            FanCommand::Down => "fan_command_down",
+            FanCommand::Read => "fan_command_read",
+        }
+    }
+
+    pub fn get(self, config: &Config) -> &str {
+        match self {
+            FanCommand::Up => &config.fan_command_up,
+            FanCommand::Down => &config.fan_command_down,
+            FanCommand::Read => &config.fan_command_read,
+        }
+    }
+
+    pub fn set(self, config: &mut Config, command: String) {
+        match self {
+            FanCommand::Up => config.fan_command_up = command,
+            FanCommand::Down => config.fan_command_down = command,
+            FanCommand::Read => config.fan_command_read = command,
+        }
+    }
+
+    /// Checks a typed command; returns it without surrounding spaces.
+    pub fn check(self, text: &str) -> Result<String, String> {
+        let command = text.trim();
+        if command.contains(['\n', '\r']) {
+            return Err("Put the command on one line.".to_string());
+        }
+        match self {
+            FanCommand::Up if !command.contains("{percent}") && !command.contains("{rpm}") => Err(
+                "The command needs {percent} or {rpm} where the level or speed goes, such as: \
+                 myfans set {percent}"
+                    .to_string(),
+            ),
+            FanCommand::Down if command.is_empty() => {
+                Err("Enter the command that puts the fans back.".to_string())
+            }
+            _ => Ok(command.to_string()),
+        }
+    }
+}
+
+/// Checks a typed RPM target, up to `top` (the fastest the fans went when
+/// measured) if known.
+pub fn check_rpm(text: &str, top: Option<u32>) -> Result<u32, String> {
+    let (min, max) = fans::RPM_RANGE;
+    let max = top.map_or(max, |top| top.clamp(min, max));
+    let wanted = format!("Enter a whole number of RPM from {min} to {max}.");
+    let text = text.trim().replace(',', "");
+    match text.parse::<u32>() {
+        Ok(rpm) if (min..=max).contains(&rpm) => Ok(rpm),
+        Ok(_) => Err(format!("{text} is out of range. {wanted}")),
+        Err(_) => Err(wanted),
+    }
+}
+
+/// Checks a typed level in percent.
+pub fn check_percent(text: &str) -> Result<u8, String> {
+    let wanted = "Enter a whole number from 1 to 100.".to_string();
+    match text.trim().trim_end_matches('%').trim().parse::<u8>() {
+        Ok(percent) if (1..=100).contains(&percent) => Ok(percent),
+        _ => Err(wanted),
+    }
 }
 
 /// The name and description of the ignore list.
@@ -316,6 +443,52 @@ pub fn file_text(config: &Config) -> String {
         Switch::Notifications.description(),
         &format!("notifications = {}", config.notifications),
     );
+    setting(
+        &mut text,
+        FANS_NAME,
+        &format!(
+            "{FANS_DESCRIPTION} \"off\", \"max\" (the fan app's Max mode), a speed such as \
+             \"6000 rpm\" for both fans (from {} to {}; measure the fan speeds first), or, \
+             where the fan speeds cannot be read, a level such as \"70%\".",
+            fans::RPM_RANGE.0,
+            fans::RPM_RANGE.1
+        ),
+        &format!(
+            "fans_while_folding = {}",
+            quoted(&fans::general_key(config.fans_while_folding))
+        ),
+    );
+    setting(
+        &mut text,
+        FANS_AFTER_NAME,
+        &format!("{FANS_AFTER_DESCRIPTION} \"back\" or \"auto\"."),
+        &format!(
+            "fans_after_folding = \"{}\"",
+            config.fans_after_folding.key()
+        ),
+    );
+    let apps: Vec<String> = AppKind::ALL
+        .iter()
+        .map(|kind| format!("\"{}\"", kind.key()))
+        .collect();
+    setting(
+        &mut text,
+        FAN_APP_NAME,
+        &format!(
+            "{FAN_APP_DESCRIPTION} One of {} (\"auto\" uses the first one found running; \
+             \"custom\" uses the commands below).",
+            apps.join(", ")
+        ),
+        &format!("fan_app = \"{}\"", config.fan_app.key()),
+    );
+    for command in FanCommand::ALL {
+        setting(
+            &mut text,
+            command.name(),
+            command.description(),
+            &format!("{} = {}", command.key(), quoted(command.get(config))),
+        );
+    }
     // The command to read the log goes on a line of its own.
     let about = format!("{} Read it with:", Switch::Debug.description());
     let line = format!(
@@ -375,6 +548,12 @@ mod tests {
             ],
             notifications: false,
             debug: true,
+            fans_while_folding: Some(Goal::Rpm(6000)),
+            fans_after_folding: AfterFolding::Auto,
+            fan_app: AppKind::CoolerControl,
+            fan_command_up: "myfans set {percent} --name \"x\"".to_string(),
+            fan_command_down: "myfans auto".to_string(),
+            fan_command_read: String::new(),
         };
         assert_eq!(parse(&file_text(&config)), Ok(config));
         assert_eq!(parse(&file_text(&Config::default())), Ok(Config::default()));
@@ -427,6 +606,42 @@ mod tests {
         assert!(check_program_name("a*b").is_err());
         assert!(check_program_name("two\nlines").is_err());
         assert!(check_program_name(&"x".repeat(41)).is_err());
+    }
+
+    #[test]
+    fn the_fan_settings_in_the_file() {
+        let text = file_text(&Config::default());
+        assert!(text.contains("\nfans_while_folding = \"off\"\n"), "{text}");
+        assert!(text.contains("\nfans_after_folding = \"back\"\n"));
+        assert!(text.contains("\nfan_app = \"auto\"\n"));
+        assert!(text.contains("\nfan_command_up = \"\"\n"));
+        for (key, value) in [("max", Some(Goal::Max)), ("70%", Some(Goal::Percent(70)))] {
+            let config = parse(&format!("fans_while_folding = \"{key}\"\n")).unwrap();
+            assert_eq!(config.fans_while_folding, value);
+        }
+        let problem = parse("fans_while_folding = \"loud\"\n").unwrap_err();
+        assert!(problem.contains("not a fan setting"), "{problem}");
+        assert!(parse("fan_app = \"fancy\"\n").is_err());
+    }
+
+    #[test]
+    fn checking_fan_values() {
+        assert_eq!(check_rpm("6,000", Some(7000)), Ok(6000));
+        assert_eq!(
+            check_rpm("8000", Some(7000)),
+            Err("8000 is out of range. Enter a whole number of RPM from 500 to 7000.".to_string())
+        );
+        assert!(check_rpm("fast", None).is_err());
+        assert_eq!(check_percent(" 70% "), Ok(70));
+        assert!(check_percent("0").is_err());
+        assert_eq!(
+            FanCommand::Up.check(" myfans {percent} "),
+            Ok("myfans {percent}".to_string())
+        );
+        assert!(FanCommand::Up.check("myfans max").is_err());
+        assert!(FanCommand::Down.check("  ").is_err());
+        assert_eq!(FanCommand::Read.check(""), Ok(String::new()));
+        assert!(FanCommand::Read.check("a\nb").is_err());
     }
 
     #[test]
