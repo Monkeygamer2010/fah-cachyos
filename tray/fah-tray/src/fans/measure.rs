@@ -1,0 +1,409 @@
+//! "Measure fan speeds…": finds out which RPM each fan level gives on this
+//! laptop, for rpm.rs to turn RPM targets into levels.
+//!
+//! Only on AC power, and only after you agreed to a warning: the fans
+//! spin up and down for two or three minutes. It sets both fans to 10%,
+//! 20%, … 90% and the top level, waits each time until the speed has
+//! settled, and reads every fan's RPM. Then it looks for the lowest level
+//! that still spins each fan, and measures the app's Max mode separately.
+//! Whoever calls `measure` puts the fans back afterwards, also when it was
+//! cancelled or failed.
+
+use crate::fans::Setting;
+use crate::fans::rpm::{self, FanTable, Sensor, Table};
+
+/// The levels measured first, before the top level.
+const STEPS: [u8; 9] = [10, 20, 30, 40, 50, 60, 70, 80, 90];
+
+/// Below this a fan counts as standing still (some report a few RPM).
+const SPINNING: u32 = 200;
+
+/// How often to read the speed while it settles, and how many readings to
+/// wait for at most (after that the last one counts).
+const READ_EVERY: u64 = 2;
+const MOST_READINGS: usize = 15;
+
+/// At most this many extra steps to find the lowest spinning level.
+const LOWEST_SEARCH_STEPS: usize = 4;
+
+/// What measuring needs from the world. The fan thread provides the real
+/// one; the tests a pretend laptop.
+pub trait Probe {
+    /// Sets the fans through the fan app.
+    fn set(&mut self, setting: &Setting) -> Result<(), String>;
+    /// Reads each fan's RPM.
+    fn rpm(&mut self) -> Vec<Option<u32>>;
+    /// Waits; `false` if measuring was cancelled meanwhile.
+    fn wait(&mut self, seconds: u64) -> bool;
+    /// The laptop runs on AC power.
+    fn on_ac(&mut self) -> bool;
+    /// Says how far it got, for the tooltip: "Measuring fan speeds: 40%".
+    fn progress(&mut self, text: &str);
+}
+
+/// Why measuring stopped without a table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Stopped {
+    /// You cancelled it.
+    Cancelled,
+    /// Something went wrong, in plain words.
+    Failed(String),
+}
+
+/// Everything about the app that measuring needs.
+pub struct Measuring<'a> {
+    /// "damx", stored with the table.
+    pub app: &'a str,
+    pub sensors: &'a [Sensor],
+    /// The highest custom level: 99 for DAMX (100 for both fans would be
+    /// its Max mode), 100 for the others.
+    pub top_level: u8,
+    /// The app has a Max mode of its own (DAMX), measured separately.
+    pub has_max_mode: bool,
+    /// Now, in seconds since 1970, stored with the table.
+    pub now: i64,
+}
+
+/// Measures, and returns the table.
+pub fn measure(probe: &mut dyn Probe, measuring: &Measuring) -> Result<Table, Stopped> {
+    let count = measuring.sensors.len();
+    if count == 0 {
+        return Err(Stopped::Failed(
+            "no fan speed sensors were found, so speeds cannot be measured".to_string(),
+        ));
+    }
+    let mut points: Vec<Vec<(u8, u32)>> = vec![Vec::new(); count];
+    let mut levels: Vec<u8> = STEPS.to_vec();
+    levels.push(measuring.top_level);
+    let total = levels.len() + LOWEST_SEARCH_STEPS + usize::from(measuring.has_max_mode);
+    let mut done = 0;
+
+    for level in levels {
+        done += 1;
+        let speeds = step(
+            probe,
+            &Setting::Levels(vec![level; count]),
+            count,
+            done,
+            total,
+        )?;
+        for (fan, rpm) in speeds.into_iter().enumerate() {
+            points[fan].push((level, rpm));
+        }
+    }
+
+    // The lowest level that still spins each fan: between the highest
+    // measured level where it stood still and the lowest where it spun.
+    for _ in 0..LOWEST_SEARCH_STEPS {
+        let Some(level) = next_lowest_probe(&points) else {
+            break;
+        };
+        done += 1;
+        let speeds = step(
+            probe,
+            &Setting::Levels(vec![level; count]),
+            count,
+            done,
+            total,
+        )?;
+        for (fan, rpm) in speeds.into_iter().enumerate() {
+            points[fan].push((level, rpm));
+            points[fan].sort();
+        }
+    }
+
+    let mut max_mode = vec![0; count];
+    if measuring.has_max_mode {
+        done += 1;
+        max_mode = step(probe, &Setting::Max, count, done, total)?;
+    }
+
+    let fans = measuring
+        .sensors
+        .iter()
+        .zip(points)
+        .zip(max_mode)
+        .map(|((sensor, mut points), max_mode_rpm)| {
+            points.sort();
+            points.dedup_by_key(|(level, _)| *level);
+            let lowest_spinning = points
+                .iter()
+                .find(|(_, rpm)| *rpm >= SPINNING)
+                .map(|(level, _)| *level);
+            let top = points.iter().map(|(_, rpm)| *rpm).max().unwrap_or(0);
+            FanTable {
+                sensor: sensor.clone(),
+                points,
+                lowest_spinning,
+                max_mode_rpm: max_mode_rpm.max(top),
+            }
+        })
+        .collect::<Vec<_>>();
+    if fans.iter().all(|fan| fan.lowest_spinning.is_none()) {
+        return Err(Stopped::Failed(
+            "the fans never seemed to spin: the speed sensors may belong to something else"
+                .to_string(),
+        ));
+    }
+    Ok(Table {
+        app: measuring.app.to_string(),
+        measured_at: measuring.now,
+        fans,
+        learned: Default::default(),
+    })
+}
+
+/// Sets one level, waits until every fan's speed has settled, and returns
+/// the speeds.
+fn step(
+    probe: &mut dyn Probe,
+    setting: &Setting,
+    count: usize,
+    done: usize,
+    total: usize,
+) -> Result<Vec<u32>, Stopped> {
+    if !probe.on_ac() {
+        return Err(Stopped::Failed(
+            "the charger was unplugged; measure again on AC power".to_string(),
+        ));
+    }
+    probe.progress(&format!(
+        "Measuring fan speeds: step {done} of {total} ({})",
+        setting.words(&[])
+    ));
+    probe.set(setting).map_err(Stopped::Failed)?;
+    let mut history: Vec<Vec<u32>> = vec![Vec::new(); count];
+    for _ in 0..MOST_READINGS {
+        if !probe.wait(READ_EVERY) {
+            return Err(Stopped::Cancelled);
+        }
+        let speeds = probe.rpm();
+        if speeds.iter().all(Option::is_none) {
+            return Err(Stopped::Failed(
+                "the fan speed sensors stopped answering".to_string(),
+            ));
+        }
+        for (fan, rpm) in speeds.into_iter().enumerate().take(count) {
+            history[fan].push(rpm.unwrap_or(0));
+        }
+        if history.iter().all(|readings| rpm::settled(readings)) {
+            break;
+        }
+    }
+    Ok(history
+        .into_iter()
+        .map(|readings| readings.last().copied().unwrap_or(0))
+        .collect())
+}
+
+/// The next level to try when looking for the lowest spinning level: the
+/// middle of the widest gap, over all fans, between a level where the fan
+/// stood still (or 0) and the lowest where it spun. `None` when every gap
+/// is down to one step.
+fn next_lowest_probe(points: &[Vec<(u8, u32)>]) -> Option<u8> {
+    points
+        .iter()
+        .filter_map(|fan| {
+            let lowest_spinning = fan
+                .iter()
+                .filter(|(_, rpm)| *rpm >= SPINNING)
+                .map(|(level, _)| *level)
+                .min()?;
+            let still = fan
+                .iter()
+                .filter(|(level, rpm)| *rpm < SPINNING && *level < lowest_spinning)
+                .map(|(level, _)| *level)
+                .max()
+                .unwrap_or(0);
+            (lowest_spinning - still > 1).then_some((still, lowest_spinning))
+        })
+        .max_by_key(|(still, spinning)| spinning - still)
+        .map(|(still, spinning)| (still + spinning) / 2)
+        .filter(|level| *level >= 1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A pretend laptop: two fans whose speed follows the level, reaching it
+    /// gradually (half the remaining way at each reading), and which stand
+    /// still below 7% (CPU) and 12% (GPU). Max mode spins faster than 100%.
+    struct PretendLaptop {
+        setting: Setting,
+        speeds: Vec<f64>,
+        /// Waits allowed before "Cancel" is chosen; `None` for never.
+        cancel_after: Option<usize>,
+        unplug_after: Option<usize>,
+        waits: usize,
+        sets: Vec<Setting>,
+        progress: Vec<String>,
+    }
+
+    impl PretendLaptop {
+        fn new() -> PretendLaptop {
+            PretendLaptop {
+                setting: Setting::Auto,
+                speeds: vec![2000.0, 1800.0],
+                cancel_after: None,
+                unplug_after: None,
+                waits: 0,
+                sets: Vec::new(),
+                progress: Vec::new(),
+            }
+        }
+
+        /// Where each fan is heading at the current setting.
+        fn targets(&self) -> Vec<f64> {
+            let stops = [7u8, 12];
+            match &self.setting {
+                Setting::Max => vec![6200.0, 5800.0],
+                Setting::Levels(levels) => levels
+                    .iter()
+                    .zip(stops)
+                    .zip([52.0, 45.0])
+                    .map(|((level, stop), per_level)| {
+                        if *level < stop {
+                            0.0
+                        } else {
+                            900.0 + per_level * f64::from(*level)
+                        }
+                    })
+                    .collect(),
+                _ => vec![2000.0, 1800.0],
+            }
+        }
+    }
+
+    impl Probe for PretendLaptop {
+        fn set(&mut self, setting: &Setting) -> Result<(), String> {
+            self.setting = setting.clone();
+            self.sets.push(setting.clone());
+            Ok(())
+        }
+        fn rpm(&mut self) -> Vec<Option<u32>> {
+            let targets = self.targets();
+            for (speed, target) in self.speeds.iter_mut().zip(targets) {
+                *speed += (target - *speed) / 2.0;
+            }
+            self.speeds
+                .iter()
+                .map(|speed| Some(*speed as u32))
+                .collect()
+        }
+        fn wait(&mut self, _seconds: u64) -> bool {
+            self.waits += 1;
+            self.cancel_after.is_none_or(|limit| self.waits <= limit)
+        }
+        fn on_ac(&mut self) -> bool {
+            self.unplug_after.is_none_or(|limit| self.waits < limit)
+        }
+        fn progress(&mut self, text: &str) {
+            self.progress.push(text.to_string());
+        }
+    }
+
+    fn sensors() -> Vec<Sensor> {
+        ["CPU fan", "GPU fan"]
+            .iter()
+            .enumerate()
+            .map(|(index, label)| Sensor {
+                device: "acer".to_string(),
+                file: format!("fan{}_input", index + 1),
+                label: (*label).to_string(),
+            })
+            .collect()
+    }
+
+    fn damx(sensors: &[Sensor]) -> Measuring<'_> {
+        Measuring {
+            app: "damx",
+            sensors,
+            top_level: 99,
+            has_max_mode: true,
+            now: 1_800_000_000,
+        }
+    }
+
+    #[test]
+    fn measures_every_step_the_lowest_level_and_max_mode() {
+        let mut laptop = PretendLaptop::new();
+        let sensors = sensors();
+        let table = measure(&mut laptop, &damx(&sensors)).unwrap();
+        assert_eq!(table.app, "damx");
+        assert_eq!(table.fans.len(), 2);
+        let cpu = &table.fans[0];
+        // 10% gives about 900 + 520 = 1,420 RPM.
+        let at_10 = cpu.points.iter().find(|(level, _)| *level == 10).unwrap().1;
+        assert!((1380..=1480).contains(&at_10), "{at_10}");
+        assert_eq!(cpu.lowest_spinning, Some(7));
+        assert_eq!(table.fans[1].lowest_spinning, Some(12));
+        assert!(cpu.max_mode_rpm > cpu.top_rpm());
+        // Never 100% for both (DAMX's Max mode) as a step, and Max at the end.
+        assert!(!laptop.sets.contains(&Setting::Levels(vec![100, 100])));
+        assert_eq!(laptop.sets.last(), Some(&Setting::Max));
+        assert!(laptop.progress[0].starts_with("Measuring fan speeds: step 1 of"));
+        // And the table turns targets into sensible levels.
+        let levels = table.levels_for(3500);
+        assert!((48..=52).contains(&levels[0]), "{levels:?}");
+    }
+
+    #[test]
+    fn never_sends_zero_which_would_mean_automatic() {
+        let mut laptop = PretendLaptop::new();
+        let sensors = sensors();
+        measure(&mut laptop, &damx(&sensors)).unwrap();
+        for setting in &laptop.sets {
+            if let Setting::Levels(levels) = setting {
+                assert!(levels.iter().all(|level| *level >= 1), "{levels:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn cancelling_stops_at_once() {
+        let mut laptop = PretendLaptop::new();
+        laptop.cancel_after = Some(5);
+        let sensors = sensors();
+        assert_eq!(
+            measure(&mut laptop, &damx(&sensors)).unwrap_err(),
+            Stopped::Cancelled
+        );
+        assert!(laptop.sets.len() <= 3);
+    }
+
+    #[test]
+    fn unplugging_the_charger_stops_it() {
+        let mut laptop = PretendLaptop::new();
+        laptop.unplug_after = Some(8);
+        let sensors = sensors();
+        assert_eq!(
+            measure(&mut laptop, &damx(&sensors)).unwrap_err(),
+            Stopped::Failed("the charger was unplugged; measure again on AC power".to_string())
+        );
+    }
+
+    #[test]
+    fn without_sensors_there_is_nothing_to_measure() {
+        let mut laptop = PretendLaptop::new();
+        let error = measure(&mut laptop, &damx(&[])).unwrap_err();
+        assert!(matches!(error, Stopped::Failed(text) if text.contains("no fan speed sensors")));
+        assert!(laptop.sets.is_empty());
+    }
+
+    #[test]
+    fn apps_without_a_max_mode_go_to_100() {
+        let mut laptop = PretendLaptop::new();
+        let sensors = sensors();
+        let measuring = Measuring {
+            app: "nbfc",
+            top_level: 100,
+            has_max_mode: false,
+            ..damx(&sensors)
+        };
+        let table = measure(&mut laptop, &measuring).unwrap();
+        assert!(laptop.sets.contains(&Setting::Levels(vec![100, 100])));
+        assert!(!laptop.sets.contains(&Setting::Max));
+        assert_eq!(table.fans[0].max_mode_rpm, table.fans[0].top_rpm());
+    }
+}

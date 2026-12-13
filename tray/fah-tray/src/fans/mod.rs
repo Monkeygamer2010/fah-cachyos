@@ -25,7 +25,9 @@ pub mod commands;
 pub mod coolercontrol;
 pub mod custom;
 pub mod damx;
+pub mod measure;
 pub mod nbfc;
+pub mod rpm;
 
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
