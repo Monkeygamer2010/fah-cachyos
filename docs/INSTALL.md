@@ -936,8 +936,9 @@ window, the fan speed controls show):
 systemctl status damx-daemon
 ```
 
-Max is DAMX's Max mode, which can spin the fans faster than 100% in its
-custom mode. In DAMX's **Quiet** and **Low-power** profiles the tray does
+Max is DAMX's Max mode, which can spin the fans faster than any level in
+its custom mode; levels and speeds in RPM stay at 99% or below, so only
+Max uses Max mode. In DAMX's **Quiet** and **Low-power** profiles the tray does
 not turn the fans up, as DAMX itself hides fan control there. If you change
 the fans in DAMX while the tray has them up, the tray leaves them alone. If
 putting the fans back fails with "Invalid argument", see
@@ -976,8 +977,9 @@ asusctl fan-curve --get-enabled
 
 ASUS laptops have no single fan level, so the tray gives every fan a flat
 curve at the level it needs, on the active profile, and turns the curves
-on; for automatic it turns them off. Your own curves are saved first and
-put back afterwards.
+on; for automatic it turns them off. Your own curves, also ones that are
+switched off, are saved first and put back afterwards, points and
+switches as they were.
 
 ### CoolerControl
 
@@ -990,7 +992,11 @@ access token…** and paste it. The tray keeps it in
 
 The tray changes only CoolerControl channels named "fan…" that can be set
 by hand, never pumps. CoolerControl's own Modes can also change those
-channels; the tray then counts that as your change.
+channels; the tray then counts that as your change. It sends the token
+only to `localhost`, never through a proxy, and only while root's
+CoolerControl service holds the port (so that no other program on the
+computer can receive it while CoolerControl is stopped). A new token
+pasted in Settings is used at once.
 
 ### Custom commands
 
@@ -999,8 +1005,10 @@ three command entries below it:
 
 - **Command to turn the fans up**: where it says `{percent}`, the level (1
   to 100) is filled in; where it says `{rpm}`, the target speed in RPM (or
-  `max`). A command with `{rpm}` and no `{percent}` gets the speed
-  directly, so no measuring is needed for it.
+  `max`). Use one of them, not both. A command with `{rpm}` gets the speed
+  directly, so no measuring is needed for it. A command that ends while
+  something it started keeps running is stopped after 15 seconds, with
+  everything it started.
 - **Command to put the fans back**: also run when the tray quits.
 - **Command to read the fans** (optional): it should print what the fans
   are set to now. Without it, the tray cannot tell whether you changed the
@@ -1021,11 +1029,13 @@ laptops at different speeds. **Settings → Measure fan speeds → Measure
 now…** finds out which speed each level gives on this laptop:
 
 - Plug in the charger first: measuring only runs on AC power, and
-  unplugging stops it.
+  unplugging stops it. (On a laptop that only reports USB-C chargers, the
+  battery must say it is charging or full.)
 - After a warning, the fans spin up and down, loudly, for two or three
   minutes. Folding goes on meanwhile.
 - **Stop measuring** in the same submenu stops it. Either way the fans go
-  back to how they were.
+  back to how they were. If a fan's speed sensor stops answering, measuring
+  stops too, rather than saving a wrong speed.
 
 Afterwards Settings shows each fan's top speed ("CPU fan up to 5,400 RPM
 (Max mode 6,100)"), and **Fans while folding** offers speeds up to it. The
@@ -1038,9 +1048,17 @@ to measure now. It never measures without asking.
 
 ### Safety
 
-- The tray puts the fans back when it quits, at logout and at shutdown.
-- If it crashed or the laptop lost power while the fans were up, it
-  remembers that (`~/.local/state/fah-tray/fan-state.json`) and puts them
-  back at the next start, or within a minute while you are logged out if
-  **Run schedules when logged out** is on.
+- The tray puts the fans back when it quits, at logout and at shutdown. It
+  reads the fan app first: a change you made a moment ago stays.
+- Before it turns the fans up, and before measuring, it notes in
+  `~/.local/state/fah-tray/fan-state.json` what to put back. If it crashed
+  or the laptop lost power meanwhile, it puts the fans back at the next
+  start, or within a minute while you are logged out if **Run schedules
+  when logged out** is on. A put-back that fails stays noted until it
+  works.
+- If you switch fan apps while a put-back is waiting, it is done with the
+  app that turned the fans up, never with the new one.
+- On a laptop that only reports USB-C chargers, the fans count as on
+  battery unless a charger is online or the battery says it is charging
+  or full.
 - To put them back by hand at any time: choose Auto in your fan app.

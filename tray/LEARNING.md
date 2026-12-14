@@ -939,14 +939,23 @@ points along a straight line. After the levels are set, `Correction`
 waits until three readings agree, then `nudge`s the levels at most three
 times.
 
-**Quitting cleanly on a signal.** When you log out, systemd sends the
-tray SIGTERM. `main.rs` blocks SIGTERM, SIGINT and SIGHUP for every
-thread (`libc::pthread_sigmask`, before any thread starts, because new
-threads inherit the mask), and one thread waits for them with
-`libc::sigwait`, then sends `CloseTray` like the menu's Quit. These are
-C functions, so they are called in `unsafe` blocks, each with a comment
-saying why it is sound. [Unsafe
+**Quitting cleanly on a signal.** When you log out, the tray gets
+SIGTERM. `quit_signals.rs` installs a signal handler for SIGTERM, SIGINT
+and SIGHUP with `libc::sigaction`. A handler can interrupt any code at
+any moment, so it may do almost nothing: this one only writes one byte
+to a pipe (`libc::pipe2`), and a thread that reads the other end sends
+`CloseTray` like the menu's Quit. Why not block the signals and wait for
+them with `sigwait`? Every program the tray starts would inherit the
+blocked signals (Rust's `Command` keeps the mask), and ignore SIGTERM at
+logout; handlers, unlike the mask, are reset when a program starts.
+These are C functions, so they are called in `unsafe` blocks, each with
+a comment saying why it is sound. [Unsafe
 Rust](https://doc.rust-lang.org/book/ch20-01-unsafe-rust.html)
+
+The test for it runs the test program a second time
+(`std::env::current_exe()`), so that the handlers are installed only in
+that process, starts `cat /proc/self/status` from it and reads which
+signals `cat` has blocked.
 
 **Tests that never touch real fans.** `damx.rs` has a `FakeDaemon`: a
 real Unix socket in a temporary folder, answering like DAMX's daemon

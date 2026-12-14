@@ -413,7 +413,7 @@ days = ["mon", "tue", "wed", "thu", "fri"]
 windows = [{ start = "06:00", end = "23:00" }]
 end_action = "finish"       # or "pause"
 cause = "usual"             # or e.g. "cancer"
-fans = "general"            # or "max", "6000 rpm", "70%", "leave"
+fans = "max"                # or "6000 rpm", "70%", "leave"; left out: "general"
 
 [[schedule]]
 name = "Movie night"
@@ -426,7 +426,9 @@ fans = "leave"
 ```
 
 Times are in 24-hour form in the file. `fans` may be left out: it is then
-"general". What the tray remembers between
+"general" (the setting **Fans while folding**), and the tray leaves it out
+when it writes the file, so that tray 0.4.0 can still read it if you go
+back. What the tray remembers between
 checks (the last check, the cause to switch back to, a change waiting to
 be made) is in `~/.local/state/fah-tray/schedule-state.json`.
 
@@ -483,7 +485,9 @@ decides, as for the cause.
   set remembered fan speeds again when the charger changes).
 - **Never on battery.** On battery the fans are not turned up, and fans the
   tray turned up go back at once; they go up again when the charger is
-  back, if something still wants them up.
+  back, if something still wants them up. (On a laptop that only reports
+  USB-C chargers, the fans count as on battery unless a charger is online
+  or the battery says it is charging or full.)
 - **DAMX's Quiet and Low-power profiles**: the fans are not turned up (DAMX
   hides Max and manual fan control in Quiet too), and the tooltip says so.
   Switching to Quiet while the tray has them up counts as your change.
@@ -492,11 +496,14 @@ decides, as for the cause.
   fan app and choose Auto), and it is tried every two minutes until it
   works.
 - **Safety.** The tray puts the fans back when it quits, also at logout
-  and shutdown. It remembers in `~/.local/state/fah-tray/fan-state.json`
-  that it changed them, so after a crash, logout or reboot the tray (or the
-  logged-out runner, with "Run schedules when logged out" on) puts them
-  back when nothing should hold them up any more. The record stays until
-  putting back has worked.
+  and shutdown, reading the app first so a change you made a moment ago
+  stays. Before it turns them up (and before measuring) it notes in
+  `~/.local/state/fah-tray/fan-state.json` what to put back, so after a
+  crash, logout or reboot the tray (or the logged-out runner, with "Run
+  schedules when logged out" on) puts them back when nothing should hold
+  them up any more. The record stays until putting back has worked, and
+  belongs to the app that turned the fans up: after you switch apps, that
+  app puts them back, never the new one.
 
 **RPM, not percent.** Fan apps take a level in percent, and the same level
 spins different laptops at different speeds. So the tray measures this
@@ -522,12 +529,13 @@ is the CPU fan, fan2 the GPU fan. Without any fan sensor, the menu offers
 levels in percent instead and says why.
 
 **What the tray sends to DAMX.** One JSON request per connection to
-`/var/run/DAMX.sock`, waiting for each reply before the next:
+`/var/run/DAMX.sock`, waiting at most five seconds for each whole reply
+before the next:
 `{"command": "get_all_settings", "params": {}}` to read the fan levels
 (`fan_speed`, which DAMX reports as text) and the thermal profile, and
 `{"command": "set_fan_speed", "params": {"cpu": 70, "gpu": 70}}` to set
 them (numbers, not text). 0,0 is automatic; 100,100 is the firmware's Max
-mode; 1 to 100 are custom levels. Every reply's "success" is checked. DAMX
+mode, sent only for Max; levels and speeds in RPM stay between 1 and 99. Every reply's "success" is checked. DAMX
 writes each request to its log, so while the tray has the fans up it reads
 them every 30 seconds, not more often.
 

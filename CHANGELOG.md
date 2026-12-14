@@ -49,7 +49,10 @@ To update, see [Updating](docs/INSTALL.md#8-updating).
   is tried again, and you are told.
 - **The schedule editor** has a Fans choice.
 - The tray now quits cleanly on SIGTERM, SIGINT and SIGHUP, like the
-  menu's Quit.
+  menu's Quit (through a signal handler: programs the tray starts, such
+  as the browser or kdialog, still get these signals as usual).
+- A schedule's `fans` is written to `schedule.toml` only when it is not
+  the general setting, so going back to tray 0.4.0 keeps your schedules.
 
 ## 2026-12-10: documentation, issue form
 
