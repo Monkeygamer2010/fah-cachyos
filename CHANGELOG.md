@@ -57,8 +57,9 @@ To update, see [Updating](docs/INSTALL.md#8-updating).
   otherwise): set every schedule's Fans to the general setting in the
   editor (saving rewrites the file without the key; a hand-written
   `fans = "general"` must go too). And 0.4.0 does not put fans back: turn
-  **Fans while folding** off first and wait until the fans are back (the
-  tooltip has no Fans line any more), then go back.
+  **Fans while folding** off first, then check in your fan app that the
+  fans are back as they were (while a put-back still waits, the tooltip
+  says it could not be put back yet), then go back.
 
 ## 2026-12-10: documentation, issue form
 

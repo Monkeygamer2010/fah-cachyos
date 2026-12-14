@@ -979,8 +979,11 @@ ASUS laptops have no single fan level, so the tray gives every fan a flat
 curve at the level it needs, on the active profile, and turns the curves
 on; for automatic it turns them off. All curves are saved first, as
 they are (switched on or off, flat or not, with their own temperatures),
-and put back afterwards. asusd keeps levels in steps of 1/255 and shows
-them in percent, so a level can come back a percent off.
+and put back afterwards, to that profile by name. If you switch to
+another profile while the tray has the fans up, the tray leaves that
+profile's curves alone (they were never saved) and changes nothing until
+you are back on the first. asusd keeps levels in steps of 1/255 and
+shows them in percent, so a level can come back a percent off.
 
 ### CoolerControl
 
@@ -993,13 +996,17 @@ access token…** and paste it. The tray keeps it in
 
 The tray changes only CoolerControl channels named "fan…" that can be set
 by hand, never pumps. CoolerControl's own Modes can also change those
-channels; the tray then counts that as your change. It sends the token
+channels; the tray then counts that as your change. A fan channel that
+appears while the tray has the fans up is left alone, and the tray
+changes nothing more until the fans go back; "automatic" afterwards
+means the channels the tray changed, not others. It sends the token
 only to `localhost`, never through a proxy, and checks just before each
-request that root's CoolerControl service holds the port, so the token is
-not sent while another program listens there. (The check and the request
-are two steps: a program that took the port in the moment between them,
-while CoolerControl restarts, could still receive it.) A new token pasted
-in Settings is used at once.
+request that the program listening on that port runs as root, so the
+token is not sent to a program of an ordinary user. (It cannot tell
+CoolerControl from another root service on that port. And the check and
+the request are two steps: a program that took the port in the moment
+between them, while CoolerControl restarts, could still receive it.) A
+new token pasted in Settings is used at once.
 
 ### Custom commands
 

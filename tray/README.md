@@ -431,8 +431,8 @@ when it writes the file. Tray 0.4.0 refuses the whole file if any schedule
 has a `fans` key: before going back to it, set every schedule's Fans to
 the general setting in the editor (saving rewrites the file without the
 key; remove a hand-written `fans = "general"` too), turn **Fans while
-folding** off, and wait until the fans are back (0.4.0 does not put them
-back). What the tray remembers between
+folding** off, and check in your fan app that the fans are back as they
+were (0.4.0 does not put them back). What the tray remembers between
 checks (the last check, the cause to switch back to, a change waiting to
 be made) is in `~/.local/state/fah-tray/schedule-state.json`.
 
