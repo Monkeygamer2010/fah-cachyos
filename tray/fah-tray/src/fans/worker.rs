@@ -274,6 +274,17 @@ fn shows(app: &mut dyn FanApp) -> Option<Setting> {
     app.read().ok().and_then(|reading| reading.setting)
 }
 
+/// What the app shows now (after a write that failed), if it can say and
+/// still shows where the tray holds the fans (`scope`): a reading of
+/// another asusctl profile says nothing about the one the tray changed.
+fn shows_within(app: &mut dyn FanApp, scope: Option<&Setting>) -> Option<Setting> {
+    let shown = shows(app)?;
+    match scope {
+        Some(scope) if !app.covers(scope) => None,
+        _ => Some(shown),
+    }
+}
+
 /// What the app shows right after it took `asked`: what it reads, or
 /// `asked` itself for an app that cannot say what it is set to (a custom
 /// command without a read command). `None` if the read failed: what it
@@ -847,13 +858,18 @@ impl Worker {
                     self.blocked = Some(FanLine::NoApp(problem));
                     return;
                 }
+                let scope = if raise {
+                    before.clone()
+                } else {
+                    snapshot.held.as_ref().map(|held| scope_of(held).clone())
+                };
                 let Some(app) = self.app.as_mut() else { return };
                 if let Err(problem) = app.set(&setting, rpm) {
                     log.push(format!("{name} did not turn the fans up: {problem}"));
                     self.blocked = Some(FanLine::NoApp(problem));
                     // It may have changed some fans and not others (NBFC and
                     // CoolerControl set one fan at a time).
-                    let now_shows = shows(&mut **app);
+                    let now_shows = shows_within(&mut **app, scope.as_ref());
                     let unchanged = now_shows.as_ref().is_some_and(|now_shows| {
                         let old = if raise {
                             before.as_ref()
@@ -932,7 +948,7 @@ impl Worker {
                         ));
                         // Whatever it shows now is not your change; and try
                         // again after a moment.
-                        let now_shows = shows(&mut **app);
+                        let now_shows = shows_within(&mut **app, Some(scope_of(&held)));
                         if let Some(held) = self.memory.held.as_mut() {
                             held.pending = now_shows.is_none();
                             if let Some(now_shows) = now_shows {
@@ -1150,6 +1166,7 @@ impl Worker {
                     self.correction = None;
                     return;
                 }
+                let scope = self.memory.held.as_ref().map(|held| scope_of(held).clone());
                 let Some(app) = self.app.as_mut() else { return };
                 match app.set(&setting, Some(target)) {
                     Ok(()) => {
@@ -1162,7 +1179,7 @@ impl Worker {
                         log.push(format!("could not nudge the fans: {problem}"));
                         // Whatever it shows now is the tray's, not yours; if
                         // that is unknown, set the goal again next check.
-                        let now_shows = shows(&mut **app);
+                        let now_shows = shows_within(&mut **app, scope.as_ref());
                         if let Some(held) = self.memory.held.as_mut() {
                             held.pending = now_shows.is_none();
                             if let Some(now_shows) = now_shows {
@@ -1839,6 +1856,9 @@ mod tests {
                 let memory = plan::load(&path);
                 state.disk.push(memory);
             }
+            if let Some(profile) = state.switch_after_set.take() {
+                state.profile = Some(profile);
+            }
             if state.fail_sets > 0 || state.fail_setting.as_ref() == Some(setting) {
                 state.fail_sets = state.fail_sets.saturating_sub(1);
                 return Err("DAMX could not do it: Invalid argument".to_string());
@@ -1866,9 +1886,6 @@ mod tests {
             state.setting = setting.clone();
             state.sets.push(setting.clone());
             state.rpm_given.push(rpm);
-            if let Some(profile) = state.switch_after_set.take() {
-                state.profile = Some(profile);
-            }
             match state.blind_after_sets {
                 Some(0) => {
                     state.blind_after_sets = None;
@@ -1880,7 +1897,17 @@ mod tests {
             Ok(())
         }
         fn same(&self, a: &Setting, b: &Setting) -> bool {
+            let profile = |text: &str| {
+                text.split_once(": ")
+                    .map(|(profile, _)| profile.to_string())
+            };
             match (a, b) {
+                // Another profile, as asusctl: not your change.
+                (Setting::Saved(a), Setting::Saved(b))
+                    if self.state.lock().unwrap().profile.is_some() && profile(a) != profile(b) =>
+                {
+                    true
+                }
                 (Setting::Levels(a), Setting::Levels(b))
                     if self.state.lock().unwrap().per_channel =>
                 {
@@ -2942,6 +2969,57 @@ mod tests {
         rig.worker.quit(rig.now);
         assert_eq!(rig.sets(), vec![Setting::Max]);
         assert!(plan::load(&memory_file(&rig)).restore.is_some());
+    }
+
+    #[test]
+    fn a_failed_write_that_reads_back_another_profile_leaves_that_profile_alone() {
+        let mut rig = Rig::new(Some(Goal::Max));
+        rig.state.lock().unwrap().profile = Some("balanced".to_string());
+        rig.run_for(30);
+        rig.doing(Doing::Folding);
+        rig.run_for(2);
+        assert_eq!(rig.sets(), vec![Setting::Max]);
+        // After a sleep the tray sets the fans again; that write fails as
+        // you switch to Performance. Then a new goal.
+        {
+            let mut state = rig.state.lock().unwrap();
+            state.fail_sets = 1;
+            state.switch_after_set = Some("performance".to_string());
+        }
+        rig.now += 3600;
+        rig.run_for(60);
+        let settings = FanSettings {
+            general: Some(Goal::Percent(70)),
+            ..FanSettings::default()
+        };
+        rig.worker.use_settings(settings, rig.now);
+        rig.run_for(120);
+        // Nothing written to Performance.
+        assert_eq!(rig.sets(), vec![Setting::Max]);
+        rig.state.lock().unwrap().profile = Some("balanced".to_string());
+        rig.run_for(60);
+        assert_eq!(rig.setting(), Setting::Levels(vec![70, 70]));
+    }
+
+    #[test]
+    fn a_failed_raise_as_the_profile_switches_still_puts_the_first_one_back() {
+        let mut rig = Rig::new(Some(Goal::Max));
+        rig.state.lock().unwrap().profile = Some("balanced".to_string());
+        rig.run_for(30);
+        {
+            let mut state = rig.state.lock().unwrap();
+            state.fail_sets = 1;
+            state.switch_after_set = Some("performance".to_string());
+        }
+        rig.doing(Doing::Folding);
+        rig.run_for(30);
+        // Balanced may be half set: put back by name, whatever is active.
+        assert!(
+            rig.sets()
+                .contains(&Setting::Saved("balanced: Auto".to_string())),
+            "{:?}",
+            rig.sets()
+        );
     }
 
     #[test]
