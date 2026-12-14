@@ -176,15 +176,21 @@ pub const TOP_LEVEL: u8 = 99;
 
 /// The two numbers to send for a setting. `None` for a setting DAMX cannot
 /// take (a saved state of another app). Max mode only ever comes from
-/// `Setting::Max`.
+/// `Setting::Max`: levels that would both be 100 become 99. One fan at 100
+/// is a level like any other (a saved [100, 40] goes back as it was); the
+/// tray's own targets stop at TOP_LEVEL anyway (worker.rs, rpm.rs).
 pub fn levels_of(setting: &Setting) -> Option<(u8, u8)> {
     match setting {
         Setting::Auto => Some((0, 0)),
         Setting::Max => Some((100, 100)),
         Setting::Levels(levels) => {
-            let cpu = *levels.first()?;
-            let gpu = *levels.get(1).unwrap_or(&cpu);
-            Some((cpu.min(TOP_LEVEL), gpu.min(TOP_LEVEL)))
+            let cpu = (*levels.first()?).min(100);
+            let gpu = (*levels.get(1).unwrap_or(&cpu)).min(100);
+            if cpu == 100 && gpu == 100 {
+                Some((TOP_LEVEL, TOP_LEVEL))
+            } else {
+                Some((cpu, gpu))
+            }
         }
         Setting::Saved(_) => None,
     }
@@ -498,7 +504,9 @@ pub mod tests {
         assert_eq!(levels_of(&Setting::Levels(vec![55])), Some((55, 55)));
         // Levels never become Max mode: only Setting::Max does.
         assert_eq!(levels_of(&Setting::Levels(vec![100, 100])), Some((99, 99)));
-        assert_eq!(levels_of(&Setting::Levels(vec![100, 40])), Some((99, 40)));
+        assert_eq!(levels_of(&Setting::Levels(vec![100])), Some((99, 99)));
+        // One fan at 100 is not Max mode: kept, so it goes back as it was.
+        assert_eq!(levels_of(&Setting::Levels(vec![100, 40])), Some((100, 40)));
         assert_eq!(levels_of(&Setting::Max), Some((100, 100)));
         assert_eq!(levels_of(&Setting::Saved("x".to_string())), None);
     }

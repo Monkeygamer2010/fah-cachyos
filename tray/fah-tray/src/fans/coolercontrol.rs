@@ -22,6 +22,7 @@
 //! can change these too; the tray then sees that you changed the fans.
 
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
@@ -150,6 +151,8 @@ impl CoolerControl {
             config.push_str(&format!("data = \"{}\"\n", quote(&body.to_string())));
         }
         let args: Vec<String> = [
+            // First: no ~/.curlrc (it could send the answer to a file).
+            "--disable",
             "--silent",
             "--show-error",
             "--max-time",
@@ -386,24 +389,18 @@ impl FanApp for CoolerControl {
             };
             states.push(state);
         }
-        // Automatic, or else every channel saved with its device and
-        // channel (fixed levels too, and a fixed 0, which is not
-        // automatic), so each state goes back to its own fan even when
-        // channels come and go; never levels by position.
-        let setting = if states.iter().all(|state| state == "auto") {
-            Setting::Auto
-        } else {
-            Setting::Saved(
-                self.channels
-                    .iter()
-                    .zip(&states)
-                    .map(|(channel, state)| {
-                        format!("{}\t{}\t{state}", channel.device, channel.name)
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n"),
-            )
-        };
+        // Every channel saved with its device and channel, automatic ones
+        // too (and a fixed 0, which is not automatic), so each state goes
+        // back to its own fan, and only to the fans it was read from, even
+        // when channels come and go; never levels by position.
+        let setting = Setting::Saved(
+            self.channels
+                .iter()
+                .zip(&states)
+                .map(|(channel, state)| format!("{}\t{}\t{state}", channel.device, channel.name))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        );
         Ok(Reading {
             setting: Some(setting),
             hold_off: None,
@@ -442,6 +439,58 @@ impl FanApp for CoolerControl {
             .iter()
             .map(|channel| channel.label.clone())
             .collect()
+    }
+
+    /// Compared channel by channel, on the channels both have: a channel
+    /// that came or went is not a change of the others, and what the tray
+    /// asked for (Max, levels) is the same as a reading that shows it.
+    fn same(&self, a: &Setting, b: &Setting) -> bool {
+        let (a, b) = (self.states_of(a), self.states_of(b));
+        let common: Vec<&(String, String)> = a.keys().filter(|key| b.contains_key(*key)).collect();
+        !common.is_empty() && common.iter().all(|key| a[*key] == b[*key])
+    }
+}
+
+impl CoolerControl {
+    /// Each channel's state ("fixed 60", "profile <uid>", "auto") by device
+    /// and channel: from a reading, or from what the tray asks for (levels
+    /// go to the channels in their order, as `set` does).
+    fn states_of(&self, setting: &Setting) -> BTreeMap<(String, String), String> {
+        let key = |channel: &Channel| (channel.device.clone(), channel.name.clone());
+        match setting {
+            Setting::Saved(text) => text
+                .lines()
+                .filter_map(|line| {
+                    let mut parts = line.splitn(3, '\t');
+                    let (device, name, state) = (parts.next()?, parts.next()?, parts.next()?);
+                    Some(((device.to_string(), name.to_string()), state.to_string()))
+                })
+                .collect(),
+            Setting::Auto => self
+                .channels
+                .iter()
+                .map(|channel| (key(channel), "auto".to_string()))
+                .collect(),
+            Setting::Max => self
+                .channels
+                .iter()
+                .map(|channel| (key(channel), "fixed 100".to_string()))
+                .collect(),
+            Setting::Levels(levels) => self
+                .channels
+                .iter()
+                .enumerate()
+                .map(|(index, channel)| {
+                    let level = levels.get(index).or(levels.last()).copied().unwrap_or(100);
+                    let state = if level == 0 {
+                        "auto".to_string()
+                    } else {
+                        format!("fixed {}", level.min(100))
+                    };
+                    (key(channel), state)
+                })
+                .collect(),
+        }
     }
 }
 
@@ -508,8 +557,38 @@ mod tests {
     fn finds_the_fans_but_not_the_pump_or_read_only_fans() {
         let fake = fake(r#"{"settings": []}"#);
         let mut app = app(&fake);
-        assert_eq!(app.read().unwrap().setting, Some(Setting::Auto));
+        let reading = app.read().unwrap().setting.unwrap();
+        // Automatic, saved per channel (so a put-back touches only these).
+        assert_eq!(
+            reading,
+            Setting::Saved("abc123\tfan1\tauto\nabc123\tfan2\tauto".to_string())
+        );
+        assert!(app.same(&reading, &Setting::Auto));
         assert_eq!(app.fan_names(), vec!["Laptop fan1", "Laptop fan2"]);
+    }
+
+    #[test]
+    fn readings_compare_channel_by_channel() {
+        let fake = fake(r#"{"settings": []}"#);
+        let mut app = app(&fake);
+        app.read().unwrap();
+        let both_max =
+            Setting::Saved("abc123\tfan1\tfixed 100\nabc123\tfan2\tfixed 100".to_string());
+        // What the tray asked for is the same as a reading that shows it.
+        assert!(app.same(&both_max, &Setting::Max));
+        assert!(app.same(
+            &Setting::Levels(vec![60, 70]),
+            &Setting::Saved("abc123\tfan1\tfixed 60\nabc123\tfan2\tfixed 70".to_string())
+        ));
+        // fan2 is gone: fan1 still shows the tray's Max, not your change.
+        let fan1_max = Setting::Saved("abc123\tfan1\tfixed 100".to_string());
+        assert!(app.same(&fan1_max, &both_max));
+        // You changed fan1: a change.
+        let fan1_yours = Setting::Saved("abc123\tfan1\tfixed 40".to_string());
+        assert!(!app.same(&fan1_yours, &both_max));
+        // Nothing in common: not the same.
+        let other = Setting::Saved("xyz\tfan7\tfixed 100".to_string());
+        assert!(!app.same(&other, &both_max));
     }
 
     #[test]
@@ -518,8 +597,9 @@ mod tests {
         app(&fake).read().unwrap();
         for call in fake.calls.lock().unwrap().iter() {
             assert!(!call.line().contains("s3cret"), "{}", call.line());
-            // Never through a proxy.
+            // Never through a proxy, and no ~/.curlrc.
             assert!(call.line().contains("--noproxy *"), "{}", call.line());
+            assert_eq!(call.args[0], "--disable");
             assert!(
                 call.input
                     .as_deref()

@@ -54,20 +54,34 @@ impl Curve {
         let (enabled, points) = rest.split_once(',')?;
         let enabled = enabled.trim() == "true";
         let points = points.trim().to_string();
+        let curve = Curve {
+            fan,
+            enabled,
+            points,
+        };
         // Eight points, each "<temperature>c:<level>%".
-        let levels: Option<Vec<u8>> = points
+        curve.levels().filter(|levels| levels.len() == 8)?;
+        Some(curve)
+    }
+
+    /// Each point's level in percent.
+    fn levels(&self) -> Option<Vec<u8>> {
+        self.points
             .split(',')
             .map(|point| {
                 let (_, level) = point.split_once(':')?;
                 level.trim().trim_end_matches('%').parse().ok()
             })
-            .collect();
-        levels.filter(|levels| levels.len() == 8)?;
-        Some(Curve {
-            fan,
-            enabled,
-            points,
-        })
+            .collect()
+    }
+
+    /// True if the curve is on and flat at `level`, give or take the
+    /// rounding of asusd's 0-255 steps.
+    fn flat_at(&self, level: u8) -> bool {
+        self.enabled
+            && self
+                .levels()
+                .is_some_and(|levels| levels.iter().all(|point| point.abs_diff(level) <= 2))
     }
 
     /// The line again, for `Setting::Saved`.
@@ -240,6 +254,30 @@ impl FanApp for Asusctl {
             .map(|curve| format!("{} fan", curve.fan.to_uppercase()))
             .collect()
     }
+
+    /// Two readings compare exactly. A reading and what the tray asked for
+    /// (as kept before the reading came back, say after a crash right
+    /// after setting) compare by what the curves do: off for automatic,
+    /// flat at the level for levels and Max.
+    fn same(&self, a: &Setting, b: &Setting) -> bool {
+        match (a, b) {
+            (Setting::Saved(a), Setting::Saved(b)) => a == b,
+            (Setting::Saved(saved), asked) | (asked, Setting::Saved(saved)) => {
+                let curves: Vec<Curve> = saved.lines().filter_map(Curve::parse).collect();
+                !curves.is_empty()
+                    && curves.iter().enumerate().all(|(index, curve)| match asked {
+                        Setting::Auto => !curve.enabled,
+                        Setting::Max => curve.flat_at(100),
+                        Setting::Levels(levels) => levels
+                            .get(index)
+                            .or(levels.last())
+                            .is_some_and(|level| curve.flat_at((*level).min(100))),
+                        Setting::Saved(_) => false,
+                    })
+            }
+            _ => a == b,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -377,6 +415,21 @@ GPU: enabled: false, 30c:1%,49c:2%,59c:3%,69c:4%,79c:31%,89c:49%,99c:56%,109c:58
                     .to_string()
             )
         );
+    }
+
+    #[test]
+    fn what_the_tray_asked_for_matches_the_curves_that_show_it() {
+        let flat = "profile balanced\n\
+                    CPU: enabled: true, 30c:69%,40c:69%,50c:69%,60c:69%,70c:69%,80c:69%,90c:69%,100c:69%\n\
+                    GPU: enabled: true, 30c:70%,40c:70%,50c:70%,60c:70%,70c:70%,80c:70%,90c:70%,100c:70%\n";
+        let asusctl = Asusctl::new(Arc::new(FakeCommands::default()));
+        let flat = Setting::Saved(flat.to_string());
+        assert!(asusctl.same(&flat, &Setting::Levels(vec![70, 70])));
+        assert!(!asusctl.same(&flat, &Setting::Levels(vec![50, 70])));
+        assert!(!asusctl.same(&flat, &Setting::Max));
+        assert!(!asusctl.same(&flat, &Setting::Auto));
+        let off = Setting::Saved(format!("profile balanced\n{CURVES_OFF}"));
+        assert!(asusctl.same(&off, &Setting::Auto));
     }
 
     #[test]
