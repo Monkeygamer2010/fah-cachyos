@@ -979,7 +979,8 @@ ASUS laptops have no single fan level, so the tray gives every fan a flat
 curve at the level it needs, on the active profile, and turns the curves
 on; for automatic it turns them off. All curves are saved first, as
 they are (switched on or off, flat or not, with their own temperatures),
-and put back exactly afterwards.
+and put back afterwards. asusd keeps levels in steps of 1/255 and shows
+them in percent, so a level can come back a percent off.
 
 ### CoolerControl
 
@@ -1006,9 +1007,10 @@ three command entries below it:
 - **Command to turn the fans up**: where it says `{percent}`, the level (1
   to 100) is filled in; where it says `{rpm}`, the target speed in RPM (or
   `max`). Use one of them, not both. A command with `{rpm}` gets the speed
-  directly, so no measuring is needed for it. A command that ends while
-  something it started keeps running is stopped after 15 seconds, with
-  everything it started.
+  directly, so no measuring is needed for it. Keep the commands in the
+  foreground: something a command starts that keeps its output open is
+  stopped after 15 seconds, and the command counts as failed; something
+  started in the background with its output elsewhere is not stopped.
 - **Command to put the fans back**: also run when the tray quits.
 - **Command to read the fans** (optional): it should print what the fans
   are set to now. Without it, the tray cannot tell whether you changed the
@@ -1049,7 +1051,8 @@ to measure now. It never measures without asking.
 ### Safety
 
 - The tray puts the fans back when it quits, at logout and at shutdown. It
-  reads the fan app first: a change you made a moment ago stays.
+  reads the fan app first: a change you made a moment ago stays (custom
+  commands without a read command cannot tell, and just put back).
 - Before it turns the fans up, and before measuring, it notes in
   `~/.local/state/fah-tray/fan-state.json` what to put back. If it crashed
   or the laptop lost power meanwhile, it puts the fans back at the next

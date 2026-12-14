@@ -427,8 +427,10 @@ fans = "leave"
 
 Times are in 24-hour form in the file. `fans` may be left out: it is then
 "general" (the setting **Fans while folding**), and the tray leaves it out
-when it writes the file, so that tray 0.4.0 can still read it if you go
-back. What the tray remembers between
+when it writes the file. Tray 0.4.0 refuses the whole file if any schedule
+has a `fans` key: before going back to it, set every schedule's Fans to
+the general setting, and make sure the fans are back (0.4.0 does not put
+them back). What the tray remembers between
 checks (the last check, the cause to switch back to, a change waiting to
 be made) is in `~/.local/state/fah-tray/schedule-state.json`.
 
@@ -497,7 +499,8 @@ decides, as for the cause.
   works.
 - **Safety.** The tray puts the fans back when it quits, also at logout
   and shutdown, reading the app first so a change you made a moment ago
-  stays. Before it turns them up (and before measuring) it notes in
+  stays (custom commands without a read command cannot tell, and just put
+  back). Before it turns them up (and before measuring) it notes in
   `~/.local/state/fah-tray/fan-state.json` what to put back, so after a
   crash, logout or reboot the tray (or the logged-out runner, with "Run
   schedules when logged out" on) puts them back when nothing should hold

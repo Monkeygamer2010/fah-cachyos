@@ -52,7 +52,10 @@ To update, see [Updating](docs/INSTALL.md#8-updating).
   menu's Quit (through a signal handler: programs the tray starts, such
   as the browser or kdialog, still get these signals as usual).
 - A schedule's `fans` is written to `schedule.toml` only when it is not
-  the general setting, so going back to tray 0.4.0 keeps your schedules.
+  the general setting. Going back to tray 0.4.0 keeps your schedules only
+  if every schedule uses the general setting (0.4.0 refuses the whole file
+  otherwise: set them to it first), and 0.4.0 does not put fans back: make
+  sure the fans are back first (choose Auto in your fan app).
 
 ## 2026-12-10: documentation, issue form
 

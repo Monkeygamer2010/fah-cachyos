@@ -902,8 +902,9 @@ until what came in is complete JSON: serde's error has `is_eof()` for
 **Running programs that may hang.** `commands.rs` has a `Commands`
 trait with one method, `run`. `RealCommands` starts the program with
 `std::process::Command`, in a process group of its own
-(`CommandExt::process_group`), so that everything it starts can be
-stopped together. Its pipes are made non-blocking, and one loop writes
+(`CommandExt::process_group`), so that everything it starts that stays
+in that group can be stopped together (a program can leave it with
+`setsid`; the runner then gives up on it instead). Its pipes are made non-blocking, and one loop writes
 its input, reads its output and checks whether it ended (`try_wait`),
 waiting in between with `libc::poll`: no extra threads, so nothing is
 left behind waiting when a program is given up on after 15 seconds.
