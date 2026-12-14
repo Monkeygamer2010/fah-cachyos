@@ -901,8 +901,13 @@ until what came in is complete JSON: serde's error has `is_eof()` for
 
 **Running programs that may hang.** `commands.rs` has a `Commands`
 trait with one method, `run`. `RealCommands` starts the program with
-`std::process::Command`, reads what it prints on threads of their own,
-and kills it after 15 seconds (`try_wait` in a loop). asusctl,
+`std::process::Command`, in a process group of its own
+(`CommandExt::process_group`), so that everything it starts can be
+stopped together. Its pipes are made non-blocking, and one loop writes
+its input, reads its output and checks whether it ended (`try_wait`),
+waiting in between with `libc::poll`: no extra threads, so nothing is
+left behind waiting when a program is given up on after 15 seconds.
+asusctl,
 CoolerControl (through `curl`) and custom commands all go through it, so
 the tests swap in `FakeCommands`, which answers from a list and records
 what was asked. The trait says `Send + Sync`, and `Setup` holds it in an

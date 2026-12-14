@@ -2,11 +2,11 @@
 //! limit, behind a trait so the tests can use a stand-in that records what
 //! would have been run.
 
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
-use std::process::{Command, Stdio};
-use std::sync::mpsc::{self, Sender};
+use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -80,77 +80,171 @@ impl Commands for RealCommands {
                     format!("could not start {program}: {error}")
                 }
             })?;
-        // The group's number is the program's process ID.
-        let group = child.id() as libc::pid_t;
-        // Write the input, then close it so the program sees its end.
-        if let Some(mut stdin) = child.stdin.take() {
-            let input = input.unwrap_or("").to_string();
-            // A program that exits without reading its input is fine.
-            thread::spawn(move || {
-                let _ = stdin.write_all(input.as_bytes());
-            });
-        }
-        // Read what it prints on other threads, so a program that prints a
-        // lot never waits for us to read. Each sends what it read when its
-        // pipe closes.
-        let (sender, outputs) = mpsc::channel();
-        if let Some(pipe) = child.stdout.take() {
-            read_all(pipe, Stream::Out, sender.clone());
-        }
-        if let Some(pipe) = child.stderr.take() {
-            read_all(pipe, Stream::Err, sender);
-        }
         let deadline = Instant::now() + self.limit;
-        let too_long = || {
-            format!(
+        let result = talk(&mut child, input.unwrap_or("").as_bytes(), deadline);
+        if result.is_err() {
+            // The group's number is the program's process ID.
+            stop_group(child.id() as libc::pid_t);
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        result.map_err(|problem| match problem {
+            Problem::TooLong => format!(
                 "{program} did not finish within {} seconds",
                 self.limit.as_secs()
-            )
-        };
-        let status = loop {
-            match child.try_wait() {
-                Ok(Some(status)) => break status,
-                Ok(None) if Instant::now() >= deadline => {
-                    stop_group(group);
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(too_long());
-                }
-                Ok(None) => thread::sleep(Duration::from_millis(20)),
-                Err(error) => {
-                    stop_group(group);
-                    return Err(format!("{program}: {error}"));
-                }
+            ),
+            Problem::LeftRunning => {
+                format!("{program} ended, but left a program running that keeps its output open")
             }
-        };
-        // It ended, but something it started may still hold its output open
-        // (`sleep 60 &`). Wait for the output until the same deadline; then
-        // stop what is left of its group, which closes the output.
-        let mut output = Output {
-            success: status.success(),
-            ..Output::default()
-        };
-        let mut open = 2;
-        let mut until = deadline;
-        let mut stopped = false;
-        while open > 0 {
-            let wait = until.saturating_duration_since(Instant::now());
-            match outputs.recv_timeout(wait) {
-                Ok((Stream::Out, text)) => output.stdout = text,
-                Ok((Stream::Err, text)) => output.stderr = text,
-                Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                Err(mpsc::RecvTimeoutError::Timeout) if !stopped => {
-                    stop_group(group);
-                    stopped = true;
-                    // A moment for the pipes to close.
-                    until = Instant::now() + Duration::from_secs(1);
-                    continue;
-                }
-                Err(mpsc::RecvTimeoutError::Timeout) => return Err(too_long()),
-            }
-            open -= 1;
+            Problem::Other(error) => format!("{program}: {error}"),
+        })
+    }
+}
+
+/// Why `talk` gave up.
+enum Problem {
+    TooLong,
+    LeftRunning,
+    Other(std::io::Error),
+}
+
+/// Most of a program's output that is kept, per stream.
+const LONGEST_OUTPUT: usize = 1024 * 1024;
+
+/// Writes `input` to the program, reads what it prints and waits for it to
+/// end, all in this thread and all by `deadline`: the pipes do not block,
+/// and `poll` waits for any of them. After the program ends, something it
+/// started may still hold its output open (`sleep 60 &`): its process group
+/// is then stopped, which closes the output, with a second's grace. A
+/// program that left the group (`setsid`) and keeps the output open is
+/// given up on; nothing is left waiting for it.
+fn talk(child: &mut Child, input: &[u8], deadline: Instant) -> Result<Output, Problem> {
+    let mut stdin = child.stdin.take().filter(|_| !input.is_empty());
+    let mut stdout = child.stdout.take();
+    let mut stderr = child.stderr.take();
+    for fd in [
+        stdin.as_ref().map(AsRawFd::as_raw_fd),
+        stdout.as_ref().map(AsRawFd::as_raw_fd),
+        stderr.as_ref().map(AsRawFd::as_raw_fd),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        set_nonblocking(fd);
+    }
+    let group = child.id() as libc::pid_t;
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let mut written = 0;
+    let mut status = None;
+    let mut until = deadline;
+    let mut stopped = false;
+    loop {
+        if status.is_none() {
+            status = child.try_wait().map_err(Problem::Other)?;
         }
-        Ok(output)
+        let open = stdout.is_some() || stderr.is_some();
+        if let (Some(status), false) = (status, open) {
+            return Ok(Output {
+                success: status.success(),
+                stdout: String::from_utf8_lossy(&out).into_owned(),
+                stderr: String::from_utf8_lossy(&err).into_owned(),
+            });
+        }
+        let now = Instant::now();
+        if now >= until {
+            if status.is_none() {
+                return Err(Problem::TooLong);
+            }
+            if stopped {
+                return Err(Problem::LeftRunning);
+            }
+            stop_group(group);
+            stopped = true;
+            until = now + Duration::from_secs(1);
+            continue;
+        }
+        // Wait until a pipe can be used, or 20 ms (to see the program end).
+        let mut fds: Vec<libc::pollfd> = Vec::new();
+        let mut watch = |fd: Option<i32>, events: libc::c_short| {
+            if let Some(fd) = fd {
+                fds.push(libc::pollfd {
+                    fd,
+                    events,
+                    revents: 0,
+                });
+            }
+        };
+        watch(stdin.as_ref().map(AsRawFd::as_raw_fd), libc::POLLOUT);
+        watch(stdout.as_ref().map(AsRawFd::as_raw_fd), libc::POLLIN);
+        watch(stderr.as_ref().map(AsRawFd::as_raw_fd), libc::POLLIN);
+        let wait = until
+            .saturating_duration_since(now)
+            .min(Duration::from_millis(20));
+        if fds.is_empty() {
+            thread::sleep(wait);
+        } else {
+            // SAFETY: `fds` is a valid array of pollfd for the call; the
+            // descriptors stay open while it runs.
+            unsafe {
+                libc::poll(
+                    fds.as_mut_ptr(),
+                    fds.len() as libc::nfds_t,
+                    wait.as_millis() as libc::c_int,
+                )
+            };
+        }
+        if let Some(pipe) = stdin.as_mut() {
+            match pipe.write(&input[written..]) {
+                Ok(count) => {
+                    written += count;
+                    if written >= input.len() {
+                        // Closed, so the program sees the end of its input.
+                        stdin = None;
+                    }
+                }
+                Err(error) if error.kind() == ErrorKind::WouldBlock => {}
+                Err(error) if error.kind() == ErrorKind::Interrupted => {}
+                // It stopped reading its input: fine.
+                Err(_) => stdin = None,
+            }
+        }
+        read_some(&mut stdout, &mut out);
+        read_some(&mut stderr, &mut err);
+    }
+}
+
+/// Reads what a pipe has now, without waiting; drops the pipe at its end.
+fn read_some(pipe: &mut Option<impl Read>, kept: &mut Vec<u8>) {
+    let Some(reader) = pipe.as_mut() else {
+        return;
+    };
+    let mut buffer = [0u8; 8192];
+    loop {
+        match reader.read(&mut buffer) {
+            Ok(0) => {
+                *pipe = None;
+                return;
+            }
+            Ok(count) => {
+                let room = LONGEST_OUTPUT.saturating_sub(kept.len());
+                kept.extend_from_slice(&buffer[..count.min(room)]);
+            }
+            Err(error) if error.kind() == ErrorKind::Interrupted => {}
+            Err(error) if error.kind() == ErrorKind::WouldBlock => return,
+            Err(_) => {
+                *pipe = None;
+                return;
+            }
+        }
+    }
+}
+
+/// Makes a pipe not block.
+fn set_nonblocking(fd: i32) {
+    // SAFETY: fcntl on a descriptor this process owns.
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
     }
 }
 
@@ -159,12 +253,6 @@ fn stop_group(group: libc::pid_t) {
     // SAFETY: kill with a negative number signals that process group only;
     // the group is one this runner made for the program it started.
     unsafe { libc::kill(-group, libc::SIGKILL) };
-}
-
-/// Which output a reader thread reads.
-enum Stream {
-    Out,
-    Err,
 }
 
 /// True if `program` is a path that exists, or a name found in a folder
@@ -176,16 +264,6 @@ fn on_path(program: &str) -> bool {
     std::env::var_os("PATH").is_some_and(|path| {
         std::env::split_paths(&path).any(|folder| folder.join(program).exists())
     })
-}
-
-/// Reads everything from `pipe` on a new thread and sends it to `done`
-/// when the pipe closes.
-fn read_all(mut pipe: impl Read + Send + 'static, stream: Stream, done: Sender<(Stream, String)>) {
-    thread::spawn(move || {
-        let mut bytes = Vec::new();
-        let _ = pipe.read_to_end(&mut bytes);
-        let _ = done.send((stream, String::from_utf8_lossy(&bytes).into_owned()));
-    });
 }
 
 /// A stand-in for the tests: answers from a script and records every call.
@@ -376,6 +454,55 @@ mod tests {
         assert_eq!(output.stdout, "set\n");
         assert!(started.elapsed() < Duration::from_secs(10));
         assert_gone(&pid_file);
+    }
+
+    #[test]
+    fn a_program_that_left_the_group_and_holds_the_output_is_given_up_on() {
+        let dir = crate::fans::damx::tests::tempdir::TempDir::new();
+        let pid_file = dir.path().join("pid");
+        let commands = RealCommands {
+            limit: Duration::from_secs(1),
+        };
+        let started = Instant::now();
+        // setsid: out of the process group, so stopping the group does not
+        // close the output it holds.
+        let script = format!(
+            "setsid sh -c 'echo $$ > {}; exec sleep 30' & echo set",
+            pid_file.display()
+        );
+        let problem = commands
+            .run("sh", &["-c".to_string(), script], None)
+            .unwrap_err();
+        assert_eq!(
+            problem,
+            "sh ended, but left a program running that keeps its output open"
+        );
+        assert!(started.elapsed() < Duration::from_secs(5));
+        // Clean up the program the test left running.
+        let pid: i32 = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        // SAFETY: signals the test's own leftover sleep.
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+    }
+
+    #[test]
+    fn a_lot_of_output_is_read_while_the_program_runs() {
+        // More than a pipe holds: it would block if nobody read meanwhile.
+        let output = RealCommands::default()
+            .run(
+                "sh",
+                &[
+                    "-c".to_string(),
+                    "head -c 300000 /dev/zero | tr '\\0' x".to_string(),
+                ],
+                Some(&"y".repeat(200_000)),
+            )
+            .unwrap();
+        assert!(output.success);
+        assert_eq!(output.stdout.len(), 300_000);
     }
 
     /// The program whose process ID is in `pid_file` has ended (or is only
