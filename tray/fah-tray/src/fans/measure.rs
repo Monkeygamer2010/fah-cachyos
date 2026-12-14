@@ -150,9 +150,10 @@ fn levels_of(measuring: &Measuring, level: u8) -> Setting {
 
 /// Sets one level, waits until every fan's speed has settled, and returns
 /// the speeds (a fan that never settled: its last reading). A fan whose
-/// sensor gives no valid reading during the whole step (as opposed to
-/// 0 RPM, a fan standing still) fails the measurement: guessing would put
-/// wrong speeds in the table. So does unplugging the charger meanwhile.
+/// sensor gives fewer than three valid readings during the step (as
+/// opposed to 0 RPM, a fan standing still), too few to tell whether it
+/// settled, fails the measurement: guessing would put wrong speeds in the
+/// table. So does unplugging the charger meanwhile.
 fn step(
     probe: &mut dyn Probe,
     setting: &Setting,
@@ -199,7 +200,7 @@ fn step(
             break;
         }
     }
-    if let Some(fan) = history.iter().position(Vec::is_empty) {
+    if let Some(fan) = history.iter().position(|readings| readings.len() < 3) {
         return Err(Stopped::Failed(format!(
             "the {} speed sensor stopped answering",
             measuring.sensors[fan].label
@@ -252,6 +253,8 @@ mod tests {
         unplug_after: Option<usize>,
         /// Readings after which the GPU fan's sensor stops answering.
         gpu_sensor_dies_after: Option<usize>,
+        /// The GPU fan's sensor answers only every this many readings.
+        gpu_sensor_answers_every: Option<usize>,
         readings: usize,
         waits: usize,
         sets: Vec<Setting>,
@@ -266,6 +269,7 @@ mod tests {
                 cancel_after: None,
                 unplug_after: None,
                 gpu_sensor_dies_after: None,
+                gpu_sensor_answers_every: None,
                 readings: 0,
                 waits: 0,
                 sets: Vec::new(),
@@ -309,7 +313,10 @@ mod tests {
             self.readings += 1;
             let gpu_dead = self
                 .gpu_sensor_dies_after
-                .is_some_and(|limit| self.readings > limit);
+                .is_some_and(|limit| self.readings > limit)
+                || self
+                    .gpu_sensor_answers_every
+                    .is_some_and(|every| self.readings % every != 0);
             self.speeds
                 .iter()
                 .enumerate()
@@ -415,6 +422,18 @@ mod tests {
         // while the CPU fan's goes on: not 0 RPM, a failure.
         let mut laptop = PretendLaptop::new();
         laptop.gpu_sensor_dies_after = Some(20);
+        let sensors = sensors();
+        assert_eq!(
+            measure(&mut laptop, &damx(&sensors)).unwrap_err(),
+            Stopped::Failed("the GPU fan speed sensor stopped answering".to_string())
+        );
+    }
+
+    #[test]
+    fn a_sensor_that_answers_once_a_step_does_not_give_a_speed() {
+        // One reading in a step cannot tell whether the fan settled.
+        let mut laptop = PretendLaptop::new();
+        laptop.gpu_sensor_answers_every = Some(15);
         let sensors = sensors();
         assert_eq!(
             measure(&mut laptop, &damx(&sensors)).unwrap_err(),
