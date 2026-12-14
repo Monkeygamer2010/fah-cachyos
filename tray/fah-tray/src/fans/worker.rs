@@ -243,7 +243,7 @@ fn before_put_back(app: &mut dyn FanApp, restore: &plan::Restore) -> Option<PutB
         Ok(reading) => {
             // An app that cannot say what it is set to: just put back.
             let setting = reading.setting?;
-            if app.same(&setting, &restore.to) {
+            if app.back(&setting, &restore.to) {
                 return Some(PutBack::Done);
             }
             match &restore.only_if {
@@ -876,7 +876,7 @@ impl Worker {
                             if read
                                 .setting
                                 .as_ref()
-                                .is_some_and(|setting| app.same(setting, &restore.to)) =>
+                                .is_some_and(|setting| app.back(setting, &restore.to)) =>
                         {
                             Some(PutBack::Done)
                         }

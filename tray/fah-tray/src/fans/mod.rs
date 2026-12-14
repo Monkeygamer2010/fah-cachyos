@@ -279,6 +279,13 @@ pub trait FanApp: Send {
     fn same(&self, a: &Setting, b: &Setting) -> bool {
         a == b
     }
+    /// True if the app, showing `shows`, is back at `to` (a put-back is
+    /// done). Stricter than `same` for apps where a reading can leave
+    /// something out (a CoolerControl channel that is gone, another asusctl
+    /// profile): that is not your change, but not done either.
+    fn back(&self, shows: &Setting, to: &Setting) -> bool {
+        self.same(shows, to)
+    }
     /// True if the app takes a target in RPM itself (a custom command with
     /// `{rpm}` and no `{percent}`): then no measured table is needed.
     fn takes_rpm(&self) -> bool {

@@ -444,6 +444,13 @@ impl FanApp for CoolerControl {
     /// Compared channel by channel, on the channels both have: a channel
     /// that came or went is not a change of the others, and what the tray
     /// asked for (Max, levels) is the same as a reading that shows it.
+    /// Back only when every channel the put-back names is there and shows
+    /// its state: a channel that is gone is not done.
+    fn back(&self, shows: &Setting, to: &Setting) -> bool {
+        let (shows, to) = (self.states_of(shows), self.states_of(to));
+        !to.is_empty() && to.iter().all(|(key, state)| shows.get(key) == Some(state))
+    }
+
     fn same(&self, a: &Setting, b: &Setting) -> bool {
         let (a, b) = (self.states_of(a), self.states_of(b));
         let common: Vec<&(String, String)> = a.keys().filter(|key| b.contains_key(*key)).collect();
@@ -589,6 +596,12 @@ mod tests {
         // Nothing in common: not the same.
         let other = Setting::Saved("xyz\tfan7\tfixed 100".to_string());
         assert!(!app.same(&other, &both_max));
+        // A put-back is done only when every channel it names is back.
+        let saved = Setting::Saved("abc123\tfan1\tfixed 40\nabc123\tfan2\tfixed 30".to_string());
+        let fan1_back = Setting::Saved("abc123\tfan1\tfixed 40".to_string());
+        assert!(app.same(&fan1_back, &saved));
+        assert!(!app.back(&fan1_back, &saved));
+        assert!(app.back(&saved, &saved));
     }
 
     #[test]

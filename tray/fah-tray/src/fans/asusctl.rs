@@ -116,10 +116,20 @@ impl Asusctl {
     fn asusctl(&self, args: &[&str]) -> Result<String, String> {
         let args: Vec<String> = args.iter().map(|arg| (*arg).to_string()).collect();
         let output = self.commands.run("asusctl", &args, None)?;
-        if output.success {
-            Ok(output.stdout)
-        } else {
-            Err(format!("asusctl: {}", output.problem()))
+        if !output.success {
+            return Err(format!("asusctl: {}", output.problem()));
+        }
+        // asusctl 6.3.8 prints its errors (asusd refused, not supported, a
+        // missing option) and still exits with 0.
+        let refused = output.stdout.lines().map(str::trim).find(|line| {
+            line.starts_with("Error:")
+                || line.contains("not supported")
+                || line.starts_with("Missing arg")
+                || line.contains("options require --mod-profile")
+        });
+        match refused {
+            Some(line) => Err(format!("asusctl: {line}")),
+            None => Ok(output.stdout),
         }
     }
 
@@ -204,7 +214,15 @@ impl FanApp for Asusctl {
 
     fn read(&mut self) -> Result<Reading, String> {
         self.profile = self.active_profile()?;
+        // --get-enabled reads the active profile's curves: the snapshot says
+        // which profile they belong to, so it must not change meanwhile.
         let text = self.asusctl(&["fan-curve", "--get-enabled"])?;
+        if self.active_profile()? != self.profile {
+            return Err(
+                "the profile changed while the fan curves were read; reading again later"
+                    .to_string(),
+            );
+        }
         self.curves = text.lines().filter_map(Curve::parse).collect();
         if self.curves.is_empty() {
             return Err("asusctl found no fan curves on this laptop".to_string());
@@ -261,6 +279,10 @@ impl FanApp for Asusctl {
     /// flat at the level for levels and Max.
     fn same(&self, a: &Setting, b: &Setting) -> bool {
         match (a, b) {
+            // Another profile is active now: its curves say nothing about
+            // the profile the tray changed (put back by name, whatever is
+            // active), so that is not your change.
+            (Setting::Saved(a), Setting::Saved(b)) if profile_of(a) != profile_of(b) => true,
             (Setting::Saved(a), Setting::Saved(b)) => a == b,
             (Setting::Saved(saved), asked) | (asked, Setting::Saved(saved)) => {
                 let curves: Vec<Curve> = saved.lines().filter_map(Curve::parse).collect();
@@ -278,6 +300,23 @@ impl FanApp for Asusctl {
             _ => a == b,
         }
     }
+
+    /// Back only when the very same curves show, of the same profile: with
+    /// another profile active, the one to put back cannot be seen.
+    fn back(&self, shows: &Setting, to: &Setting) -> bool {
+        match (shows, to) {
+            (Setting::Saved(shows), Setting::Saved(to)) => shows == to,
+            _ => self.same(shows, to),
+        }
+    }
+}
+
+/// The profile line of a saved state ("profile balanced").
+fn profile_of(saved: &str) -> Option<&str> {
+    saved
+        .lines()
+        .next()
+        .and_then(|line| line.strip_prefix("profile "))
 }
 
 #[cfg(test)]
@@ -430,6 +469,34 @@ GPU: enabled: false, 30c:1%,49c:2%,59c:3%,69c:4%,79c:31%,89c:49%,99c:56%,109c:58
         assert!(!asusctl.same(&flat, &Setting::Auto));
         let off = Setting::Saved(format!("profile balanced\n{CURVES_OFF}"));
         assert!(asusctl.same(&off, &Setting::Auto));
+    }
+
+    #[test]
+    fn an_error_printed_with_exit_status_0_is_an_error() {
+        // asusctl 6.3.8 prints asusd's refusal and exits with 0.
+        let fake = fake(CURVES_OFF);
+        fake.answer(
+            "--data",
+            "\nError: org.freedesktop.DBus.Error.AccessDenied: Rejected\n",
+        );
+        let mut asusctl = Asusctl::new(fake);
+        asusctl.read().unwrap();
+        let problem = asusctl
+            .set(&Setting::Levels(vec![60, 60]), None)
+            .unwrap_err();
+        assert!(problem.starts_with("asusctl: Error:"), "{problem}");
+    }
+
+    #[test]
+    fn a_profile_switch_is_not_a_change_and_not_a_put_back_done() {
+        let asusctl = Asusctl::new(Arc::new(FakeCommands::default()));
+        let balanced = Setting::Saved(format!("profile balanced\n{CURVES_OFF}"));
+        let performance = Setting::Saved(format!("profile performance\n{CURVES_OFF}"));
+        // Not your change of the balanced curves the tray changed...
+        assert!(asusctl.same(&performance, &balanced));
+        // ...but they cannot be seen to be back either.
+        assert!(!asusctl.back(&performance, &balanced));
+        assert!(asusctl.back(&balanced, &balanced));
     }
 
     #[test]
