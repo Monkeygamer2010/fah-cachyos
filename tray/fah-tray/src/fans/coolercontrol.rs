@@ -38,19 +38,30 @@ pub fn read_token(path: &Path) -> Option<String> {
     (!token.is_empty()).then_some(token)
 }
 
-/// Saves the access token in a file only you can read.
+/// Saves the access token in a file only you can read: a new file first,
+/// renamed over the old one only once it is written, so a full disk never
+/// leaves you without a token.
 pub fn save_token(path: &Path, token: &str) -> std::io::Result<()> {
     use std::os::unix::fs::OpenOptionsExt;
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
     }
-    let _ = fs::remove_file(path);
-    let mut file = fs::OpenOptions::new()
+    let temporary = path.with_extension("new");
+    let _ = fs::remove_file(&temporary);
+    let written = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
-        .open(path)?;
-    std::io::Write::write_all(&mut file, format!("{}\n", token.trim()).as_bytes())
+        .open(&temporary)
+        .and_then(|mut file| {
+            std::io::Write::write_all(&mut file, format!("{}\n", token.trim()).as_bytes())?;
+            file.sync_all()
+        });
+    if let Err(error) = written {
+        let _ = fs::remove_file(&temporary);
+        return Err(error);
+    }
+    fs::rename(&temporary, path)
 }
 
 /// One fan channel: which device, which channel.
@@ -96,6 +107,9 @@ impl CoolerControl {
             "--show-error",
             "--max-time",
             "10",
+            // Never through a proxy: the token must only reach CoolerControl.
+            "--noproxy",
+            "*",
             "--config",
             "-",
             "--write-out",
@@ -384,6 +398,8 @@ mod tests {
         app(&fake).read().unwrap();
         for call in fake.calls.lock().unwrap().iter() {
             assert!(!call.line().contains("s3cret"), "{}", call.line());
+            // Never through a proxy.
+            assert!(call.line().contains("--noproxy *"), "{}", call.line());
             assert!(
                 call.input
                     .as_deref()
@@ -475,6 +491,13 @@ mod tests {
         assert_eq!(read_token(&path).as_deref(), Some("abc"));
         let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
+        // A new token replaces the old one, still private, with nothing
+        // left over.
+        save_token(&path, "def").unwrap();
+        assert_eq!(read_token(&path).as_deref(), Some("def"));
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[test]

@@ -1173,7 +1173,7 @@ impl App {
             Change::FanCommand(command, text) => command.set(&mut config, text),
             Change::CoolerControlToken(token) => {
                 // Kept in a file of its own, never in the settings file.
-                self.save_coolercontrol_token(&token);
+                self.save_coolercontrol_token(&token.0);
                 return;
             }
         }
@@ -3106,6 +3106,28 @@ mod tests {
             sent(&commands),
             vec![command(FoldState::Pause, ""), command(FoldState::Fold, "")]
         );
+    }
+
+    #[test]
+    fn the_coolercontrol_token_never_reaches_the_debug_log() {
+        let dir = TempDir::new("token-log");
+        let config = Config {
+            debug: true,
+            ..Config::default()
+        };
+        let (mut app, _commands, _events) = new_app_with(config, paths_in(&dir));
+        let token = "cc-token-1234567890abcdef";
+        // As the token dialog answers (desktop.rs).
+        let answer = desktop::check(&Dialog::CoolerControlToken, token).unwrap();
+        assert_eq!(format!("{answer:?}"), "CoolerControlToken(<hidden>)");
+        app.handle(Event::Menu(MenuAction::Change(answer)));
+        app.finish();
+        let saved = std::fs::read_to_string(dir.0.join("config/fah-tray/coolercontrol-token"));
+        assert_eq!(saved.unwrap().trim(), token);
+        let log = std::fs::read_to_string(dir.0.join("state/debug.log")).unwrap();
+        assert!(log.contains("CoolerControl access token saved"), "{log}");
+        assert!(log.contains("<hidden>"), "{log}");
+        assert!(!log.contains(token), "{log}");
     }
 
     #[test]

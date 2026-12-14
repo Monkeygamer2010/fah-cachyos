@@ -93,7 +93,19 @@ pub enum Change {
     FanCommand(FanCommand, String),
     /// CoolerControl's access token, kept in a file of its own (never in
     /// the settings file).
-    CoolerControlToken(String),
+    CoolerControlToken(Secret),
+}
+
+/// A secret, such as CoolerControl's access token. `{:?}` shows it as
+/// "<hidden>", so it never reaches the debug log (which people attach to
+/// bug reports) when the menu action carrying it is logged.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Secret(pub String);
+
+impl std::fmt::Debug for Secret {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("<hidden>")
+    }
 }
 
 /// The fan settings' names and descriptions.

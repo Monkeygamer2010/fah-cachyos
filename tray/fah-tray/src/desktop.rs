@@ -17,7 +17,7 @@ use crate::event::{Event, MenuAction, ServiceAction};
 use crate::fans::Goal;
 use crate::schedule::IfMissed;
 use crate::scheduler::{Act, Question};
-use crate::settings::{self, BootStart, Change, FanCommand, Number};
+use crate::settings::{self, BootStart, Change, FanCommand, Number, Secret};
 
 /// Name of the systemd service that runs the client (see client/).
 const SERVICE: &str = "fah-client";
@@ -170,7 +170,7 @@ pub fn check(dialog: &Dialog, typed: &str) -> Result<Change, String> {
             if token.is_empty() || token.contains(char::is_whitespace) {
                 Err("Paste the access token as CoolerControl showed it, on one line.".to_string())
             } else {
-                Ok(Change::CoolerControlToken(token.to_string()))
+                Ok(Change::CoolerControlToken(Secret(token.to_string())))
             }
         }
     }
@@ -206,9 +206,9 @@ pub fn input_args(dialog: &Dialog, text: &str) -> Vec<String> {
         ),
         Dialog::CoolerControlToken => {
             kind = "--password";
-            "CoolerControl access token\n\nIn CoolerControl, open Settings, then Access \
-             Tokens, and make a token with write access. Paste it here. The tray keeps it in a \
-             file only you can read."
+            "CoolerControl access token\n\nIn CoolerControl, open the Access menu, then \
+             Access Tokens, and make a token with write access. Paste it here. The tray keeps it \
+             in a file only you can read."
                 .to_string()
         }
         Dialog::Number(number, _) => {
