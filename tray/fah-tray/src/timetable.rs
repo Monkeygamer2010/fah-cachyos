@@ -211,7 +211,9 @@ impl<'a> Timetable<'a> {
         // The same choice as `fans_until` below works with.
         let fans_run = fans_run_at(block, moment).unwrap_or(run);
         // The first moment the fans' choice is different.
-        let choice = |at: i64| fans_run_at(block, at).map(|run| (run.fans, self.name(run)));
+        // By the schedule's place in the file, not its name: two schedules
+        // can share a name.
+        let choice = |at: i64| fans_run_at(block, at).map(|run| (run.fans, run.schedule));
         let now = choice(moment);
         let mut changes: Vec<i64> = block
             .runs
@@ -547,6 +549,20 @@ mod tests {
         let afternoon = at(13);
         assert_eq!(afternoon.fans_schedule, "B");
         assert_eq!(afternoon.fans_until, Some(utc_of(2026, 12, 7, 20, 0)));
+    }
+
+    #[test]
+    fn two_schedules_with_one_name_still_end_the_fans_at_their_own_time() {
+        use crate::fans::{Goal, ScheduleFans};
+        let zone = TestZone::utc();
+        let mut first = repeating("Work", &Weekday::ALL, &[window("08:00", "17:00")]);
+        first.fans = ScheduleFans::Goal(Goal::Max);
+        let mut second = repeating("Work", &Weekday::ALL, &[window("12:00", "20:00")]);
+        second.fans = ScheduleFans::Goal(Goal::Max);
+        let schedules = with(vec![first, second]);
+        let morning = wanted_at(&schedules, &zone, utc_of(2026, 12, 7, 9, 0)).unwrap();
+        // The second Work takes over at noon.
+        assert_eq!(morning.fans_until, Some(utc_of(2026, 12, 7, 12, 0)));
     }
 
     #[test]

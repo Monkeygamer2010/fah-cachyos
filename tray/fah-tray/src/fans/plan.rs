@@ -236,6 +236,9 @@ pub struct Last {
     pub app: AppKind,
     pub set: Setting,
     pub before: Option<Setting>,
+    /// For custom commands: the commands that set it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom: Option<CustomCommands>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -437,6 +440,7 @@ pub fn decide(
             app: held.app,
             set: held.set,
             before: held.before,
+            custom: held.custom,
         });
         memory.held = None;
     }
@@ -471,8 +475,11 @@ pub fn decide(
     }
 
     // Still up: follow the goal, and set the level once more after a wake.
+    // (Not while a put-back waits, as one left by measuring does: it goes
+    // first, then the goal is set.)
     if let (Some(held), Some(want)) = (&memory.held, want)
         && held_off.is_none()
+        && memory.restore.is_none()
     {
         if want.goal != held.goal {
             outcome.actions.push(Action::Change(want.goal));
@@ -546,7 +553,9 @@ pub fn decide(
             AfterFolding::Auto => Setting::Auto,
             AfterFolding::Back => last.before.clone().unwrap_or(Setting::Auto),
         };
-        memory.restore = Some(Restore::new(last.app, to, Some(last.set.clone()), now));
+        let mut restore = Restore::new(last.app, to, Some(last.set.clone()), now);
+        restore.custom = last.custom.clone();
+        memory.restore = Some(restore);
         outcome.actions.push(Action::Restore);
     }
 
@@ -1387,6 +1396,26 @@ mod tests {
             laptop.memory.held.as_ref().unwrap().before,
             Some(Setting::Levels(vec![30, 30]))
         );
+    }
+
+    #[test]
+    fn a_goal_change_waits_for_a_put_back_left_by_measuring() {
+        // The tray holds Max; measuring could not put Max back (a test
+        // level shows); now a window wants 70%.
+        let mut laptop = Laptop::new();
+        laptop.situation.general = Some(MAX);
+        laptop.fold();
+        laptop.check_after(2);
+        laptop.setting = Setting::Levels(vec![10, 10]);
+        laptop.memory.restore = Some(Restore::new(AppKind::Damx, Setting::Max, None, T));
+        laptop.window(ScheduleFans::Goal(Goal::Percent(70)), T + 3600);
+        let sets = laptop.sets.len();
+        laptop.check_after(2);
+        // The put-back first, then the new goal.
+        assert_eq!(laptop.sets[sets], Setting::Max);
+        laptop.run_for(4);
+        assert_eq!(laptop.setting, Setting::Levels(vec![70, 70]));
+        assert_eq!(laptop.memory.held.as_ref().unwrap().goal, Goal::Percent(70));
     }
 
     #[test]
