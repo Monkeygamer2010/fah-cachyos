@@ -22,7 +22,7 @@ use serde_json::{Value, json};
 use std::io::{ErrorKind, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::fans::{AppKind, FanApp, Reading, Setting};
 
@@ -74,14 +74,37 @@ impl Nbfc {
     }
 }
 
-/// Reads until "\nEND" and returns what came before it.
+/// Replies larger than this are not NBFC's.
+const LONGEST_REPLY: usize = 1024 * 1024;
+
+/// Reads until "\nEND" and returns what came before it: all of it within
+/// TIME_LIMIT, and at most LONGEST_REPLY bytes.
 fn read_message(stream: &mut UnixStream) -> Result<String, String> {
-    let mut bytes = Vec::new();
+    read_message_within(stream, TIME_LIMIT)
+}
+
+fn read_message_within(stream: &mut UnixStream, limit: Duration) -> Result<String, String> {
+    let deadline = Instant::now() + limit;
+    let mut bytes: Vec<u8> = Vec::new();
     let mut buffer = [0u8; 4096];
+    let mut searched: usize = 0;
     loop {
-        let text = String::from_utf8_lossy(&bytes);
-        if let Some(end) = text.find(END) {
-            return Ok(text[..end].to_string());
+        // Look only at what is new (and the few bytes before it, where END
+        // may have started).
+        let from = searched.saturating_sub(END.len());
+        if let Some(at) = bytes[from..]
+            .windows(END.len())
+            .position(|window| window == END.as_bytes())
+        {
+            return Ok(String::from_utf8_lossy(&bytes[..from + at]).into_owned());
+        }
+        searched = bytes.len();
+        if bytes.len() > LONGEST_REPLY {
+            return Err("NBFC's service sent something too long".to_string());
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() || stream.set_read_timeout(Some(left)).is_err() {
+            return Err("NBFC's service did not answer in time".to_string());
         }
         let count = match stream.read(&mut buffer) {
             Ok(count) => count,
@@ -323,5 +346,25 @@ mod tests {
                 .unwrap_err()
                 .starts_with("NBFC's service is not running")
         );
+    }
+
+    #[test]
+    fn a_reply_that_trickles_in_is_given_up_at_the_deadline() {
+        // A service that sends one byte every 50 ms and never finishes.
+        let (mut ours, mut theirs) = UnixStream::pair().unwrap();
+        let writer = std::thread::spawn(move || {
+            for _ in 0..60 {
+                if std::io::Write::write_all(&mut theirs, b" ").is_err() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        });
+        let started = Instant::now();
+        let problem = read_message_within(&mut ours, Duration::from_millis(300)).unwrap_err();
+        assert!(problem.contains("did not answer in time"), "{problem}");
+        assert!(started.elapsed() < Duration::from_secs(2));
+        drop(ours);
+        let _ = writer.join();
     }
 }

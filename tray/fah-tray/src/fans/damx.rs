@@ -37,7 +37,7 @@ use std::io::{ErrorKind, Read, Write};
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::fans::{AppKind, FanApp, Reading, Setting};
 
@@ -104,11 +104,21 @@ impl Damx {
 }
 
 /// Reads one reply: until what came in so far is complete JSON. The daemon
-/// may send it in more than one piece.
+/// may send it in more than one piece; all of it must come within
+/// TIME_LIMIT (not each piece).
 fn read_reply(stream: &mut UnixStream) -> Result<Value, String> {
+    read_reply_within(stream, TIME_LIMIT)
+}
+
+fn read_reply_within(stream: &mut UnixStream, limit: Duration) -> Result<Value, String> {
+    let deadline = Instant::now() + limit;
     let mut bytes = Vec::new();
     let mut buffer = [0u8; 4096];
     loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() || stream.set_read_timeout(Some(left)).is_err() {
+            return Err("DAMX's daemon did not answer in time".to_string());
+        }
         let count = match stream.read(&mut buffer) {
             Ok(count) => count,
             Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
@@ -590,5 +600,25 @@ pub mod tests {
         }
         // Each one arrived whole: none merged with the next.
         assert_eq!(daemon.commands().len(), 10);
+    }
+
+    #[test]
+    fn a_reply_that_trickles_in_is_given_up_at_the_deadline() {
+        // A service that sends one byte every 50 ms and never finishes.
+        let (mut ours, mut theirs) = UnixStream::pair().unwrap();
+        let writer = std::thread::spawn(move || {
+            for _ in 0..60 {
+                if std::io::Write::write_all(&mut theirs, b" ").is_err() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        });
+        let started = Instant::now();
+        let problem = read_reply_within(&mut ours, Duration::from_millis(300)).unwrap_err();
+        assert!(problem.contains("did not answer in time"), "{problem}");
+        assert!(started.elapsed() < Duration::from_secs(2));
+        drop(ours);
+        let _ = writer.join();
     }
 }
