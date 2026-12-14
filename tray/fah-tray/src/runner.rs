@@ -163,7 +163,7 @@ pub fn run() -> i32 {
     let window = crate::timetable::wanted_at(&schedules, &zone, situation.now).map(|folding| {
         crate::fans::plan::WindowNow {
             fans: folding.fans,
-            until: folding.until,
+            until: folding.fans_until,
             schedule: folding.fans_schedule,
         }
     });

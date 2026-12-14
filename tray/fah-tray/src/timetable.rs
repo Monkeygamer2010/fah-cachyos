@@ -104,6 +104,9 @@ pub struct Folding {
     /// that decides it.
     pub fans: ScheduleFans,
     pub fans_schedule: String,
+    /// When that choice changes (another window starts or ends), or the
+    /// block ends: the fans' own "until", which can be before `until`.
+    pub fans_until: Option<i64>,
 }
 
 /// The blocks between two moments, worked out once.
@@ -206,6 +209,20 @@ impl<'a> Timetable<'a> {
             .find(|block| block.start <= moment && moment < block.end)?;
         let run = run_at(block, moment);
         let fans_run = fans_run(block, moment).unwrap_or(run);
+        // The first moment the fans' choice is different.
+        let choice = |at: i64| fans_run_at(block, at).map(|run| (run.fans, self.name(run)));
+        let now = choice(moment);
+        let mut changes: Vec<i64> = block
+            .runs
+            .iter()
+            .flat_map(|run| [run.start, run.end])
+            .filter(|at| *at > moment && *at < block.end)
+            .collect();
+        changes.sort_unstable();
+        let fans_end = changes
+            .into_iter()
+            .find(|at| choice(*at) != now)
+            .unwrap_or(block.end);
         Some(Folding {
             since: block.start,
             until: (block.end < self.horizon).then_some(block.end),
@@ -214,6 +231,7 @@ impl<'a> Timetable<'a> {
             schedule: self.name(run),
             fans: fans_run.fans,
             fans_schedule: self.name(fans_run),
+            fans_until: (fans_end < self.horizon).then_some(fans_end),
         })
     }
 }
@@ -324,6 +342,18 @@ fn fans_run(block: &Block, moment: i64) -> Option<&Run> {
         .iter()
         .filter(|run| run.start <= moment && moment < run.end && run.fans != ScheduleFans::General)
         .max_by_key(|run| (run.start, Reverse(run.listed())))
+}
+
+/// The run whose fan choice counts at `moment`: `fans_run`, or else the
+/// run going on then (whose choice is the general setting).
+fn fans_run_at(block: &Block, moment: i64) -> Option<&Run> {
+    fans_run(block, moment).or_else(|| {
+        block
+            .runs
+            .iter()
+            .filter(|run| run.start <= moment && moment < run.end)
+            .max_by_key(|run| (run.start, Reverse(run.listed())))
+    })
 }
 
 /// The cause wanted at `moment` in `block`; `None` for the usual cause.
@@ -515,8 +545,13 @@ mod tests {
         let morning = at(9, 0).unwrap();
         assert_eq!(morning.fans, ScheduleFans::Goal(Goal::Max));
         assert_eq!(morning.fans_schedule, "Work");
-        // One block from 08:00 to 20:00: the fans go back at 20:00.
+        // One block from 08:00 to 20:00, but Lunch's choice starts at
+        // 12:00: the fans' own "until".
         assert_eq!(morning.until, Some(utc_of(2026, 12, 7, 20, 0)));
+        assert_eq!(morning.fans_until, Some(utc_of(2026, 12, 7, 12, 0)));
+        // From 13:00 Work's Max again, until Work ends at 17:00 (Evening,
+        // from 16:00, makes no choice of its own).
+        assert_eq!(at(13, 0).unwrap().fans_until, Some(utc_of(2026, 12, 7, 17, 0)));
         let noon = at(12, 30).unwrap();
         assert_eq!(noon.fans, ScheduleFans::Leave);
         assert_eq!(noon.fans_schedule, "Lunch");
@@ -526,6 +561,7 @@ mod tests {
         let late = at(18, 0).unwrap();
         assert_eq!(late.fans, ScheduleFans::General);
         assert_eq!(late.fans_schedule, "Evening");
+        assert_eq!(late.fans_until, Some(utc_of(2026, 12, 7, 20, 0)));
         assert_eq!(at(20, 0), None);
     }
 

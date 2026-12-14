@@ -55,10 +55,11 @@ ApplicationWindow {
             return fansKey
         return "speed"
     }
+    // The speed or level the schedule has now (0 for none).
+    readonly property int savedSpeed: isNaN(parseInt(fansKey)) ? 0 : parseInt(fansKey)
     function fansValue() {
-        const number = parseInt(fansKey)
-        if (!isNaN(number))
-            return number
+        if (savedSpeed > 0)
+            return savedSpeed
         return fansInPercent ? 70 : Math.min(5000, input.fans.top || 5000)
     }
     function fansResult() {
@@ -522,7 +523,9 @@ ApplicationWindow {
                     visible: fansBox.currentValue === "speed"
                     editable: true
                     from: fansInPercent ? 1 : 500
-                    to: fansInPercent ? 100 : Math.max(500, input.fans.top || 20000)
+                    // Up to the measured top speed, or the speed the schedule
+                    // has already (saving it unchanged must not lower it).
+                    to: fansInPercent ? 100 : Math.max(500, input.fans.top || 20000, savedSpeed)
                     stepSize: fansInPercent ? 5 : 100
                     value: fansValue()
                 }

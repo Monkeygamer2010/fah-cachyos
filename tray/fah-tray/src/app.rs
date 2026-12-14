@@ -1081,7 +1081,7 @@ impl App {
             let (zone, now) = self.schedule_time();
             timetable::wanted_at(&self.schedules, &*zone, now).map(|folding| WindowNow {
                 fans: folding.fans,
-                until: folding.until,
+                until: folding.fans_until,
                 schedule: folding.fans_schedule,
             })
         };
