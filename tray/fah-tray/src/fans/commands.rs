@@ -143,6 +143,11 @@ fn talk(child: &mut Child, input: &[u8], deadline: Instant) -> Result<Output, Pr
             status = child.try_wait().map_err(Problem::Other)?;
         }
         let open = stdout.is_some() || stderr.is_some();
+        if let (Some(_), false, true) = (status, open, stopped) {
+            // Something it left running had to be stopped: what it was
+            // doing may not be done, so it did not work.
+            return Err(Problem::LeftRunning);
+        }
         if let (Some(status), false) = (status, open) {
             return Ok(Output {
                 success: status.success(),
@@ -213,13 +218,16 @@ fn talk(child: &mut Child, input: &[u8], deadline: Instant) -> Result<Output, Pr
     }
 }
 
-/// Reads what a pipe has now, without waiting; drops the pipe at its end.
+/// Reads what a pipe has now (up to a limit), without waiting; drops the
+/// pipe at its end.
 fn read_some(pipe: &mut Option<impl Read>, kept: &mut Vec<u8>) {
     let Some(reader) = pipe.as_mut() else {
         return;
     };
     let mut buffer = [0u8; 8192];
-    loop {
+    // At most 128 KiB a time, so that a program that never stops printing
+    // cannot keep the loop from its deadline.
+    for _ in 0..16 {
         match reader.read(&mut buffer) {
             Ok(0) => {
                 *pipe = None;
@@ -445,15 +453,32 @@ mod tests {
             limit: Duration::from_secs(1),
         };
         let started = Instant::now();
-        // The shell ends at once, but `sleep` keeps its output open.
+        // The shell ends at once, but `sleep` keeps its output open (as
+        // `(sleep 30; myfans auto) &` would, which never puts the fans back).
         let script = format!("sleep 30 & echo $! > {}; echo set", pid_file.display());
-        let output = commands
+        let problem = commands
             .run("sh", &["-c".to_string(), script], None)
-            .unwrap();
-        assert!(output.success);
-        assert_eq!(output.stdout, "set\n");
+            .unwrap_err();
+        // Stopped, and not taken as done.
+        assert_eq!(
+            problem,
+            "sh ended, but left a program running that keeps its output open"
+        );
         assert!(started.elapsed() < Duration::from_secs(10));
         assert_gone(&pid_file);
+    }
+
+    #[test]
+    fn a_program_that_never_stops_printing_is_stopped_on_time() {
+        let commands = RealCommands {
+            limit: Duration::from_secs(1),
+        };
+        let started = Instant::now();
+        let problem = commands
+            .run("sh", &["-c".to_string(), "yes".to_string()], None)
+            .unwrap_err();
+        assert_eq!(problem, "sh did not finish within 1 seconds");
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 
     #[test]
