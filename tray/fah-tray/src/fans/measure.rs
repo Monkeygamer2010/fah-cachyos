@@ -316,7 +316,7 @@ mod tests {
                 .is_some_and(|limit| self.readings > limit)
                 || self
                     .gpu_sensor_answers_every
-                    .is_some_and(|every| self.readings % every != 0);
+                    .is_some_and(|every| !self.readings.is_multiple_of(every));
             self.speeds
                 .iter()
                 .enumerate()
