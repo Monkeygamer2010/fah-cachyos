@@ -149,9 +149,10 @@ fn levels_of(measuring: &Measuring, level: u8) -> Setting {
 }
 
 /// Sets one level, waits until every fan's speed has settled, and returns
-/// the speeds. A fan whose sensor gives no reading (as opposed to 0 RPM, a
-/// fan standing still) fails the measurement: guessing would put wrong
-/// speeds in the table. So does unplugging the charger meanwhile.
+/// the speeds (a fan that never settled: its last reading). A fan whose
+/// sensor gives no valid reading during the whole step (as opposed to
+/// 0 RPM, a fan standing still) fails the measurement: guessing would put
+/// wrong speeds in the table. So does unplugging the charger meanwhile.
 fn step(
     probe: &mut dyn Probe,
     setting: &Setting,
@@ -198,7 +199,7 @@ fn step(
             break;
         }
     }
-    if let Some(fan) = missing.iter().position(|missing| *missing) {
+    if let Some(fan) = history.iter().position(Vec::is_empty) {
         return Err(Stopped::Failed(format!(
             "the {} speed sensor stopped answering",
             measuring.sensors[fan].label

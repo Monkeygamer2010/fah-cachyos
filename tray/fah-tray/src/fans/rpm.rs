@@ -492,13 +492,13 @@ pub mod tests {
         }
     }
 
-    /// Sets one fan file in a fake hwmon device.
+    /// Sets one fan file in a fake hwmon device, all at once (as a real
+    /// sensor file is: written to a new file, then renamed over it).
     pub fn set_rpm(dir: &Path, device: usize, fan: u32, rpm: u32) {
-        fs::write(
-            dir.join(format!("hwmon{device}/fan{fan}_input")),
-            format!("{rpm}\n"),
-        )
-        .unwrap();
+        let file = dir.join(format!("hwmon{device}/fan{fan}_input"));
+        let new = file.with_extension(format!("new{:?}", std::thread::current().id()));
+        fs::write(&new, format!("{rpm}\n")).unwrap();
+        fs::rename(&new, &file).unwrap();
     }
 
     /// A fan whose RPM rises from 1,000 at 10% to 5,000 at 100%, and which

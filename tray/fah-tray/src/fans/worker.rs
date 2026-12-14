@@ -1935,17 +1935,18 @@ mod tests {
         drop(control_sender);
         let _ = follower.join();
         assert_eq!(rig.setting(), Setting::Levels(vec![25, 25]), "put back");
-        let view = rig.worker.view();
-        assert_eq!(view.table.len(), 2, "{view:?}");
-        assert!(view.top_rpm.unwrap() >= 5900);
-        let notices: Vec<String> = receiver
+        let notices: Vec<Notice> = receiver
             .try_iter()
             .filter_map(|event| match event {
-                Event::Fans(report) => report.notice.map(|notice| notice.title),
+                Event::Fans(report) => report.notice,
                 _ => None,
             })
             .collect();
-        assert_eq!(notices, vec!["Fan speeds measured"]);
+        let view = rig.worker.view();
+        assert_eq!(view.table.len(), 2, "{view:?} {notices:?}");
+        assert!(view.top_rpm.unwrap() >= 5900);
+        let titles: Vec<&str> = notices.iter().map(|notice| notice.title.as_str()).collect();
+        assert_eq!(titles, vec!["Fan speeds measured"]);
     }
 
     #[test]
