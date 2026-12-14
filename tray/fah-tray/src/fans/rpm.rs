@@ -67,14 +67,13 @@ pub fn find_sensors(hwmon: &Path) -> Vec<Sensor> {
         acer
     };
     let mut sensors = Vec::new();
-    let mut names = Vec::new();
     for (name, path) in chosen {
-        // Sensors are found again by device name: of two devices with the
-        // same name, only the first is used (both would read its files).
-        if names.contains(&name) {
+        // Sensors are found again by device name (the number in hwmonN can
+        // change at every boot): a name that two devices share cannot tell
+        // them apart, so neither is used.
+        if ambiguous(&devices, name) {
             continue;
         }
-        names.push(name);
         let mut files: Vec<String> = fs::read_dir(path)
             .into_iter()
             .flatten()
@@ -108,6 +107,11 @@ pub fn find_sensors(hwmon: &Path) -> Vec<Sensor> {
     sensors
 }
 
+/// True if more than one device has `name`.
+fn ambiguous(devices: &[(String, PathBuf)], name: &str) -> bool {
+    devices.iter().filter(|(other, _)| other == name).count() > 1
+}
+
 /// The number in "fan2_input".
 fn fan_number(file: &str) -> u32 {
     file.trim_start_matches("fan")
@@ -134,10 +138,15 @@ pub fn read_rpm(hwmon: &Path, sensors: &[Sensor]) -> Vec<Option<u32>> {
     sensors
         .iter()
         .map(|sensor| {
-            devices
-                .iter()
-                .filter(|(name, _)| *name == sensor.device)
-                .find_map(|(_, path)| fs::read_to_string(path.join(&sensor.file)).ok())
+            // Exactly one device of that name, or no reading (one that has
+            // appeared since could be the other).
+            let mut matching = devices.iter().filter(|(name, _)| *name == sensor.device);
+            let (_, path) = matching.next()?;
+            if matching.next().is_some() {
+                return None;
+            }
+            fs::read_to_string(path.join(&sensor.file))
+                .ok()
                 .and_then(|text| text.trim().parse().ok())
         })
         .collect()
@@ -374,14 +383,19 @@ impl Correction {
     /// Takes one reading of every fan and says what to do next.
     pub fn observe(&mut self, table: &Table, speeds: &[Option<u32>]) -> Steer {
         self.waited += 1;
-        for (fan, rpm) in speeds.iter().enumerate().take(self.readings.len()) {
-            if let Some(rpm) = rpm {
-                let readings = &mut self.readings[fan];
-                readings.push(*rpm);
-                // Only the last three count (`settled`).
-                if readings.len() > 3 {
-                    readings.remove(0);
+        for fan in 0..self.readings.len() {
+            let readings = &mut self.readings[fan];
+            match speeds.get(fan).copied().flatten() {
+                Some(rpm) => {
+                    readings.push(rpm);
+                    // Only the last three count (`settled`).
+                    if readings.len() > 3 {
+                        readings.remove(0);
+                    }
                 }
+                // No reading: what came before is stale, it must settle
+                // again from new readings.
+                None => readings.clear(),
             }
         }
         // Wait until every fan has settled. Fans that cannot be read at all
@@ -511,15 +525,28 @@ pub mod tests {
     }
 
     #[test]
-    fn two_devices_with_the_same_name_do_not_read_the_same_file_twice() {
+    fn devices_that_share_a_name_are_not_used() {
+        // Two devices named alike could swap hwmonN numbers at the next
+        // boot: neither gives sensors; another device still does.
         let dir = TempDir::new();
         fake_hwmon(
             dir.path(),
-            &[("nct6775", &[(1, 900)]), ("nct6775", &[(1, 1500)])],
+            &[
+                ("nct6775", &[(1, 900)]),
+                ("nct6775", &[(1, 1500)]),
+                ("thinkpad", &[(1, 2100)]),
+            ],
         );
         let sensors = find_sensors(dir.path());
         assert_eq!(sensors.len(), 1, "{sensors:?}");
-        assert_eq!(read_rpm(dir.path(), &sensors), vec![Some(900)]);
+        assert_eq!(sensors[0].device, "thinkpad");
+        // A second device with a sensor's name appears: no reading.
+        let thinkpad = Sensor {
+            device: "nct6775".to_string(),
+            file: "fan1_input".to_string(),
+            label: "fan".to_string(),
+        };
+        assert_eq!(read_rpm(dir.path(), &[thinkpad]), vec![None]);
     }
 
     #[test]
@@ -687,6 +714,27 @@ pub mod tests {
                 .iter()
                 .all(|readings| readings.len() <= 3)
         );
+    }
+
+    #[test]
+    fn readings_from_before_a_sensor_stopped_do_not_count() {
+        let table = Table {
+            fans: vec![fan("CPU fan"), fan("GPU fan")],
+            ..Table::default()
+        };
+        let mut correction = Correction::new(vec![3300, 3300], vec![60, 60], 100);
+        // The GPU fan settles at once, then its sensor stops answering
+        // while the CPU fan is still speeding up.
+        for cpu in [2000, 2600, 3000] {
+            assert_eq!(
+                correction.observe(&table, &[Some(cpu), Some(3300)]),
+                Steer::Wait
+            );
+        }
+        // The CPU fan settles; the GPU fan's old readings are not enough.
+        for _ in 0..4 {
+            assert_eq!(correction.observe(&table, &[Some(3300), None]), Steer::Wait);
+        }
     }
 
     /// Plays a fan that gives `offset` RPM more (or less) than the table

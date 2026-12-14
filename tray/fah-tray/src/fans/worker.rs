@@ -197,8 +197,44 @@ enum PutBack {
     Done,
     /// The app shows something else than the tray's level: you changed it.
     Yours,
-    /// It failed; and what the app shows now, if it can say.
-    Failed(String, Option<Setting>),
+    /// It failed; and what that left (`After`).
+    Failed(String, After),
+}
+
+/// What a failed put-back left.
+enum After {
+    /// Nothing was written (the app could not be read or reached).
+    Untouched,
+    /// A write failed, and the app shows this now (perhaps some fans
+    /// changed and not others).
+    Shows(Setting),
+    /// A write failed and the app cannot say what it shows now.
+    Unknown,
+}
+
+impl After {
+    /// What the app shows after a write that failed.
+    fn of(app: &mut dyn FanApp) -> After {
+        match shows(app) {
+            Some(setting) => After::Shows(setting),
+            None => After::Unknown,
+        }
+    }
+
+    /// Notes it in the put-back that failed: a half-done write is not your
+    /// change, so the next try's condition follows what the fans show, or
+    /// is dropped while that is unknown (the next try then writes whatever
+    /// the fans show).
+    fn note(self, pending: &mut plan::Restore) {
+        if pending.only_if.is_none() {
+            return;
+        }
+        match self {
+            After::Untouched => {}
+            After::Shows(setting) => pending.only_if = Some(setting),
+            After::Unknown => pending.only_if = None,
+        }
+    }
 }
 
 /// Puts the fans back with `app`: reads first (a change you made since the
@@ -206,7 +242,7 @@ enum PutBack {
 /// sets `restore.to`.
 fn put_back_with(app: &mut dyn FanApp, restore: &plan::Restore) -> PutBack {
     match app.read() {
-        Err(problem) => return PutBack::Failed(problem, None),
+        Err(problem) => return PutBack::Failed(problem, After::Untouched),
         Ok(reading) => {
             if let Some(setting) = &reading.setting {
                 if app.same(setting, &restore.to) {
@@ -222,7 +258,7 @@ fn put_back_with(app: &mut dyn FanApp, restore: &plan::Restore) -> PutBack {
     }
     match app.set(&restore.to, None) {
         Ok(()) => PutBack::Done,
-        Err(problem) => PutBack::Failed(problem, shows(app)),
+        Err(problem) => PutBack::Failed(problem, After::of(app)),
     }
 }
 
@@ -407,7 +443,7 @@ impl Worker {
             }
             let name = pending.app.name();
             let result = match (self.open)(pending.app, &self.places.setup) {
-                (None, _) => PutBack::Failed(format!("{name} is not available"), None),
+                (None, _) => PutBack::Failed(format!("{name} is not available"), After::Untouched),
                 (Some(mut app), _) => put_back_with(&mut *app, pending),
             };
             match result {
@@ -421,13 +457,11 @@ impl Worker {
                     ));
                     false
                 }
-                PutBack::Failed(problem, now_shows) => {
+                PutBack::Failed(problem, after) => {
                     log.push(format!(
                         "putting the fans back with {name} failed: {problem}"
                     ));
-                    if pending.only_if.is_some() && now_shows.is_some() {
-                        pending.only_if = now_shows;
-                    }
+                    after.note(pending);
                     let (_, told) = plan::tried(pending, Err(problem), now, name);
                     if told.is_some() {
                         *notice = told;
@@ -680,12 +714,13 @@ impl Worker {
                     }
                     match self.memory.held.as_mut() {
                         // A goal change half done: the tray still holds the
-                        // fans, at whatever they show now (not your change).
-                        Some(held) => {
-                            if let Some(now_shows) = now_shows {
-                                held.set = now_shows;
-                            }
-                        }
+                        // fans, at whatever they show now (not your change);
+                        // if that is unknown, the next check sets them again
+                        // instead of taking what it reads as yours.
+                        Some(held) => match now_shows {
+                            Some(now_shows) => held.set = now_shows,
+                            None => self.memory.reconcile_due = true,
+                        },
                         // A raise half done (or unknown): put back what was
                         // there before, whatever the fans show now.
                         None => {
@@ -754,9 +789,9 @@ impl Worker {
                     }
                     Some(Ok(_)) => match app.set(&restore.to, None) {
                         Ok(()) => PutBack::Done,
-                        Err(problem) => PutBack::Failed(problem, shows(&mut **app)),
+                        Err(problem) => PutBack::Failed(problem, After::of(&mut **app)),
                     },
-                    Some(Err(problem)) => PutBack::Failed(problem.clone(), None),
+                    Some(Err(problem)) => PutBack::Failed(problem.clone(), After::Untouched),
                     None => put_back_with(&mut **app, &restore),
                 };
                 self.correction = None;
@@ -771,13 +806,10 @@ impl Worker {
                         );
                         Ok(())
                     }
-                    PutBack::Failed(problem, now_shows) => {
+                    PutBack::Failed(problem, after) => {
                         log.push(format!("putting the fans back failed: {problem}"));
-                        if let Some(pending) = self.memory.restore.as_mut()
-                            && pending.only_if.is_some()
-                            && now_shows.is_some()
-                        {
-                            pending.only_if = now_shows;
+                        if let Some(pending) = self.memory.restore.as_mut() {
+                            after.note(pending);
                         }
                         Err(problem)
                     }
@@ -841,11 +873,12 @@ impl Worker {
                     }
                     Err(problem) => {
                         log.push(format!("could not nudge the fans: {problem}"));
-                        // Whatever it shows now is the tray's, not yours.
-                        if let (Some(now_shows), Some(held)) =
-                            (shows(&mut **app), self.memory.held.as_mut())
-                        {
-                            held.set = now_shows;
+                        // Whatever it shows now is the tray's, not yours; if
+                        // that is unknown, set the goal again next check.
+                        match (shows(&mut **app), self.memory.held.as_mut()) {
+                            (Some(now_shows), Some(held)) => held.set = now_shows,
+                            (None, Some(_)) => self.memory.reconcile_due = true,
+                            _ => {}
                         }
                         self.correction = None;
                     }
@@ -993,8 +1026,10 @@ impl Worker {
         if self.memory == self.saved {
             return Ok(());
         }
+        // Without a state folder (HOME not set) nothing could be put back
+        // after a crash: that counts as a failed save.
         let Some(path) = &self.places.memory_file else {
-            return Ok(());
+            return Err("there is no folder to remember the fans in (HOME is not set)".to_string());
         };
         match plan::save(&self.memory, path) {
             Ok(()) => {
@@ -1047,15 +1082,12 @@ impl Worker {
                     log.push("you changed the fans meanwhile: not putting them back".to_string());
                     self.memory.restore = None;
                 }
-                PutBack::Failed(problem, now_shows) => {
+                PutBack::Failed(problem, after) => {
                     log.push(format!(
                         "putting the fans back failed: {problem}; kept for later"
                     ));
-                    if let Some(pending) = self.memory.restore.as_mut()
-                        && pending.only_if.is_some()
-                        && now_shows.is_some()
-                    {
-                        pending.only_if = now_shows;
+                    if let Some(pending) = self.memory.restore.as_mut() {
+                        after.note(pending);
                     }
                 }
             }
@@ -1390,6 +1422,8 @@ mod tests {
         fail_setting: Option<Setting>,
         /// Sets that fail after changing the first fan only.
         half_sets: u32,
+        /// After such a set, the next read fails too.
+        blind_after_half: bool,
         /// Reads that fail.
         fail_reads: u32,
         /// fan-state.json, looked at whenever something is set.
@@ -1411,6 +1445,7 @@ mod tests {
                 fail_sets: 0,
                 fail_setting: None,
                 half_sets: 0,
+                blind_after_half: false,
                 fail_reads: 0,
                 memory_file: None,
                 held_on_disk: Vec::new(),
@@ -1470,6 +1505,9 @@ mod tests {
                 state.half_sets -= 1;
                 let half = vec![new[0], old.get(1).copied().unwrap_or(new[0])];
                 state.setting = Setting::Levels(half);
+                if state.blind_after_half {
+                    state.fail_reads = 1;
+                }
                 return Err("NBFC could not set fan 2".to_string());
             }
             state.setting = setting.clone();
@@ -2112,6 +2150,43 @@ mod tests {
         rig.doing(Doing::Paused);
         rig.run_for(70);
         assert_eq!(rig.setting(), Setting::Levels(vec![30, 30]));
+    }
+
+    #[test]
+    fn a_half_done_put_back_that_cannot_be_read_is_not_taken_as_yours() {
+        // Putting back changes the first fan, fails on the second, and the
+        // app cannot be read right after: the mixed state is not yours.
+        let mut rig = Rig::new(Some(Goal::Percent(70)));
+        rig.state.lock().unwrap().setting = Setting::Levels(vec![30, 30]);
+        rig.run_for(30);
+        rig.doing(Doing::Folding);
+        rig.run_for(2);
+        assert_eq!(rig.setting(), Setting::Levels(vec![70, 70]));
+        rig.state.lock().unwrap().half_sets = 1;
+        rig.state.lock().unwrap().blind_after_half = true;
+        rig.doing(Doing::Paused);
+        rig.run_for(64);
+        assert_eq!(rig.setting(), Setting::Levels(vec![30, 70]), "half done");
+        // The next try still puts them back.
+        rig.run_for(10);
+        assert_eq!(rig.setting(), Setting::Levels(vec![30, 30]));
+        assert_eq!(plan::load(&memory_file(&rig)).restore, None);
+    }
+
+    #[test]
+    fn without_a_state_folder_the_fans_are_not_turned_up() {
+        // Nothing could be put back after a crash.
+        let mut rig = Rig::new(Some(Goal::Max));
+        rig.worker.places.memory_file = None;
+        rig.run_for(30);
+        rig.doing(Doing::Folding);
+        rig.run_for(10);
+        assert!(rig.sets().is_empty());
+        assert!(
+            matches!(&rig.worker.line, FanLine::NoApp(why) if why.contains("HOME")),
+            "{:?}",
+            rig.worker.line
+        );
     }
 
     #[test]
