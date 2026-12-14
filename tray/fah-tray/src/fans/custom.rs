@@ -98,6 +98,15 @@ impl FanApp for Custom {
             // Automatic, or anything saved: your command that puts them back.
             _ => return self.run("put-back", &self.commands.down).map(|_| ()),
         };
+        if rpm.is_none() && !max && self.commands.up.contains("{rpm}") {
+            // Not filled in with nothing: measuring and levels in percent
+            // have no RPM (Settings refuses {percent} with {rpm}).
+            return Err(
+                "your turn-up command needs a speed in RPM, and there is none here: use \
+                 {percent} or {rpm}, not both"
+                    .to_string(),
+            );
+        }
         let command = fill_in(&self.commands.up, percent, rpm, max);
         self.run("turn-up", &command).map(|_| ())
     }
@@ -176,5 +185,24 @@ mod tests {
             app.set(&Setting::Max, None).unwrap_err(),
             "your turn-up command failed: permission denied"
         );
+    }
+
+    #[test]
+    fn rpm_without_a_speed_is_refused_not_left_empty() {
+        let fake = Arc::new(FakeCommands::default());
+        let commands = CustomCommands {
+            up: "myfans {percent} {rpm}".to_string(),
+            down: "myfans auto".to_string(),
+            read: String::new(),
+        };
+        let mut custom = Custom::new(commands, fake.clone());
+        let problem = custom
+            .set(&Setting::Levels(vec![60, 60]), None)
+            .unwrap_err();
+        assert!(problem.contains("not both"), "{problem}");
+        assert!(fake.calls.lock().unwrap().is_empty());
+        // With a speed it runs.
+        custom.set(&Setting::Levels(vec![60, 60]), Some(4000)).unwrap();
+        assert_eq!(fake.lines(), vec!["sh -c myfans 60 4000"]);
     }
 }

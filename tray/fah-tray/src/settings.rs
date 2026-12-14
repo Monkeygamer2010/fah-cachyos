@@ -191,6 +191,12 @@ impl FanCommand {
                 "Enter the command that turns the fans up, such as: myfans set {percent}"
                     .to_string(),
             ),
+            // Measuring and levels in percent have no RPM to fill in.
+            FanCommand::Up if command.contains("{percent}") && command.contains("{rpm}") => Err(
+                "Use {percent} or {rpm}, not both: measuring the fan speeds and levels in \
+                 percent have no RPM to fill in."
+                    .to_string(),
+            ),
             FanCommand::Down if command.is_empty() => {
                 Err("Enter the command that puts the fans back.".to_string())
             }
@@ -656,6 +662,13 @@ mod tests {
             Ok("fw-fanctrl use deaf".to_string())
         );
         assert!(FanCommand::Up.check("  ").is_err());
+        assert!(
+            FanCommand::Up
+                .check("myfans {percent} {rpm}")
+                .unwrap_err()
+                .contains("not both")
+        );
+        assert!(FanCommand::Up.check("myfans --rpm {rpm}").is_ok());
         assert!(FanCommand::Down.check("  ").is_err());
         assert_eq!(FanCommand::Read.check(""), Ok(String::new()));
         assert!(FanCommand::Read.check("a\nb").is_err());

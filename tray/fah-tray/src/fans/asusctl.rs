@@ -16,6 +16,10 @@
 //! - sets automatic by turning the curves off (the firmware's own control),
 //! - puts back what was there by writing the old curves and switches again.
 //!
+//! Curves that are off read as a saved state, not as automatic: they may
+//! hold points of your own, which the flat curves overwrite, so they are
+//! put back with their points and switched off again.
+//!
 //! asusd stores levels as 0-255 and shows them as percent, so a level can
 //! read back one or two percent lower than it was set; `same` allows that.
 
@@ -202,26 +206,24 @@ impl FanApp for Asusctl {
         if self.curves.is_empty() {
             return Err("asusctl found no fan curves on this laptop".to_string());
         }
-        let setting = if self.curves.iter().all(|curve| !curve.enabled) {
-            Setting::Auto
-        } else {
-            match self
-                .curves
-                .iter()
-                .map(|curve| curve.enabled.then(|| curve.flat_level()).flatten())
-                .collect::<Option<Vec<u8>>>()
-            {
-                Some(levels) if levels.iter().all(|level| *level >= 99) => Setting::Max,
-                Some(levels) => Setting::Levels(levels),
-                // Curves of your own: kept as they are, to put back.
-                None => {
-                    let mut saved = format!("profile {}\n", self.profile);
-                    for curve in &self.curves {
-                        saved.push_str(&curve.line());
-                        saved.push('\n');
-                    }
-                    Setting::Saved(saved)
+        let setting = match self
+            .curves
+            .iter()
+            .map(|curve| curve.enabled.then(|| curve.flat_level()).flatten())
+            .collect::<Option<Vec<u8>>>()
+        {
+            Some(levels) if levels.iter().all(|level| *level >= 99) => Setting::Max,
+            Some(levels) => Setting::Levels(levels),
+            // Curves of your own, or curves switched off (automatic, but
+            // with points that may be yours): kept as they are, points and
+            // switches, to put back.
+            None => {
+                let mut saved = format!("profile {}\n", self.profile);
+                for curve in &self.curves {
+                    saved.push_str(&curve.line());
+                    saved.push('\n');
                 }
+                Setting::Saved(saved)
             }
         };
         Ok(Reading {
@@ -291,11 +293,27 @@ GPU: enabled: false, 30c:1%,49c:2%,59c:3%,69c:4%,79c:31%,89c:49%,99c:56%,109c:58
     }
 
     #[test]
-    fn curves_off_read_as_automatic() {
+    fn curves_off_are_kept_with_their_points() {
+        // Automatic, but the points may be yours: the flat curves would
+        // overwrite them, so they are saved and put back, still off.
         let fake = fake(CURVES_OFF);
         let mut asusctl = Asusctl::new(fake.clone());
-        assert_eq!(asusctl.read().unwrap().setting, Some(Setting::Auto));
+        let Some(Setting::Saved(saved)) = asusctl.read().unwrap().setting else {
+            panic!("expected saved curves");
+        };
         assert_eq!(asusctl.fan_names(), vec!["CPU fan", "GPU fan"]);
+        asusctl.set(&Setting::Levels(vec![60, 60]), None).unwrap();
+        asusctl.set(&Setting::Saved(saved), None).unwrap();
+        let lines = fake.lines();
+        assert!(lines.contains(
+            &"asusctl fan-curve --mod-profile balanced --fan cpu --data \
+              30c:1%,49c:2%,59c:3%,69c:4%,79c:31%,89c:49%,99c:56%,109c:58%"
+                .to_string()
+        ));
+        assert!(lines.contains(
+            &"asusctl fan-curve --mod-profile balanced --fan gpu --enable-fan-curve false"
+                .to_string()
+        ));
     }
 
     #[test]

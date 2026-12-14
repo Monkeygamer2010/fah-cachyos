@@ -1,11 +1,16 @@
 //! On battery or on AC power: the fans are never turned up on battery.
 //!
-//! Worked out exactly like the client (cbang's LinPowerManagement) and the
-//! tray's battery check (extras/fah_tray_battery.py), so the three never
-//! disagree: there must be a power supply of type "Battery", and the first
-//! power supply of type "Mains" must say online = 0. With no Mains supply
-//! (a desktop, or a laptop that only reports USB-C chargers) the computer
-//! never counts as on battery.
+//! `on_battery` works it out exactly like the client (cbang's
+//! LinPowerManagement) and the tray's battery check
+//! (extras/fah_tray_battery.py): there must be a power supply of type
+//! "Battery", and the first power supply of type "Mains" must say
+//! online = 0. With no Mains supply (a desktop, or a laptop that only
+//! reports USB-C chargers) the computer never counts as on battery.
+//!
+//! The fans use `fans_on_battery`, which is the same where there is a
+//! Mains supply, but on a laptop without one looks at its USB chargers and
+//! its battery's status, and counts "cannot tell" as battery: turning the
+//! fans up or measuring needs AC power.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -22,6 +27,44 @@ pub fn on_battery(dir: &Path) -> bool {
         return false;
     };
     read(&mains.join("online")).as_deref() == Some("0")
+}
+
+/// True if the fans must stay as they are because the computer may be on
+/// battery: like `on_battery`, but stricter where there is no "Mains"
+/// supply (a laptop that reports only USB-C chargers). Then a USB charger
+/// that is online, or a battery that says it is charging, full or not
+/// charging (plugged in), means AC power; anything else (discharging, or
+/// nothing to tell) counts as battery. A computer without a battery is
+/// never on battery.
+pub fn fans_on_battery(dir: &Path) -> bool {
+    let Some(battery) = find(dir, "Battery") else {
+        return false;
+    };
+    if find(dir, "Mains").is_some() {
+        return on_battery(dir);
+    }
+    let usb_online = all(dir)
+        .into_iter()
+        .filter(|path| {
+            read(&path.join("type"))
+                .is_some_and(|kind| kind == "USB" || kind.starts_with("USB_"))
+        })
+        .any(|path| read(&path.join("online")).as_deref() == Some("1"));
+    if usb_online {
+        return false;
+    }
+    let status = read(&battery.join("status")).unwrap_or_default();
+    !matches!(status.as_str(), "Charging" | "Full" | "Not charging")
+}
+
+/// Every power supply, in directory order.
+fn all(dir: &Path) -> Vec<PathBuf> {
+    fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .collect()
 }
 
 /// The first power supply of `kind`, in directory order like the client.
@@ -77,5 +120,38 @@ pub mod tests {
         }
         assert!(!on_battery(dir.path()));
         assert!(!on_battery(&dir.path().join("missing")));
+    }
+
+    #[test]
+    fn for_the_fans_a_usb_c_only_laptop_is_on_battery_unless_charging() {
+        let dir = TempDir::new();
+        let supply = |name: &str, kind: &str, file: &str, value: &str| {
+            fs::create_dir_all(dir.path().join(name)).unwrap();
+            fs::write(dir.path().join(name).join("type"), kind).unwrap();
+            fs::write(dir.path().join(name).join(file), value).unwrap();
+        };
+        supply("BAT0", "Battery", "status", "Discharging\n");
+        supply("ucsi-source-psy-1", "USB", "online", "0\n");
+        assert!(fans_on_battery(dir.path()));
+        // The USB-C charger is online: AC.
+        fs::write(dir.path().join("ucsi-source-psy-1/online"), "1\n").unwrap();
+        assert!(!fans_on_battery(dir.path()));
+        // Not online, but the battery charges (or is full): AC.
+        fs::write(dir.path().join("ucsi-source-psy-1/online"), "0\n").unwrap();
+        for status in ["Charging", "Full", "Not charging"] {
+            fs::write(dir.path().join("BAT0/status"), status).unwrap();
+            assert!(!fans_on_battery(dir.path()), "{status}");
+        }
+        // Nothing to tell by: battery.
+        fs::write(dir.path().join("BAT0/status"), "Unknown").unwrap();
+        assert!(fans_on_battery(dir.path()));
+        // With a Mains supply, exactly as the client.
+        let laptop_dir = TempDir::new();
+        laptop(laptop_dir.path(), true);
+        assert!(!fans_on_battery(laptop_dir.path()));
+        plug(laptop_dir.path(), false);
+        assert!(fans_on_battery(laptop_dir.path()));
+        // A desktop: never.
+        assert!(!fans_on_battery(&dir.path().join("missing")));
     }
 }

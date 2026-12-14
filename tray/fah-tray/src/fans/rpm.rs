@@ -67,7 +67,14 @@ pub fn find_sensors(hwmon: &Path) -> Vec<Sensor> {
         acer
     };
     let mut sensors = Vec::new();
+    let mut names = Vec::new();
     for (name, path) in chosen {
+        // Sensors are found again by device name: of two devices with the
+        // same name, only the first is used (both would read its files).
+        if names.contains(&name) {
+            continue;
+        }
+        names.push(name);
         let mut files: Vec<String> = fs::read_dir(path)
             .into_iter()
             .flatten()
@@ -498,6 +505,18 @@ pub mod tests {
             lowest_spinning: Some(8),
             max_mode_rpm: 6000,
         }
+    }
+
+    #[test]
+    fn two_devices_with_the_same_name_do_not_read_the_same_file_twice() {
+        let dir = TempDir::new();
+        fake_hwmon(
+            dir.path(),
+            &[("nct6775", &[(1, 900)]), ("nct6775", &[(1, 1500)])],
+        );
+        let sensors = find_sensors(dir.path());
+        assert_eq!(sensors.len(), 1, "{sensors:?}");
+        assert_eq!(read_rpm(dir.path(), &sensors), vec![Some(900)]);
     }
 
     #[test]

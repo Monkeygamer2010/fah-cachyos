@@ -452,7 +452,7 @@ impl Worker {
             self.adopt_others(kind, now, &mut log);
         }
         self.retry_others(now, &mut log, &mut notice);
-        let on_battery = power::on_battery(&self.places.power);
+        let on_battery = power::fans_on_battery(&self.places.power);
         let mut disturbed = false;
         if !self.started {
             self.started = true;
@@ -1114,7 +1114,7 @@ impl Worker {
             Some(self.no_app_words())
         } else if self.sensors.is_empty() {
             Some("no fan speed sensors were found on this computer".to_string())
-        } else if power::on_battery(&self.places.power) {
+        } else if power::fans_on_battery(&self.places.power) {
             Some("the laptop runs on battery: plug in the charger first".to_string())
         } else {
             None
@@ -1301,7 +1301,7 @@ impl Probe for WorkerProbe<'_> {
     }
 
     fn on_ac(&mut self) -> bool {
-        !power::on_battery(self.power)
+        !power::fans_on_battery(self.power)
     }
 
     fn progress(&mut self, text: &str) {
