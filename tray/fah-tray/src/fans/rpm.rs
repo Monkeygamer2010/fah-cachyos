@@ -118,8 +118,10 @@ fn fan_number(file: &str) -> u32 {
 
 /// Reads each sensor's RPM now (`None` for one that cannot be read).
 pub fn read_rpm(hwmon: &Path, sensors: &[Sensor]) -> Vec<Option<u32>> {
-    // The device folders, found again each time (cheap: a few files).
-    let devices: Vec<(String, PathBuf)> = fs::read_dir(hwmon)
+    // The device folders, found again each time (cheap: a few files), in
+    // the same order as `find_sensors`: of two with the same name, the
+    // first is the one it chose.
+    let mut devices: Vec<(String, PathBuf)> = fs::read_dir(hwmon)
         .into_iter()
         .flatten()
         .flatten()
@@ -128,6 +130,7 @@ pub fn read_rpm(hwmon: &Path, sensors: &[Sensor]) -> Vec<Option<u32>> {
             Some((name.trim().to_string(), entry.path()))
         })
         .collect();
+    devices.sort();
     sensors
         .iter()
         .map(|sensor| {
