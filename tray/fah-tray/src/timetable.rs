@@ -208,7 +208,8 @@ impl<'a> Timetable<'a> {
             .iter()
             .find(|block| block.start <= moment && moment < block.end)?;
         let run = run_at(block, moment);
-        let fans_run = fans_run(block, moment).unwrap_or(run);
+        // The same choice as `fans_until` below works with.
+        let fans_run = fans_run_at(block, moment).unwrap_or(run);
         // The first moment the fans' choice is different.
         let choice = |at: i64| fans_run_at(block, at).map(|run| (run.fans, self.name(run)));
         let now = choice(moment);
@@ -526,6 +527,26 @@ mod tests {
         let last = last_change(&schedules, &zone, noon - 7 * 3600, noon).unwrap();
         assert_eq!(last.kind, ChangeKind::Start);
         assert_eq!(last_change(&schedules, &zone, noon - 60, noon), None);
+    }
+
+    #[test]
+    fn the_fans_name_and_end_come_from_the_same_window() {
+        use crate::fans::ScheduleFans;
+        let zone = TestZone::utc();
+        // Both on the general setting; A has a cause (which decides the
+        // cause, not the fans).
+        let mut a = repeating("A", &Weekday::ALL, &[window("08:00", "17:00")]);
+        a.cause = Some("cancer".to_string());
+        let b = repeating("B", &Weekday::ALL, &[window("12:00", "20:00")]);
+        let schedules = with(vec![a, b]);
+        let at = |hour| wanted_at(&schedules, &zone, utc_of(2026, 12, 7, hour, 0)).unwrap();
+        let morning = at(9);
+        assert_eq!(morning.fans, ScheduleFans::General);
+        assert_eq!(morning.fans_schedule, "A");
+        assert_eq!(morning.fans_until, Some(utc_of(2026, 12, 7, 12, 0)));
+        let afternoon = at(13);
+        assert_eq!(afternoon.fans_schedule, "B");
+        assert_eq!(afternoon.fans_until, Some(utc_of(2026, 12, 7, 20, 0)));
     }
 
     #[test]

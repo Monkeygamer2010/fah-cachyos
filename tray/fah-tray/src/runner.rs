@@ -112,9 +112,23 @@ pub fn run() -> i32 {
                 ),
             );
             // Fans the tray turned up still go back: with no window and no
-            // client, nothing wants them up and nothing new goes up.
-            for line in check_fans(&paths, &state_dir, None, None) {
-                say(Level::Notice, &format!("fans: {line}"));
+            // client, nothing wants them up and nothing new goes up. Its
+            // notices are kept for the tray at the next login, as below.
+            let notices: Vec<String> = check_fans(&paths, &state_dir, None, None)
+                .into_iter()
+                .inspect(|line| say(Level::Notice, &format!("fans: {line}")))
+                .filter_map(|line| line.strip_prefix("NOTICE ").map(str::to_string))
+                .collect();
+            if !notices.is_empty() {
+                let memory_file = state_dir.join(scheduler::MEMORY_FILE);
+                let mut memory = scheduler::load_memory(&memory_file);
+                memory.reports.extend(notices);
+                if let Err(error) = scheduler::save_memory(&memory, &memory_file) {
+                    say(
+                        Level::Warning,
+                        &format!("cannot save {}: {error}", memory_file.display()),
+                    );
+                }
             }
             return 1;
         }
