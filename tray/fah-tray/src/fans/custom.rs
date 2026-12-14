@@ -118,6 +118,10 @@ impl FanApp for Custom {
     fn takes_rpm(&self) -> bool {
         self.commands.up.contains("{rpm}") && !self.commands.up.contains("{percent}")
     }
+
+    fn shows_setting(&self) -> bool {
+        !self.commands.read.trim().is_empty()
+    }
 }
 
 #[cfg(test)]

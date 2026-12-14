@@ -456,6 +456,36 @@ impl FanApp for CoolerControl {
         let common: Vec<&(String, String)> = a.keys().filter(|key| b.contains_key(*key)).collect();
         !common.is_empty() && common.iter().all(|key| a[*key] == b[*key])
     }
+
+    /// Levels go to every channel found now: only while the hold covers
+    /// them all (one that came since has nothing saved to go back).
+    fn covers(&self, held: &Setting) -> bool {
+        let Setting::Saved(_) = held else {
+            return true;
+        };
+        let held = self.states_of(held);
+        self.channels
+            .iter()
+            .all(|channel| held.contains_key(&(channel.device.clone(), channel.name.clone())))
+    }
+
+    /// Automatic for the channels the tray held, by name: not one that came
+    /// since, and not done while one of them is gone.
+    fn auto_for(&self, held: &Setting) -> Setting {
+        let Setting::Saved(_) = held else {
+            return Setting::Auto;
+        };
+        let lines: Vec<String> = self
+            .states_of(held)
+            .into_keys()
+            .map(|(device, channel)| format!("{device}\t{channel}\tauto"))
+            .collect();
+        if lines.is_empty() {
+            Setting::Auto
+        } else {
+            Setting::Saved(lines.join("\n"))
+        }
+    }
 }
 
 impl CoolerControl {
@@ -713,6 +743,25 @@ mod tests {
             .collect();
         assert_eq!(puts.len(), 1);
         assert!(puts[0].contains("/fan2/manual") && puts[0].contains(r#"{\"speed_fixed\":40}"#));
+    }
+
+    #[test]
+    fn levels_go_only_to_channels_the_tray_holds_and_automatic_names_them() {
+        let fake = fake(
+            r#"{"settings": [{"channel_name": "fan1", "speed_fixed": 100}, {"channel_name": "fan2", "speed_fixed": 40}]}"#,
+        );
+        let mut app = app(&fake);
+        app.read().unwrap();
+        // The tray held fan1 only; fan2 came since.
+        let held = Setting::Saved("abc123\tfan1\tfixed 100".to_string());
+        assert!(!app.covers(&held));
+        app.channels.retain(|channel| channel.name != "fan2");
+        assert!(app.covers(&held));
+        assert_eq!(
+            app.auto_for(&held),
+            Setting::Saved("abc123\tfan1\tauto".to_string())
+        );
+        assert_eq!(app.auto_for(&Setting::Max), Setting::Auto);
     }
 
     #[test]

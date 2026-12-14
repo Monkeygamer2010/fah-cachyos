@@ -296,6 +296,25 @@ pub trait FanApp: Send {
     fn top_level(&self) -> u8 {
         100
     }
+    /// False for an app that cannot say what it is set to (a custom
+    /// command without a read command). For any other, a reading without a
+    /// setting is no starting point: the fans are not turned up on it.
+    fn shows_setting(&self) -> bool {
+        true
+    }
+    /// False while a write would go somewhere else than where the tray
+    /// holds the fans (`held`: what the app showed then): another asusctl
+    /// profile is active, or a CoolerControl channel came that the hold
+    /// does not cover. The tray then writes nothing until it is back.
+    fn covers(&self, _held: &Setting) -> bool {
+        true
+    }
+    /// Automatic, for just what `held` (what the app showed while the tray
+    /// held the fans) covers: that asusctl profile, those CoolerControl
+    /// channels, and nothing that came since. Plain `Auto` for the others.
+    fn auto_for(&self, _held: &Setting) -> Setting {
+        Setting::Auto
+    }
 }
 
 /// The fan apps the tray knows, and the choice in Settings.

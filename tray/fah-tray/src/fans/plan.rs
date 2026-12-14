@@ -447,10 +447,16 @@ pub fn decide(
 
     // You changed the fans while the tray had them up: hands off. A
     // different level counts only after settling (the check right after it
-    // sets the tray's level once more instead); Quiet always counts: it is
-    // your choice of profile, and the fans must stay quiet in it.
+    // sets the tray's level once more instead), and not while a put-back
+    // without a condition waits (measuring's, or one cut short: the fans
+    // may show a test or half-set level, not yours); Quiet always counts:
+    // it is your choice of profile, and the fans must stay quiet in it.
+    let unsure = memory
+        .restore
+        .as_ref()
+        .is_some_and(|restore| restore.only_if.is_none());
     if let (Some(held), Some(reading)) = (&memory.held, read)
-        && (!held.pending || reading.hold_off.is_some())
+        && ((!held.pending && !unsure) || reading.hold_off.is_some())
     {
         let different = reading
             .setting
@@ -1416,6 +1422,32 @@ mod tests {
         laptop.run_for(4);
         assert_eq!(laptop.setting, Setting::Levels(vec![70, 70]));
         assert_eq!(laptop.memory.held.as_ref().unwrap().goal, Goal::Percent(70));
+    }
+
+    #[test]
+    fn a_test_level_left_by_measuring_is_not_your_change() {
+        // The tray holds Max (30% before); measuring was cancelled at 10%
+        // and could not put Max back; its put-back keeps failing while
+        // reads work.
+        let mut laptop = Laptop::new();
+        laptop.situation.general = Some(MAX);
+        laptop.setting = Setting::Levels(vec![30, 30]);
+        laptop.fold();
+        laptop.check_after(2);
+        assert_eq!(laptop.setting, Setting::Max);
+        laptop.setting = Setting::Levels(vec![10, 10]);
+        laptop.memory.restore = Some(Restore::new(AppKind::Damx, Setting::Max, None, T));
+        laptop.failing_restores = 1000;
+        laptop.run_for(300);
+        // Still held, with what goes back at the end.
+        let held = laptop.memory.held.as_ref().expect("still held");
+        assert_eq!(held.before, Some(Setting::Levels(vec![30, 30])));
+        assert!(!laptop.memory.hands_off);
+        // Folding stops and the app works again: back to 30%, not Max.
+        laptop.failing_restores = 0;
+        laptop.pause();
+        laptop.run_for(600);
+        assert_eq!(laptop.setting, Setting::Levels(vec![30, 30]));
     }
 
     #[test]

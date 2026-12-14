@@ -309,6 +309,38 @@ impl FanApp for Asusctl {
             _ => self.same(shows, to),
         }
     }
+
+    /// Levels go to the active profile: only while that is the profile the
+    /// tray holds (another one's curves were never saved to go back).
+    fn covers(&self, held: &Setting) -> bool {
+        match held {
+            Setting::Saved(saved) => {
+                self.profile.is_empty() || profile_of(saved).is_none_or(|held| held == self.profile)
+            }
+            _ => true,
+        }
+    }
+
+    /// That profile's curves switched off (automatic), by name, whichever
+    /// profile is active then.
+    fn auto_for(&self, held: &Setting) -> Setting {
+        let Setting::Saved(saved) = held else {
+            return Setting::Auto;
+        };
+        let Some(profile) = profile_of(saved) else {
+            return Setting::Auto;
+        };
+        let mut auto = format!("profile {profile}\n");
+        for curve in saved.lines().filter_map(Curve::parse) {
+            let off = Curve {
+                enabled: false,
+                ..curve
+            };
+            auto.push_str(&off.line());
+            auto.push('\n');
+        }
+        Setting::Saved(auto)
+    }
 }
 
 /// The profile line of a saved state ("profile balanced").
@@ -497,6 +529,24 @@ GPU: enabled: false, 30c:1%,49c:2%,59c:3%,69c:4%,79c:31%,89c:49%,99c:56%,109c:58
         // ...but they cannot be seen to be back either.
         assert!(!asusctl.back(&performance, &balanced));
         assert!(asusctl.back(&balanced, &balanced));
+    }
+
+    #[test]
+    fn levels_go_only_to_the_profile_the_tray_holds_and_automatic_names_it() {
+        let mut asusctl = Asusctl::new(Arc::new(FakeCommands::default()));
+        let balanced = Setting::Saved(format!("profile balanced\n{CURVES_OFF}"));
+        asusctl.profile = "balanced".to_string();
+        assert!(asusctl.covers(&balanced));
+        asusctl.profile = "performance".to_string();
+        assert!(!asusctl.covers(&balanced));
+        // Automatic for the balanced curves, by name, points kept.
+        let flat = CURVES_OFF.replace("enabled: false", "enabled: true");
+        let held = Setting::Saved(format!("profile balanced\n{flat}"));
+        assert_eq!(
+            asusctl.auto_for(&held),
+            Setting::Saved(format!("profile balanced\n{CURVES_OFF}"))
+        );
+        assert_eq!(asusctl.auto_for(&Setting::Max), Setting::Auto);
     }
 
     #[test]

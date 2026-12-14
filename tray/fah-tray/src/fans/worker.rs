@@ -279,6 +279,15 @@ fn read_back(app: &mut dyn FanApp, asked: &Setting) -> Option<Setting> {
         .map(|reading| reading.setting.unwrap_or_else(|| asked.clone()))
 }
 
+/// Where the tray holds the fans, as the app showed it: after the last
+/// write, or (while that is not confirmed) before the fans went up.
+fn scope_of(held: &plan::Held) -> &Setting {
+    match (&held.set, &held.before) {
+        (Setting::Saved(_), _) | (_, None) => &held.set,
+        (_, Some(before)) => before,
+    }
+}
+
 pub struct Worker {
     places: Places,
     settings: FanSettings,
@@ -305,6 +314,9 @@ pub struct Worker {
     measuring: Option<String>,
     line: FanLine,
     last_report: Option<(FanView, FanLine)>,
+    /// A write would go elsewhere than where the tray holds the fans
+    /// (FanApp::covers): said once.
+    elsewhere: bool,
 }
 
 /// Now, in seconds since 1970.
@@ -345,6 +357,7 @@ impl Worker {
             measuring: None,
             line: FanLine::Nothing,
             last_report: None,
+            elsewhere: false,
         }
     }
 
@@ -618,7 +631,11 @@ impl Worker {
         let want = plan::wanted(&self.memory, &situation);
 
         if self.app.is_none() {
-            self.line = if want.is_some() || self.memory.held.is_some() {
+            let waiting = self.memory.restore.is_some() || !self.memory.others.is_empty();
+            self.line = if waiting {
+                // Not a quiet tooltip while fans wait to be put back.
+                FanLine::PutBackFailing(self.no_app_words())
+            } else if want.is_some() || self.memory.held.is_some() {
                 FanLine::NoApp(self.no_app_words())
             } else {
                 FanLine::Nothing
@@ -680,6 +697,7 @@ impl Worker {
         };
         log.extend(outcome.log);
         self.stamp_custom();
+        self.scope_put_back();
         // Held off (Quiet): remember why, so the app is not read every check.
         match &reading {
             Some(Ok(Reading {
@@ -775,6 +793,24 @@ impl Worker {
                     }
                     _ => None,
                 };
+                // Up only from a reading that says how the fans are set:
+                // without it, "back to how they were" would have nothing to
+                // go back to (except for an app that can never say: custom
+                // commands without a read command put back with theirs).
+                let unknown = matches!(reading, Some(Ok(Reading { setting: None, .. })));
+                if raise && before.is_none() && unknown && app.shows_setting() {
+                    let line = FanLine::NoApp(format!("{name} did not say how the fans are set"));
+                    if self.blocked.as_ref() != Some(&line) {
+                        log.push(format!(
+                            "{name} did not say how the fans are set: not turning them up"
+                        ));
+                    }
+                    self.blocked = Some(line);
+                    return;
+                }
+                if !raise && !self.may_write(log) {
+                    return;
+                }
                 // Remember first, then write: a crash right after the write
                 // must still find what to put back.
                 let snapshot = self.memory.clone();
@@ -858,6 +894,11 @@ impl Worker {
                 let Some(held) = self.memory.held.clone() else {
                     return;
                 };
+                if !self.may_write(log) {
+                    // Set again once it is back.
+                    self.memory.reconcile_due = true;
+                    return;
+                }
                 let target = self.target_for(held.goal);
                 let (setting, rpm) = target.unwrap_or((held.set.clone(), None));
                 // Not confirmed until the app shows it; not written unless
@@ -986,6 +1027,46 @@ impl Worker {
         }
     }
 
+    /// False (said once) while a write would go elsewhere than where the
+    /// tray holds the fans: another asusctl profile, a CoolerControl
+    /// channel that came since (FanApp::covers).
+    fn may_write(&mut self, log: &mut Vec<String>) -> bool {
+        let (Some(app), Some(held)) = (self.app.as_ref(), self.memory.held.as_ref()) else {
+            return true;
+        };
+        let covered = app.covers(scope_of(held));
+        if !covered && !self.elsewhere {
+            log.push(format!(
+                "{} is not where the tray holds the fans (another profile, or a new \
+                 channel): not writing until it is back",
+                app.kind().name()
+            ));
+        }
+        self.elsewhere = !covered;
+        covered
+    }
+
+    /// A put-back to automatic covers just what the tray held (its
+    /// condition, or the hold that ended, says what): that asusctl
+    /// profile, those CoolerControl channels (FanApp::auto_for).
+    fn scope_put_back(&mut self) {
+        let (Some(app), Some(restore)) = (self.app.as_ref(), self.memory.restore.as_mut()) else {
+            return;
+        };
+        if restore.to != Setting::Auto || restore.app != app.kind() {
+            return;
+        }
+        let last = self
+            .memory
+            .last
+            .as_ref()
+            .filter(|last| last.app == restore.app)
+            .map(|last| &last.set);
+        if let Some(held) = restore.only_if.as_ref().or(last) {
+            restore.to = app.auto_for(held);
+        }
+    }
+
     /// True if the measured table was measured with the sensors found now
     /// (by device name and file, so hwmonN numbers do not matter).
     fn table_fits(&self) -> bool {
@@ -1035,6 +1116,9 @@ impl Worker {
         match correction.observe(table, &speeds) {
             Steer::Wait => {}
             Steer::Set(levels) => {
+                if !self.may_write(log) {
+                    return;
+                }
                 let goal = Goal::Rpm(target);
                 let setting = Setting::Levels(levels);
                 // Not confirmed until the app shows it; not written unless
@@ -1248,6 +1332,7 @@ impl Worker {
             self.memory.restore = Some(restore);
         }
         self.stamp_custom();
+        self.scope_put_back();
         self.correction = None;
         // On disk before trying: if the tray is gone before it is done, the
         // next start (or the runner) finishes it.
@@ -1641,6 +1726,12 @@ mod tests {
         /// it shows and sets the first only.
         per_channel: bool,
         second_gone: bool,
+        /// Reads answer without saying how the fans are set.
+        hides_setting: bool,
+        /// Another profile is active than the one the tray holds.
+        elsewhere: bool,
+        /// Automatic for just what the tray held, as asusctl does.
+        scoped_auto: bool,
         /// fan-state.json, looked at whenever something is set.
         memory_file: Option<std::path::PathBuf>,
         /// What fan-state.json held at each set.
@@ -1666,6 +1757,9 @@ mod tests {
                 as_text: false,
                 per_channel: false,
                 second_gone: false,
+                hides_setting: false,
+                elsewhere: false,
+                scoped_auto: false,
                 memory_file: None,
                 disk: Vec::new(),
                 sets: Vec::new(),
@@ -1704,7 +1798,7 @@ mod tests {
                 setting => setting.clone(),
             };
             Ok(Reading {
-                setting: Some(setting),
+                setting: (!state.hides_setting).then_some(setting),
                 hold_off: state.hold_off.clone(),
                 instance: Some(state.instance.to_string()),
                 version: Some("daemon 0.5.2".to_string()),
@@ -1770,6 +1864,16 @@ mod tests {
             match (shows, to) {
                 (Setting::Levels(shows), Setting::Levels(to)) => shows == to,
                 _ => shows == to,
+            }
+        }
+        fn covers(&self, _held: &Setting) -> bool {
+            !self.state.lock().unwrap().elsewhere
+        }
+        fn auto_for(&self, held: &Setting) -> Setting {
+            if self.state.lock().unwrap().scoped_auto {
+                Setting::Saved(format!("auto for {held:?}"))
+            } else {
+                Setting::Auto
             }
         }
         fn fan_names(&self) -> Vec<String> {
@@ -2728,6 +2832,83 @@ mod tests {
         rig.run_for(300);
         assert_eq!(rig.setting(), Setting::Levels(vec![30, 30]));
         assert!(rig.worker.memory.restore.is_none());
+    }
+
+    #[test]
+    fn no_raise_on_a_reading_that_does_not_say_how_the_fans_are_set() {
+        let mut rig = Rig::new(Some(Goal::Percent(70)));
+        rig.state.lock().unwrap().hides_setting = true;
+        rig.run_for(30);
+        rig.doing(Doing::Folding);
+        rig.run_for(60);
+        assert!(rig.sets().is_empty(), "{:?}", rig.sets());
+        assert!(matches!(rig.line(), FanLine::NoApp(_)), "{:?}", rig.line());
+        // It says again: up.
+        rig.state.lock().unwrap().hides_setting = false;
+        rig.run_for(60);
+        assert_eq!(rig.setting(), Setting::Levels(vec![70, 70]));
+    }
+
+    #[test]
+    fn nothing_is_written_while_another_profile_is_active() {
+        let mut rig = Rig::new(Some(Goal::Max));
+        rig.run_for(30);
+        rig.doing(Doing::Folding);
+        rig.run_for(2);
+        assert_eq!(rig.setting(), Setting::Max);
+        // You switch profiles, and the goal changes meanwhile.
+        rig.state.lock().unwrap().elsewhere = true;
+        let settings = FanSettings {
+            general: Some(Goal::Percent(70)),
+            ..FanSettings::default()
+        };
+        rig.worker.use_settings(settings, rig.now);
+        rig.run_for(120);
+        assert_eq!(rig.sets(), vec![Setting::Max]);
+        assert!(rig.worker.memory.held.is_some());
+        // Back on the tray's profile: the new goal.
+        rig.state.lock().unwrap().elsewhere = false;
+        rig.run_for(30);
+        assert_eq!(rig.setting(), Setting::Levels(vec![70, 70]));
+    }
+
+    #[test]
+    fn a_put_back_to_automatic_covers_just_what_the_tray_held() {
+        let mut rig = Rig::new(Some(Goal::Max));
+        rig.state.lock().unwrap().scoped_auto = true;
+        let settings = FanSettings {
+            general: Some(Goal::Max),
+            after: AfterFolding::Auto,
+            ..FanSettings::default()
+        };
+        rig.worker.use_settings(settings, rig.now);
+        rig.run_for(30);
+        rig.doing(Doing::Folding);
+        rig.run_for(2);
+        assert_eq!(rig.setting(), Setting::Max);
+        rig.doing(Doing::Paused);
+        rig.run_for(300);
+        assert_eq!(rig.setting(), Setting::Saved("auto for Max".to_string()));
+        assert!(rig.worker.memory.restore.is_none());
+    }
+
+    #[test]
+    fn the_tooltip_says_so_while_a_put_back_waits_for_a_missing_app() {
+        let mut rig = Rig::new(Some(Goal::Max));
+        let memory = Memory {
+            restore: Some(plan::Restore::new(AppKind::Damx, Setting::Auto, None, T)),
+            ..Memory::default()
+        };
+        plan::save(&memory, &memory_file(&rig)).unwrap();
+        // DAMX's daemon is not running.
+        NEXT.with(|next| *next.borrow_mut() = None);
+        rig.worker = Rig::worker(&rig.dir, Some(Goal::Max));
+        rig.run_for(10);
+        assert!(
+            matches!(rig.line(), FanLine::PutBackFailing(_)),
+            "{:?}",
+            rig.line()
+        );
     }
 
     #[test]
