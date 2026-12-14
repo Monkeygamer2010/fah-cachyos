@@ -82,7 +82,7 @@ pub fn measure(probe: &mut dyn Probe, measuring: &Measuring) -> Result<Table, St
 
     for level in levels {
         done += 1;
-        let speeds = step(probe, &levels_of(measuring, level), count, done, total)?;
+        let speeds = step(probe, &levels_of(measuring, level), measuring, done, total)?;
         for (fan, rpm) in speeds.into_iter().enumerate() {
             points[fan].push((level, rpm));
         }
@@ -95,7 +95,7 @@ pub fn measure(probe: &mut dyn Probe, measuring: &Measuring) -> Result<Table, St
             break;
         };
         done += 1;
-        let speeds = step(probe, &levels_of(measuring, level), count, done, total)?;
+        let speeds = step(probe, &levels_of(measuring, level), measuring, done, total)?;
         for (fan, rpm) in speeds.into_iter().enumerate() {
             points[fan].push((level, rpm));
             points[fan].sort();
@@ -105,7 +105,7 @@ pub fn measure(probe: &mut dyn Probe, measuring: &Measuring) -> Result<Table, St
     let mut max_mode = vec![0; count];
     if measuring.has_max_mode {
         done += 1;
-        max_mode = step(probe, &Setting::Max, count, done, total)?;
+        max_mode = step(probe, &Setting::Max, measuring, done, total)?;
     }
 
     let fans = measuring
@@ -149,41 +149,60 @@ fn levels_of(measuring: &Measuring, level: u8) -> Setting {
 }
 
 /// Sets one level, waits until every fan's speed has settled, and returns
-/// the speeds.
+/// the speeds. A fan whose sensor gives no reading (as opposed to 0 RPM, a
+/// fan standing still) fails the measurement: guessing would put wrong
+/// speeds in the table. So does unplugging the charger meanwhile.
 fn step(
     probe: &mut dyn Probe,
     setting: &Setting,
-    count: usize,
+    measuring: &Measuring,
     done: usize,
     total: usize,
 ) -> Result<Vec<u32>, Stopped> {
+    let unplugged =
+        || Stopped::Failed("the charger was unplugged; measure again on AC power".to_string());
     if !probe.on_ac() {
-        return Err(Stopped::Failed(
-            "the charger was unplugged; measure again on AC power".to_string(),
-        ));
+        return Err(unplugged());
     }
     probe.progress(&format!(
         "Measuring fan speeds: step {done} of {total} ({})",
         setting.words(&[])
     ));
     probe.set(setting).map_err(Stopped::Failed)?;
+    let count = measuring.sensors.len();
+    // The readings per fan, and whether the latest one was missing.
     let mut history: Vec<Vec<u32>> = vec![Vec::new(); count];
+    let mut missing = vec![true; count];
     for _ in 0..MOST_READINGS {
         if !probe.wait(READ_EVERY) {
             return Err(Stopped::Cancelled);
         }
+        if !probe.on_ac() {
+            return Err(unplugged());
+        }
         let speeds = probe.rpm();
-        if speeds.iter().all(Option::is_none) {
-            return Err(Stopped::Failed(
-                "the fan speed sensors stopped answering".to_string(),
-            ));
+        for fan in 0..count {
+            match speeds.get(fan).copied().flatten() {
+                Some(rpm) => {
+                    history[fan].push(rpm);
+                    missing[fan] = false;
+                }
+                None => missing[fan] = true,
+            }
         }
-        for (fan, rpm) in speeds.into_iter().enumerate().take(count) {
-            history[fan].push(rpm.unwrap_or(0));
-        }
-        if history.iter().all(|readings| rpm::settled(readings)) {
+        let settled = history
+            .iter()
+            .zip(&missing)
+            .all(|(readings, missing)| !missing && rpm::settled(readings));
+        if settled {
             break;
         }
+    }
+    if let Some(fan) = missing.iter().position(|missing| *missing) {
+        return Err(Stopped::Failed(format!(
+            "the {} speed sensor stopped answering",
+            measuring.sensors[fan].label
+        )));
     }
     Ok(history
         .into_iter()
@@ -230,6 +249,9 @@ mod tests {
         /// Waits allowed before "Cancel" is chosen; `None` for never.
         cancel_after: Option<usize>,
         unplug_after: Option<usize>,
+        /// Readings after which the GPU fan's sensor stops answering.
+        gpu_sensor_dies_after: Option<usize>,
+        readings: usize,
         waits: usize,
         sets: Vec<Setting>,
         progress: Vec<String>,
@@ -242,6 +264,8 @@ mod tests {
                 speeds: vec![2000.0, 1800.0],
                 cancel_after: None,
                 unplug_after: None,
+                gpu_sensor_dies_after: None,
+                readings: 0,
                 waits: 0,
                 sets: Vec::new(),
                 progress: Vec::new(),
@@ -281,9 +305,14 @@ mod tests {
             for (speed, target) in self.speeds.iter_mut().zip(targets) {
                 *speed += (target - *speed) / 2.0;
             }
+            self.readings += 1;
+            let gpu_dead = self
+                .gpu_sensor_dies_after
+                .is_some_and(|limit| self.readings > limit);
             self.speeds
                 .iter()
-                .map(|speed| Some(*speed as u32))
+                .enumerate()
+                .map(|(fan, speed)| (fan == 0 || !gpu_dead).then_some(*speed as u32))
                 .collect()
         }
         fn wait(&mut self, _seconds: u64) -> bool {
@@ -373,6 +402,33 @@ mod tests {
         let mut laptop = PretendLaptop::new();
         laptop.unplug_after = Some(8);
         let sensors = sensors();
+        assert_eq!(
+            measure(&mut laptop, &damx(&sensors)).unwrap_err(),
+            Stopped::Failed("the charger was unplugged; measure again on AC power".to_string())
+        );
+    }
+
+    #[test]
+    fn a_sensor_that_stops_answering_fails_it_instead_of_reading_0() {
+        // The GPU fan's sensor answers for a few steps, then gives nothing
+        // while the CPU fan's goes on: not 0 RPM, a failure.
+        let mut laptop = PretendLaptop::new();
+        laptop.gpu_sensor_dies_after = Some(20);
+        let sensors = sensors();
+        assert_eq!(
+            measure(&mut laptop, &damx(&sensors)).unwrap_err(),
+            Stopped::Failed("the GPU fan speed sensor stopped answering".to_string())
+        );
+    }
+
+    #[test]
+    fn unplugging_during_the_last_step_stops_it_too() {
+        // Unplugged while the last step settles: no table from it.
+        let mut complete = PretendLaptop::new();
+        let sensors = sensors();
+        measure(&mut complete, &damx(&sensors)).unwrap();
+        let mut laptop = PretendLaptop::new();
+        laptop.unplug_after = Some(complete.waits - 1);
         assert_eq!(
             measure(&mut laptop, &damx(&sensors)).unwrap_err(),
             Stopped::Failed("the charger was unplugged; measure again on AC power".to_string())

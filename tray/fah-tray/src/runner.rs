@@ -111,6 +111,11 @@ pub fn run() -> i32 {
                     schedule_file.display()
                 ),
             );
+            // Fans the tray turned up still go back: with no window and no
+            // client, nothing wants them up and nothing new goes up.
+            for line in check_fans(&paths, &state_dir, None, None) {
+                say(Level::Notice, &format!("fans: {line}"));
+            }
             return 1;
         }
     };
@@ -196,14 +201,17 @@ fn check_fans(
     window: Option<crate::fans::plan::WindowNow>,
     client: Option<&ClientNow>,
 ) -> Vec<String> {
-    use crate::fans::worker::{FanInput, Places, Worker};
+    use crate::fans::worker::{FanInput, Places, Runs, Worker};
     let (config, _) = crate::config::load(paths.config_file.as_deref());
     let settings = config.fan_settings();
     let memory = crate::fans::plan::load(&state_dir.join(crate::fans::plan::MEMORY_FILE));
     let window_wants = window
         .as_ref()
         .is_some_and(|window| matches!(window.fans, crate::fans::ScheduleFans::Goal(_)));
-    let pending = memory.held.is_some() || memory.restore.is_some() || memory.last.is_some();
+    let pending = memory.held.is_some()
+        || memory.restore.is_some()
+        || memory.last.is_some()
+        || !memory.others.is_empty();
     if settings.general.is_none() && !window_wants && !pending {
         return Vec::new();
     }
@@ -211,8 +219,9 @@ fn check_fans(
         crate::fans::Setup::real(paths.coolercontrol_token.clone(), settings.custom.clone());
     let places = Places::real(Some(state_dir.to_path_buf()), setup);
     // Not a disturbance by itself: the runner starts every minute. A gap
-    // since the last check (sleep, a reboot) still counts.
-    let mut worker = Worker::new(places, settings, crate::fans::open, false);
+    // of more than two missed runs since the last check (sleep, a reboot)
+    // still counts (plan::RUNNER_GAP).
+    let mut worker = Worker::new(places, settings, crate::fans::open, Runs::LoggedOut);
     worker.set_input(FanInput {
         doing: client.map(|client| client.doing),
         window,

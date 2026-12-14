@@ -284,6 +284,11 @@ pub trait FanApp: Send {
     fn takes_rpm(&self) -> bool {
         false
     }
+    /// The highest level the tray sets with `Setting::Levels`: below 100
+    /// for an app whose 100 means a mode of its own (DAMX's Max mode).
+    fn top_level(&self) -> u8 {
+        100
+    }
 }
 
 /// The fan apps the tray knows, and the choice in Settings.

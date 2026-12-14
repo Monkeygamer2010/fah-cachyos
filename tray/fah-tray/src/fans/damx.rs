@@ -160,8 +160,13 @@ pub fn setting_of(cpu: u8, gpu: u8) -> Setting {
     }
 }
 
+/// The highest custom level: 100 for both fans is DAMX's Max mode, a mode
+/// of its own (often faster than any level), so levels stop at 99.
+pub const TOP_LEVEL: u8 = 99;
+
 /// The two numbers to send for a setting. `None` for a setting DAMX cannot
-/// take (a saved state of another app).
+/// take (a saved state of another app). Max mode only ever comes from
+/// `Setting::Max`.
 pub fn levels_of(setting: &Setting) -> Option<(u8, u8)> {
     match setting {
         Setting::Auto => Some((0, 0)),
@@ -169,7 +174,7 @@ pub fn levels_of(setting: &Setting) -> Option<(u8, u8)> {
         Setting::Levels(levels) => {
             let cpu = *levels.first()?;
             let gpu = *levels.get(1).unwrap_or(&cpu);
-            Some((cpu.min(100), gpu.min(100)))
+            Some((cpu.min(TOP_LEVEL), gpu.min(TOP_LEVEL)))
         }
         Setting::Saved(_) => None,
     }
@@ -236,6 +241,10 @@ impl FanApp for Damx {
 
     fn fan_names(&self) -> Vec<String> {
         vec!["CPU fan".to_string(), "GPU fan".to_string()]
+    }
+
+    fn top_level(&self) -> u8 {
+        TOP_LEVEL
     }
 }
 
@@ -477,6 +486,10 @@ pub mod tests {
     fn one_fan_on_automatic_reads_as_levels_with_a_zero() {
         assert_eq!(setting_of(0, 40), Setting::Levels(vec![0, 40]));
         assert_eq!(levels_of(&Setting::Levels(vec![55])), Some((55, 55)));
+        // Levels never become Max mode: only Setting::Max does.
+        assert_eq!(levels_of(&Setting::Levels(vec![100, 100])), Some((99, 99)));
+        assert_eq!(levels_of(&Setting::Levels(vec![100, 40])), Some((99, 40)));
+        assert_eq!(levels_of(&Setting::Max), Some((100, 100)));
         assert_eq!(levels_of(&Setting::Saved("x".to_string())), None);
     }
 

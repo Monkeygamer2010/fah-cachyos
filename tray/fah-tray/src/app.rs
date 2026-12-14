@@ -72,7 +72,7 @@ pub fn start_fans(
     events: Sender<Event>,
 ) -> Option<Sender<ToFans>> {
     let (sender, receiver) = mpsc::channel();
-    let worker = worker::Worker::new(places, settings, crate::fans::open, true);
+    let worker = worker::Worker::new(places, settings, crate::fans::open, worker::Runs::Tray);
     thread::Builder::new()
         .name("fans".to_string())
         .spawn(move || worker::run(worker, receiver, events))

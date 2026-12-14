@@ -73,9 +73,14 @@ pub const RETRY_LATER: i64 = 120;
 /// more often.)
 pub const READ_EVERY: i64 = 30;
 
-/// A gap this long between two checks means the computer was asleep (or
-/// the clock was changed): treated like a wake.
+/// A gap this long between two of the tray's checks (every 2 seconds)
+/// means the computer was asleep (or the clock was changed): treated like
+/// a wake.
 pub const GAP: i64 = 20;
+
+/// The same for the logged-out runner, which checks once a minute: a gap
+/// longer than two missed runs.
+pub const RUNNER_GAP: i64 = 150;
 
 /// The window open now, as the fan rules need it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -103,6 +108,9 @@ pub struct Situation {
     /// Woke from sleep, the charger changed, the app's service restarted
     /// or the tray just started.
     pub disturbed: bool,
+    /// A gap longer than this since the last check counts as a wake: GAP
+    /// for the tray, RUNNER_GAP for the logged-out runner.
+    pub gap: i64,
 }
 
 /// Who wants the fans up.
@@ -131,6 +139,10 @@ pub struct Memory {
     pub held: Option<Held>,
     /// The fans must be put back; stays until that worked.
     pub restore: Option<Restore>,
+    /// Put-backs for a fan app that is no longer the one in use (you
+    /// switched apps, or auto-detect found another): each stays until its
+    /// own app has put the fans back, and is never sent to another app.
+    pub others: Vec<Restore>,
     /// The last time the tray had the fans up, after it ended: a driver
     /// that sets that level again by itself (some Acer models do on
     /// plug-in) is noticed and put back.
@@ -181,6 +193,29 @@ pub struct Restore {
     pub problem: Option<String>,
 }
 
+impl Restore {
+    /// A put-back to try now.
+    pub fn new(app: AppKind, to: Setting, only_if: Option<Setting>, now: i64) -> Restore {
+        Restore {
+            app,
+            to,
+            only_if,
+            attempts: 0,
+            next_try: now,
+            told: false,
+            problem: None,
+        }
+    }
+}
+
+/// Where the fans go back to after a hold, by "After folding, fans go".
+pub fn back_to(after: AfterFolding, before: Option<&Setting>) -> Setting {
+    match after {
+        AfterFolding::Auto => Setting::Auto,
+        AfterFolding::Back => before.cloned().unwrap_or(Setting::Auto),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Last {
     pub app: AppKind,
@@ -215,6 +250,9 @@ pub enum Action {
 pub struct Outcome {
     pub actions: Vec<Action>,
     pub log: Vec<String>,
+    /// This is the check right after settling (a wake, a plug change, a
+    /// restart): `before_for_raise` may use the tray's last hold.
+    pub reconciling: bool,
 }
 
 /// Something to tell you in a notification.
@@ -235,7 +273,7 @@ pub fn observe(memory: &mut Memory, situation: &Situation) -> bool {
     let now = situation.now;
     let gap = memory
         .last_check
-        .is_some_and(|last| now - last > GAP || now < last);
+        .is_some_and(|last| now - last > situation.gap || now < last);
     memory.last_check = Some(now);
     if folding(situation.doing) {
         memory.folding_seen = Some(now);
@@ -282,8 +320,10 @@ pub fn wanted(memory: &Memory, situation: &Situation) -> Option<Want> {
         None => (situation.general?, None, By::Folding),
     };
     let up = folding(situation.doing)
-        // Folding stopped a moment ago: fans that are up stay up a while.
-        || (memory.held.is_some()
+        // Folding stopped a moment ago: fans that are up stay up a while,
+        // at the same goal. (A window that ends meanwhile does not hand
+        // over to the general setting: its fans go back.)
+        || (memory.held.as_ref().is_some_and(|held| held.goal == goal)
             && memory
                 .folding_seen
                 .is_some_and(|seen| situation.now - seen < DELAY));
@@ -334,6 +374,7 @@ pub fn decide(
         memory.reconcile_due = true;
     }
     let settling = memory.settle_until.is_some_and(|until| now < until);
+    outcome.reconciling = memory.reconcile_due && !settling;
     let read = match reading {
         Some(Ok(reading)) => Some(reading),
         _ => None,
@@ -356,10 +397,16 @@ pub fn decide(
                 "nothing wants them up"
             }
         ));
+        // A put-back left by measuring (`only_if` none) stays unconditional:
+        // the fans may still show a test level.
+        let only_if = match &memory.restore {
+            Some(pending) if pending.only_if.is_none() => None,
+            _ => Some(held.set.clone()),
+        };
         memory.restore = Some(Restore {
             app: held.app,
             to,
-            only_if: Some(held.set.clone()),
+            only_if,
             attempts: 0,
             next_try: now,
             told: false,
@@ -373,18 +420,17 @@ pub fn decide(
         memory.held = None;
     }
 
-    // You changed the fans while the tray had them up: hands off. Not
-    // while settling, nor at the check right after it, which sets the
-    // tray's level once more instead.
-    if let (Some(held), Some(reading)) = (&memory.held, read)
-        && !settling
-        && !memory.reconcile_due
-    {
-        let changed = reading.hold_off.is_some()
-            || reading
-                .setting
-                .as_ref()
-                .is_some_and(|setting| !same(setting, &held.set));
+    // You changed the fans while the tray had them up: hands off. A
+    // different level counts only after settling (the check right after it
+    // sets the tray's level once more instead); Quiet always counts: it is
+    // your choice of profile, and the fans must stay quiet in it.
+    if let (Some(held), Some(reading)) = (&memory.held, read) {
+        let different = reading
+            .setting
+            .as_ref()
+            .is_some_and(|setting| !same(setting, &held.set));
+        let changed =
+            reading.hold_off.is_some() || (different && !settling && !memory.reconcile_due);
         if changed {
             outcome.log.push(format!(
                 "you changed the fans ({:?}{}): leaving them alone",
@@ -402,7 +448,9 @@ pub fn decide(
     }
 
     // Still up: follow the goal, and set the level once more after a wake.
-    if let (Some(held), Some(want)) = (&memory.held, want) {
+    if let (Some(held), Some(want)) = (&memory.held, want)
+        && held_off.is_none()
+    {
         if want.goal != held.goal {
             outcome.actions.push(Action::Change(want.goal));
         } else if memory.reconcile_due && !settling {
@@ -418,11 +466,15 @@ pub fn decide(
         let wanted_again = want.is_some() && !situation.on_battery && held_off.is_none();
         if wanted_again && !memory.hands_off {
             // Up again before it was done: what it would have put back is
-            // what to put back later.
+            // what to put back later. (While the tray still holds them, a
+            // put-back left by measuring only ends: the hold's own `before`
+            // stays what goes back.)
             outcome
                 .log
                 .push("the fans are wanted up again: no put-back".to_string());
-            memory.before_next = Some(restore.to);
+            if memory.held.is_none() {
+                memory.before_next = Some(restore.to);
+            }
             memory.restore = None;
         } else if now >= restore.next_try {
             let changed = match (
@@ -498,18 +550,21 @@ pub fn decide(
 }
 
 /// What to put back after the fans go up now, given what the app shows:
-/// a put-back that was not done yet; or, when the app still shows the
-/// tray's old level (a driver set it again), what was there before that;
-/// or else what the app shows.
+/// a put-back that was not done yet; or, at the check right after a wake,
+/// a plug change or a restart (`reconciling`), when the app still shows
+/// the tray's old level (a driver set it again), what was there before
+/// that; or else what the app shows. (At any other time a level that
+/// matches the old one is yours.)
 pub fn before_for_raise(
     memory: &Memory,
     reading: &Reading,
     same: &dyn Fn(&Setting, &Setting) -> bool,
+    reconciling: bool,
 ) -> Option<Setting> {
     if let Some(before) = &memory.before_next {
         return Some(before.clone());
     }
-    if let (Some(last), Some(setting)) = (&memory.last, &reading.setting)
+    if let (true, Some(last), Some(setting)) = (reconciling, &memory.last, &reading.setting)
         && same(setting, &last.set)
     {
         return last.before.clone();
@@ -555,11 +610,23 @@ pub fn restore_result(
     app_name: &str,
 ) -> Option<Notice> {
     let restore = memory.restore.as_mut()?;
+    let (done, notice) = tried(restore, result, now, app_name);
+    if done {
+        memory.restore = None;
+    }
+    notice
+}
+
+/// A put-back was tried: true if it is done; and a notice when you should
+/// be told that it keeps failing.
+pub fn tried(
+    restore: &mut Restore,
+    result: Result<(), String>,
+    now: i64,
+    app_name: &str,
+) -> (bool, Option<Notice>) {
     match result {
-        Ok(()) => {
-            memory.restore = None;
-            None
-        }
+        Ok(()) => (true, None),
         Err(problem) => {
             restore.attempts += 1;
             restore.next_try = now
@@ -571,17 +638,20 @@ pub fn restore_result(
             restore.problem = Some(problem.clone());
             if restore.attempts >= RETRIES_SOON && !restore.told {
                 restore.told = true;
-                return Some(Notice {
-                    title: "Fans not put back".to_string(),
-                    body: format!(
-                        "Putting the fans back failed: {problem}. They may still be turned up: \
-                         open {app_name} and choose Auto. The tray keeps trying every {} \
-                         minutes.",
-                        RETRY_LATER / 60
-                    ),
-                });
+                return (
+                    false,
+                    Some(Notice {
+                        title: "Fans not put back".to_string(),
+                        body: format!(
+                            "Putting the fans back failed: {problem}. They may still be turned \
+                             up: open {app_name} and choose Auto. The tray keeps trying every \
+                             {} minutes.",
+                            RETRY_LATER / 60
+                        ),
+                    }),
+                );
             }
-            None
+            (false, None)
         }
     }
 }
@@ -650,6 +720,7 @@ mod tests {
                     after: AfterFolding::Back,
                     on_battery: false,
                     disturbed: false,
+                    gap: GAP,
                 },
                 last_read: None,
             }
@@ -706,7 +777,8 @@ mod tests {
                         let Some(Ok(reading)) = &reading else {
                             panic!("raise without a reading")
                         };
-                        let before = before_for_raise(&self.memory, reading, &same);
+                        let before =
+                            before_for_raise(&self.memory, reading, &same, outcome.reconciling);
                         self.set(Laptop::setting_for(goal));
                         let set = self.setting.clone();
                         raised(
@@ -1205,5 +1277,77 @@ mod tests {
         assert!(observe(&mut memory, &situation));
         situation.now -= 100; // the clock set back
         assert!(observe(&mut memory, &situation));
+        // The logged-out runner checks once a minute: that is no gap, two
+        // missed runs are not either, a sleep is.
+        situation.gap = RUNNER_GAP;
+        for _ in 0..5 {
+            situation.now += 60;
+            assert!(!observe(&mut memory, &situation));
+        }
+        situation.now += 140;
+        assert!(!observe(&mut memory, &situation));
+        situation.now += 3600;
+        assert!(observe(&mut memory, &situation));
+    }
+
+    #[test]
+    fn a_window_that_ends_during_a_pause_puts_the_fans_back_not_the_general_setting() {
+        let mut laptop = Laptop::new();
+        laptop.situation.general = Some(Goal::Percent(70));
+        let end = T + 3600;
+        laptop.window(ScheduleFans::Goal(MAX), end);
+        laptop.fold();
+        laptop.check_after(2);
+        assert_eq!(laptop.setting, Setting::Max);
+        // Paused 20 seconds before the window ends: Max stays a while
+        // (DELAY), but at the end the fans go back, not to 70%.
+        laptop.situation.now = end - 22;
+        laptop.pause();
+        laptop.check_after(2);
+        laptop.situation.window = None;
+        laptop.run_for(30);
+        assert_eq!(laptop.setting, Setting::Auto);
+        assert!(!laptop.sets.contains(&Setting::Levels(vec![70, 70])));
+    }
+
+    #[test]
+    fn your_own_level_matching_the_tray_s_old_one_is_yours() {
+        // The tray put Max back to automatic; later you choose Max yourself
+        // and folding starts: afterwards your Max stays.
+        let mut laptop = Laptop::new();
+        laptop.situation.general = Some(MAX);
+        laptop.fold();
+        laptop.check_after(2);
+        laptop.pause();
+        laptop.run_for(70);
+        assert_eq!(laptop.setting, Setting::Auto);
+        laptop.setting = Setting::Max;
+        laptop.run_for(10);
+        laptop.fold();
+        laptop.check_after(2);
+        assert_eq!(
+            laptop.memory.held.as_ref().unwrap().before,
+            Some(Setting::Max)
+        );
+        laptop.pause();
+        laptop.run_for(70);
+        assert_eq!(laptop.setting, Setting::Max, "yours, left as it was");
+    }
+
+    #[test]
+    fn quiet_seen_while_settling_ends_the_hold_and_nothing_is_set_again() {
+        let mut laptop = Laptop::new();
+        laptop.situation.general = Some(MAX);
+        laptop.fold();
+        laptop.check_after(2);
+        assert_eq!(laptop.setting, Setting::Max);
+        let sets = laptop.sets.len();
+        // DAMX's daemon comes back from a restart in Quiet.
+        laptop.situation.disturbed = true;
+        laptop.hold_off = Some("DAMX is in its Quiet profile".to_string());
+        laptop.setting = Setting::Auto;
+        laptop.run_for(60);
+        assert_eq!(laptop.sets.len(), sets, "not set again in Quiet");
+        assert!(laptop.memory.hands_off);
     }
 }

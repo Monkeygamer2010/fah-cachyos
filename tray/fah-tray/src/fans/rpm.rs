@@ -287,7 +287,9 @@ pub fn tolerance(target: u32) -> u32 {
 /// After a level was set and the speed settled: the level to try instead,
 /// or `None` if the speed is close enough (or nothing better can be done).
 /// The table's shape is trusted, shifted by what was really measured.
-pub fn nudge(fan: &FanTable, level: u8, measured: u32, target: u32) -> Option<u8> {
+/// Never above `top`, the app's highest level (99 for DAMX, whose 100 is
+/// its Max mode).
+pub fn nudge(fan: &FanTable, level: u8, measured: u32, target: u32, top: u8) -> Option<u8> {
     if measured.abs_diff(target) <= tolerance(target) {
         return None;
     }
@@ -303,8 +305,9 @@ pub fn nudge(fan: &FanTable, level: u8, measured: u32, target: u32) -> Option<u8
     if measured > target && new >= level {
         new = level.saturating_sub(1);
     }
-    let lowest = fan.lowest_spinning.unwrap_or(1).max(1);
-    let new = new.clamp(lowest, 100);
+    let top = top.clamp(1, 100);
+    let lowest = fan.lowest_spinning.unwrap_or(1).clamp(1, top);
+    let new = new.clamp(lowest, top);
     (new != level).then_some(new)
 }
 
@@ -321,9 +324,17 @@ pub struct Correction {
     pub levels: Vec<u8>,
     /// Nudges made so far.
     pub nudges: u8,
-    /// The readings since the levels were last set, per fan.
+    /// The app's highest level (see `nudge`).
+    top: u8,
+    /// The last few readings since the levels were last set, per fan.
     readings: Vec<Vec<u32>>,
+    /// Readings taken since the levels were last set.
+    waited: usize,
 }
+
+/// Steering gives up after this many readings without every fan settling
+/// (a sensor that stopped answering, a fan that keeps changing).
+pub const MOST_WAITS: usize = 15;
 
 /// What to do after a reading.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -338,27 +349,36 @@ pub enum Steer {
 }
 
 impl Correction {
-    pub fn new(targets: Vec<u32>, levels: Vec<u8>) -> Correction {
+    pub fn new(targets: Vec<u32>, levels: Vec<u8>, top: u8) -> Correction {
         let count = levels.len();
         Correction {
             targets,
             levels,
             nudges: 0,
+            top,
             readings: vec![Vec::new(); count],
+            waited: 0,
         }
     }
 
     /// Takes one reading of every fan and says what to do next.
     pub fn observe(&mut self, table: &Table, speeds: &[Option<u32>]) -> Steer {
+        self.waited += 1;
         for (fan, rpm) in speeds.iter().enumerate().take(self.readings.len()) {
             if let Some(rpm) = rpm {
-                self.readings[fan].push(*rpm);
+                let readings = &mut self.readings[fan];
+                readings.push(*rpm);
+                // Only the last three count (`settled`).
+                if readings.len() > 3 {
+                    readings.remove(0);
+                }
             }
         }
-        // Wait until every fan that can be read has settled.
+        // Wait until every fan has settled. Fans that cannot be read at all
+        // would never settle, nor would one whose sensor stopped answering:
+        // give up (without learning anything) after MOST_WAITS readings.
         if self.readings.iter().any(|readings| !settled(readings)) {
-            // Fans that cannot be read at all would never settle.
-            if self.readings.iter().all(Vec::is_empty) {
+            if self.readings.iter().all(Vec::is_empty) || self.waited >= MOST_WAITS {
                 return Steer::Done {
                     reached: false,
                     levels: self.levels.clone(),
@@ -374,7 +394,8 @@ impl Correction {
         let mut new = self.levels.clone();
         for (fan, table_fan) in table.fans.iter().enumerate().take(new.len()) {
             let target = self.targets.get(fan).copied().unwrap_or(0);
-            if let Some(level) = nudge(table_fan, self.levels[fan], measured[fan], target) {
+            if let Some(level) = nudge(table_fan, self.levels[fan], measured[fan], target, self.top)
+            {
                 new[fan] = level;
             }
         }
@@ -393,6 +414,7 @@ impl Correction {
         for readings in &mut self.readings {
             readings.clear();
         }
+        self.waited = 0;
         Steer::Set(new)
     }
 }
@@ -578,15 +600,71 @@ pub mod tests {
         let fan = fan("CPU fan");
         // Asked for 3,300 at 60%, measured 2,900: the table was 400 too
         // high here, so aim 400 higher.
-        assert_eq!(nudge(&fan, 60, 2900, 3300), Some(69));
+        assert_eq!(nudge(&fan, 60, 2900, 3300, 100), Some(69));
         // Too fast: down.
-        assert_eq!(nudge(&fan, 60, 3700, 3300), Some(50));
+        assert_eq!(nudge(&fan, 60, 3700, 3300, 100), Some(50));
         // Close enough (within 150 RPM or 4%).
-        assert_eq!(nudge(&fan, 60, 3200, 3300), None);
+        assert_eq!(nudge(&fan, 60, 3200, 3300, 100), None);
         // Already at the top and still too slow: nothing more to do.
-        assert_eq!(nudge(&fan, 100, 4000, 5500), None);
+        assert_eq!(nudge(&fan, 100, 4000, 5500, 100), None);
         // 210 slow at 40%: aim at 2,710 on the table.
-        assert_eq!(nudge(&fan, 40, 2290, 2500), Some(45));
+        assert_eq!(nudge(&fan, 40, 2290, 2500, 100), Some(45));
+        // DAMX: 100 would be its Max mode, so 99 is as high as it goes.
+        assert_eq!(nudge(&fan, 95, 4000, 5500, 99), Some(99));
+        assert_eq!(nudge(&fan, 99, 4000, 5500, 99), None);
+    }
+
+    #[test]
+    fn steering_never_reaches_damx_max_mode() {
+        let table = Table {
+            fans: vec![fan("CPU fan"), fan("GPU fan")],
+            ..Table::default()
+        };
+        // Both fans at 99% and still far too slow.
+        let mut correction = Correction::new(vec![5500, 5500], vec![99, 99], 99);
+        let mut steer = Steer::Wait;
+        for _ in 0..5 {
+            steer = correction.observe(&table, &[Some(4000), Some(4000)]);
+        }
+        assert_eq!(
+            steer,
+            Steer::Done {
+                reached: false,
+                levels: vec![99, 99]
+            }
+        );
+    }
+
+    #[test]
+    fn steering_gives_up_when_a_sensor_stops_answering() {
+        let table = Table {
+            fans: vec![fan("CPU fan"), fan("GPU fan")],
+            ..Table::default()
+        };
+        let mut correction = Correction::new(vec![3300, 3300], vec![60, 60], 100);
+        let mut steps = Vec::new();
+        for _ in 0..MOST_WAITS {
+            steps.push(correction.observe(&table, &[Some(3300), None]));
+        }
+        assert!(
+            steps[..MOST_WAITS - 1]
+                .iter()
+                .all(|steer| *steer == Steer::Wait)
+        );
+        assert_eq!(
+            steps.last(),
+            Some(&Steer::Done {
+                reached: false,
+                levels: vec![60, 60]
+            })
+        );
+        // Only the last few readings are kept.
+        assert!(
+            correction
+                .readings
+                .iter()
+                .all(|readings| readings.len() <= 3)
+        );
     }
 
     /// Plays a fan that gives `offset` RPM more (or less) than the table
@@ -617,7 +695,7 @@ pub mod tests {
             ..Table::default()
         };
         // This fan runs 500 RPM slower than measured (dust, a warm day).
-        let mut correction = Correction::new(vec![3300], table.levels_for(3300));
+        let mut correction = Correction::new(vec![3300], table.levels_for(3300), 100);
         let (done, sets) = play(&mut correction, &table, -500);
         assert_eq!(
             done,
@@ -637,7 +715,7 @@ pub mod tests {
         };
         // A fan that never behaves: far too slow up to 60%, far too fast
         // above. The tray must not keep adjusting it for ever.
-        let mut correction = Correction::new(vec![2500], vec![40]);
+        let mut correction = Correction::new(vec![2500], vec![40], 100);
         let mut sets = 0;
         let done = loop {
             let rpm = if correction.levels[0] <= 60 {
@@ -663,7 +741,7 @@ pub mod tests {
             fans: vec![fan("CPU fan")],
             ..Table::default()
         };
-        let mut correction = Correction::new(vec![3300], vec![60]);
+        let mut correction = Correction::new(vec![3300], vec![60], 100);
         assert_eq!(correction.observe(&table, &[Some(1000)]), Steer::Wait);
         assert_eq!(correction.observe(&table, &[Some(2500)]), Steer::Wait);
         assert_eq!(correction.observe(&table, &[Some(3200)]), Steer::Wait);
@@ -684,7 +762,7 @@ pub mod tests {
             fans: vec![fan("CPU fan")],
             ..Table::default()
         };
-        let mut correction = Correction::new(vec![3300], vec![60]);
+        let mut correction = Correction::new(vec![3300], vec![60], 100);
         assert_eq!(
             correction.observe(&table, &[None]),
             Steer::Done {
