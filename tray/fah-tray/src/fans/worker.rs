@@ -714,7 +714,7 @@ impl Worker {
         };
         log.extend(outcome.log);
         self.stamp_custom();
-        self.scope_put_back();
+        self.scope_put_back(None);
         // Held off (Quiet): remember why, so the app is not read every check.
         match &reading {
             Some(Ok(Reading {
@@ -900,6 +900,9 @@ impl Worker {
                             log.push("the fans may be half changed: putting them back".to_string());
                             let to = plan::back_to(self.settings.after, before.as_ref());
                             self.memory.restore = Some(plan::Restore::new(kind, to, None, now));
+                            // Automatic for where the tray wrote (that
+                            // profile), whatever is active by then.
+                            self.scope_put_back(before.as_ref());
                         }
                     }
                     return;
@@ -1080,7 +1083,9 @@ impl Worker {
     /// A put-back to automatic covers just what the tray held (its
     /// condition, or the hold that ended, says what): that asusctl
     /// profile, those CoolerControl channels (FanApp::auto_for).
-    fn scope_put_back(&mut self) {
+    /// `scope`: what the app showed where the tray changed the fans, when
+    /// the caller knows (the reading before a raise, the hold's).
+    fn scope_put_back(&mut self, scope: Option<&Setting>) {
         let (Some(app), Some(restore)) = (self.app.as_ref(), self.memory.restore.as_mut()) else {
             return;
         };
@@ -1091,9 +1096,19 @@ impl Worker {
             .memory
             .last
             .as_ref()
-            .filter(|last| last.app == restore.app)
-            .map(|last| &last.set);
-        if let Some(held) = restore.only_if.as_ref().or(last) {
+            .filter(|last| last.app == restore.app);
+        // The first that names where (a reading: an asusctl profile, the
+        // CoolerControl channels), not just levels.
+        let named = [
+            scope,
+            restore.only_if.as_ref(),
+            last.map(|last| &last.set),
+            last.and_then(|last| last.before.as_ref()),
+        ]
+        .into_iter()
+        .flatten()
+        .find(|setting| matches!(setting, Setting::Saved(_)));
+        if let Some(held) = named {
             restore.to = app.auto_for(held);
         }
     }
@@ -1352,6 +1367,7 @@ impl Worker {
     /// Whatever is not done stays remembered for the next start (or the
     /// logged-out runner).
     fn put_back_now(&mut self, now: i64, deadline: Instant, log: &mut Vec<String>) {
+        let scope = self.memory.held.as_ref().map(|held| scope_of(held).clone());
         if let Some(held) = self.memory.held.take() {
             let to = plan::back_to(self.settings.after, held.before.as_ref());
             let only_if = match &self.memory.restore {
@@ -1364,13 +1380,14 @@ impl Worker {
             self.memory.restore = Some(restore);
         }
         self.stamp_custom();
-        self.scope_put_back();
+        self.scope_put_back(scope.as_ref());
         self.correction = None;
         // On disk before trying: if the tray is gone before it is done, the
         // next start (or the runner) finishes it.
         self.save();
         self.ensure_app(now, log);
         self.adopt_others(self.own_kind(), now, log);
+        self.scope_put_back(scope.as_ref());
         for attempt in 0..plan::RETRIES_SOON {
             if attempt > 0 {
                 if Instant::now() + self.places.second * 2 >= deadline {
@@ -3023,9 +3040,34 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_raise_puts_back_automatic_for_the_profile_it_was_on() {
+        let mut rig = Rig::new(Some(Goal::Max));
+        rig.state.lock().unwrap().profile = Some("balanced".to_string());
+        rig.state.lock().unwrap().scoped_auto = true;
+        let settings = FanSettings {
+            general: Some(Goal::Max),
+            after: AfterFolding::Auto,
+            ..FanSettings::default()
+        };
+        rig.worker.use_settings(settings, rig.now);
+        rig.run_for(30);
+        {
+            let mut state = rig.state.lock().unwrap();
+            state.fail_sets = 1;
+            state.switch_after_set = Some("performance".to_string());
+        }
+        rig.doing(Doing::Folding);
+        rig.run_for(30);
+        let balanced = Setting::Saved("auto for Saved(\"balanced: Auto\")".to_string());
+        assert!(rig.sets().contains(&balanced), "{:?}", rig.sets());
+        assert!(!rig.sets().contains(&Setting::Auto), "{:?}", rig.sets());
+    }
+
+    #[test]
     fn a_put_back_to_automatic_covers_just_what_the_tray_held() {
         let mut rig = Rig::new(Some(Goal::Max));
         rig.state.lock().unwrap().scoped_auto = true;
+        rig.state.lock().unwrap().profile = Some("balanced".to_string());
         let settings = FanSettings {
             general: Some(Goal::Max),
             after: AfterFolding::Auto,
@@ -3038,7 +3080,10 @@ mod tests {
         assert_eq!(rig.setting(), Setting::Max);
         rig.doing(Doing::Paused);
         rig.run_for(300);
-        assert_eq!(rig.setting(), Setting::Saved("auto for Max".to_string()));
+        assert_eq!(
+            rig.setting(),
+            Setting::Saved("auto for Saved(\"balanced: Max\")".to_string())
+        );
         assert!(rig.worker.memory.restore.is_none());
     }
 
