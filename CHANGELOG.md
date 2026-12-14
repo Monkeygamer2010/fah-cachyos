@@ -53,9 +53,12 @@ To update, see [Updating](docs/INSTALL.md#8-updating).
   as the browser or kdialog, still get these signals as usual).
 - A schedule's `fans` is written to `schedule.toml` only when it is not
   the general setting. Going back to tray 0.4.0 keeps your schedules only
-  if every schedule uses the general setting (0.4.0 refuses the whole file
-  otherwise: set them to it first), and 0.4.0 does not put fans back: make
-  sure the fans are back first (choose Auto in your fan app).
+  if no schedule has a `fans` key (0.4.0 refuses the whole file
+  otherwise): set every schedule's Fans to the general setting in the
+  editor (saving rewrites the file without the key; a hand-written
+  `fans = "general"` must go too). And 0.4.0 does not put fans back: turn
+  **Fans while folding** off first and wait until the fans are back (the
+  tooltip has no Fans line any more), then go back.
 
 ## 2026-12-10: documentation, issue form
 

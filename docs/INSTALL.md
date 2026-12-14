@@ -994,10 +994,12 @@ access token…** and paste it. The tray keeps it in
 The tray changes only CoolerControl channels named "fan…" that can be set
 by hand, never pumps. CoolerControl's own Modes can also change those
 channels; the tray then counts that as your change. It sends the token
-only to `localhost`, never through a proxy, and only while root's
-CoolerControl service holds the port (so that no other program on the
-computer can receive it while CoolerControl is stopped). A new token
-pasted in Settings is used at once.
+only to `localhost`, never through a proxy, and checks just before each
+request that root's CoolerControl service holds the port, so the token is
+not sent while another program listens there. (The check and the request
+are two steps: a program that took the port in the moment between them,
+while CoolerControl restarts, could still receive it.) A new token pasted
+in Settings is used at once.
 
 ### Custom commands
 
@@ -1009,8 +1011,10 @@ three command entries below it:
   `max`). Use one of them, not both. A command with `{rpm}` gets the speed
   directly, so no measuring is needed for it. Keep the commands in the
   foreground: something a command starts that keeps its output open is
-  stopped after 15 seconds, and the command counts as failed; something
-  started in the background with its output elsewhere is not stopped.
+  stopped after 15 seconds if it is still in the command's process group,
+  and the command counts as failed either way; something started in the
+  background with its output elsewhere, or that left the group with
+  `setsid`, is not stopped.
 - **Command to put the fans back**: also run when the tray quits.
 - **Command to read the fans** (optional): it should print what the fans
   are set to now. Without it, the tray cannot tell whether you changed the
