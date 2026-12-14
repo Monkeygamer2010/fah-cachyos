@@ -1005,10 +1005,19 @@ impl Worker {
     /// a while (at most every READ_EVERY seconds, should reading keep
     /// failing).
     fn took(&mut self, goal: Goal, asked: &Setting, now: i64) {
+        let scope = self.memory.held.as_ref().map(|held| scope_of(held).clone());
         let shown = self
             .app
             .as_mut()
             .and_then(|app| read_back(&mut **app, asked));
+        // Another profile came between the write and the read: what it
+        // shows is not where the tray holds the fans; that stays the hold's
+        // (unconfirmed), not the other profile.
+        let elsewhere = match (&scope, self.app.as_ref()) {
+            (Some(scope), Some(app)) => !app.covers(scope),
+            _ => false,
+        };
+        let shown = shown.filter(|_| !elsewhere);
         plan::set_again(
             &mut self.memory,
             goal,
@@ -1732,6 +1741,11 @@ mod tests {
         elsewhere: bool,
         /// Automatic for just what the tray held, as asusctl does.
         scoped_auto: bool,
+        /// The active profile, as asusctl has: readings name it, and the
+        /// tray's writes are covered only on the profile it holds.
+        profile: Option<String>,
+        /// Right after the next set that works, this profile is active.
+        switch_after_set: Option<String>,
         /// fan-state.json, looked at whenever something is set.
         memory_file: Option<std::path::PathBuf>,
         /// What fan-state.json held at each set.
@@ -1760,6 +1774,8 @@ mod tests {
                 hides_setting: false,
                 elsewhere: false,
                 scoped_auto: false,
+                profile: None,
+                switch_after_set: None,
                 memory_file: None,
                 disk: Vec::new(),
                 sets: Vec::new(),
@@ -1796,6 +1812,10 @@ mod tests {
                 setting if state.as_text => Setting::Saved(format!("{setting:?}")),
                 Setting::Levels(levels) if state.second_gone => Setting::Levels(vec![levels[0]]),
                 setting => setting.clone(),
+            };
+            let setting = match &state.profile {
+                Some(profile) => Setting::Saved(format!("{profile}: {setting:?}")),
+                None => setting,
             };
             Ok(Reading {
                 setting: (!state.hides_setting).then_some(setting),
@@ -1840,6 +1860,9 @@ mod tests {
             state.setting = setting.clone();
             state.sets.push(setting.clone());
             state.rpm_given.push(rpm);
+            if let Some(profile) = state.switch_after_set.take() {
+                state.profile = Some(profile);
+            }
             match state.blind_after_sets {
                 Some(0) => {
                     state.blind_after_sets = None;
@@ -1866,8 +1889,13 @@ mod tests {
                 _ => shows == to,
             }
         }
-        fn covers(&self, _held: &Setting) -> bool {
-            !self.state.lock().unwrap().elsewhere
+        fn covers(&self, held: &Setting) -> bool {
+            let state = self.state.lock().unwrap();
+            let on_profile = match (&state.profile, held) {
+                (Some(profile), Setting::Saved(held)) => held.starts_with(&format!("{profile}: ")),
+                _ => true,
+            };
+            !state.elsewhere && on_profile
         }
         fn auto_for(&self, held: &Setting) -> Setting {
             if self.state.lock().unwrap().scoped_auto {
@@ -2869,6 +2897,30 @@ mod tests {
         // Back on the tray's profile: the new goal.
         rig.state.lock().unwrap().elsewhere = false;
         rig.run_for(30);
+        assert_eq!(rig.setting(), Setting::Levels(vec![70, 70]));
+    }
+
+    #[test]
+    fn a_profile_switch_between_the_write_and_its_reading_is_not_taken_as_the_hold() {
+        let mut rig = Rig::new(Some(Goal::Max));
+        rig.state.lock().unwrap().profile = Some("balanced".to_string());
+        rig.run_for(30);
+        // You switch to Performance just as the fans go up.
+        rig.state.lock().unwrap().switch_after_set = Some("performance".to_string());
+        rig.doing(Doing::Folding);
+        rig.run_for(2);
+        assert_eq!(rig.sets(), vec![Setting::Max]);
+        // A new goal while Performance is active: nothing written there.
+        let settings = FanSettings {
+            general: Some(Goal::Percent(70)),
+            ..FanSettings::default()
+        };
+        rig.worker.use_settings(settings, rig.now);
+        rig.run_for(120);
+        assert_eq!(rig.sets(), vec![Setting::Max]);
+        // Back on Balanced: the new goal there.
+        rig.state.lock().unwrap().profile = Some("balanced".to_string());
+        rig.run_for(60);
         assert_eq!(rig.setting(), Setting::Levels(vec![70, 70]));
     }
 
