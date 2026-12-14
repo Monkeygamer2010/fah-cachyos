@@ -640,6 +640,7 @@ impl Worker {
             on_battery,
             disturbed,
             gap: self.runs.gap(),
+            put_back_elsewhere: false,
         };
         if plan::observe(&mut self.memory, &situation) {
             log.push("a gap between checks: the computer was asleep".to_string());
@@ -701,6 +702,8 @@ impl Worker {
                 }
             }
         }
+        situation.put_back_elsewhere = self.put_back_elsewhere();
+        let app = self.app.as_ref()?;
         let outcome = {
             let app = &**app;
             let same = |a: &Setting, b: &Setting| app.same(a, b);
@@ -1059,6 +1062,20 @@ impl Worker {
                     .map_or(later, |until| until.max(later)),
             );
         }
+    }
+
+    /// True while the waiting put-back is for somewhere the app does not
+    /// show now (another asusctl profile): see Situation.
+    fn put_back_elsewhere(&self) -> bool {
+        let (Some(app), Some(restore)) = (self.app.as_ref(), self.memory.restore.as_ref()) else {
+            return false;
+        };
+        restore.app == app.kind()
+            && [Some(&restore.to), restore.only_if.as_ref()]
+                .into_iter()
+                .flatten()
+                .find(|setting| matches!(setting, Setting::Saved(_)))
+                .is_some_and(|scope| !app.covers(scope))
     }
 
     /// False (said once) while a write would go elsewhere than where the
@@ -3061,6 +3078,40 @@ mod tests {
         let balanced = Setting::Saved("auto for Saved(\"balanced: Auto\")".to_string());
         assert!(rig.sets().contains(&balanced), "{:?}", rig.sets());
         assert!(!rig.sets().contains(&Setting::Auto), "{:?}", rig.sets());
+    }
+
+    #[test]
+    fn a_waiting_put_back_for_another_profile_goes_first_when_folding_resumes() {
+        let mut rig = Rig::new(Some(Goal::Max));
+        rig.state.lock().unwrap().profile = Some("balanced".to_string());
+        rig.run_for(30);
+        rig.doing(Doing::Folding);
+        rig.run_for(2);
+        assert_eq!(rig.setting(), Setting::Max);
+        // Folding stops; putting Balanced back fails for a while.
+        let balanced_back = Setting::Saved("balanced: Auto".to_string());
+        rig.state.lock().unwrap().fail_setting = Some(balanced_back.clone());
+        rig.doing(Doing::Paused);
+        rig.run_for(300);
+        assert!(rig.worker.memory.restore.is_some());
+        // You switch to Performance and folding starts again: Balanced's
+        // put-back stays, and Performance is not turned up meanwhile.
+        rig.state.lock().unwrap().profile = Some("performance".to_string());
+        rig.doing(Doing::Folding);
+        rig.run_for(60);
+        assert!(rig.worker.memory.restore.is_some());
+        assert!(rig.worker.memory.held.is_none());
+        // Balanced goes back; then Performance goes up, with its own state
+        // saved to go back.
+        rig.state.lock().unwrap().fail_setting = None;
+        rig.run_for(300);
+        assert!(rig.sets().contains(&balanced_back), "{:?}", rig.sets());
+        let held = rig.worker.memory.held.as_ref().expect("up again");
+        let before = held.before.as_ref().expect("saved");
+        assert!(
+            matches!(before, Setting::Saved(text) if text.starts_with("performance: ")),
+            "{before:?}"
+        );
     }
 
     #[test]

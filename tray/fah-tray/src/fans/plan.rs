@@ -112,6 +112,9 @@ pub struct Situation {
     /// A gap longer than this since the last check counts as a wake: GAP
     /// for the tray, RUNNER_GAP for the logged-out runner.
     pub gap: i64,
+    /// The waiting put-back is for somewhere the app does not show now
+    /// (another asusctl profile than the one it puts back).
+    pub put_back_elsewhere: bool,
 }
 
 /// Who wants the fans up.
@@ -512,10 +515,14 @@ pub fn decide(
         // halfway): the fans may be at a test or half-set level, and the
         // goal may not be possible (a speed without a table); put back
         // first.
+        // Nor one for somewhere else than the app shows now (another
+        // profile): ending it would raise this one on the other's saved
+        // state, with this one's own never saved; it goes first.
         let wanted_again = want.is_some()
             && !situation.on_battery
             && held_off.is_none()
-            && restore.only_if.is_some();
+            && restore.only_if.is_some()
+            && !situation.put_back_elsewhere;
         if wanted_again && !memory.hands_off {
             // Up again before it was done: what it would have put back is
             // what to put back later. (While the tray still holds them, a
@@ -780,6 +787,7 @@ mod tests {
                     on_battery: false,
                     disturbed: false,
                     gap: GAP,
+                    put_back_elsewhere: false,
                 },
                 last_read: None,
             }
