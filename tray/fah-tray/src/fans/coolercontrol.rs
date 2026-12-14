@@ -121,9 +121,11 @@ impl CoolerControl {
             match listener_owner(net_dir, port) {
                 Some(0) => {}
                 None => {
-                    return Err("CoolerControl's daemon is not running (start it with: sudo \
+                    return Err(
+                        "CoolerControl's daemon is not running (start it with: sudo \
                                 systemctl start coolercontrold)"
-                        .to_string());
+                            .to_string(),
+                    );
                 }
                 Some(_) => {
                     return Err(format!(
@@ -248,7 +250,8 @@ impl CoolerControl {
         let mut missing = Vec::new();
         for line in saved.lines() {
             let mut parts = line.splitn(3, '\t');
-            let (Some(device), Some(name), Some(state)) = (parts.next(), parts.next(), parts.next())
+            let (Some(device), Some(name), Some(state)) =
+                (parts.next(), parts.next(), parts.next())
             else {
                 continue;
             };
@@ -656,7 +659,10 @@ mod tests {
         net(dir.path(), &[(22, 0)]);
         let answers = fake(r#"{"settings": []}"#);
         let problem = checked(&answers).read().unwrap_err();
-        assert!(problem.starts_with("CoolerControl's daemon is not running"), "{problem}");
+        assert!(
+            problem.starts_with("CoolerControl's daemon is not running"),
+            "{problem}"
+        );
         assert!(answers.calls.lock().unwrap().is_empty());
         // Another account listens there: the token is not sent.
         net(dir.path(), &[(11987, 1001)]);

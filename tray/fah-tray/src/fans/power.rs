@@ -46,8 +46,7 @@ pub fn fans_on_battery(dir: &Path) -> bool {
     let usb_online = all(dir)
         .into_iter()
         .filter(|path| {
-            read(&path.join("type"))
-                .is_some_and(|kind| kind == "USB" || kind.starts_with("USB_"))
+            read(&path.join("type")).is_some_and(|kind| kind == "USB" || kind.starts_with("USB_"))
         })
         .any(|path| read(&path.join("online")).as_deref() == Some("1"));
     if usb_online {

@@ -202,7 +202,9 @@ mod tests {
         assert!(problem.contains("not both"), "{problem}");
         assert!(fake.calls.lock().unwrap().is_empty());
         // With a speed it runs.
-        custom.set(&Setting::Levels(vec![60, 60]), Some(4000)).unwrap();
+        custom
+            .set(&Setting::Levels(vec![60, 60]), Some(4000))
+            .unwrap();
         assert_eq!(fake.lines(), vec!["sh -c myfans 60 4000"]);
     }
 }

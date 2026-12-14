@@ -305,15 +305,19 @@ GPU: enabled: false, 30c:1%,49c:2%,59c:3%,69c:4%,79c:31%,89c:49%,99c:56%,109c:58
         asusctl.set(&Setting::Levels(vec![60, 60]), None).unwrap();
         asusctl.set(&Setting::Saved(saved), None).unwrap();
         let lines = fake.lines();
-        assert!(lines.contains(
-            &"asusctl fan-curve --mod-profile balanced --fan cpu --data \
+        assert!(
+            lines.contains(
+                &"asusctl fan-curve --mod-profile balanced --fan cpu --data \
               30c:1%,49c:2%,59c:3%,69c:4%,79c:31%,89c:49%,99c:56%,109c:58%"
-                .to_string()
-        ));
-        assert!(lines.contains(
-            &"asusctl fan-curve --mod-profile balanced --fan gpu --enable-fan-curve false"
-                .to_string()
-        ));
+                    .to_string()
+            )
+        );
+        assert!(
+            lines.contains(
+                &"asusctl fan-curve --mod-profile balanced --fan gpu --enable-fan-curve false"
+                    .to_string()
+            )
+        );
     }
 
     #[test]

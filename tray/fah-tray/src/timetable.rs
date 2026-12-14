@@ -551,7 +551,10 @@ mod tests {
         assert_eq!(morning.fans_until, Some(utc_of(2026, 12, 7, 12, 0)));
         // From 13:00 Work's Max again, until Work ends at 17:00 (Evening,
         // from 16:00, makes no choice of its own).
-        assert_eq!(at(13, 0).unwrap().fans_until, Some(utc_of(2026, 12, 7, 17, 0)));
+        assert_eq!(
+            at(13, 0).unwrap().fans_until,
+            Some(utc_of(2026, 12, 7, 17, 0))
+        );
         let noon = at(12, 30).unwrap();
         assert_eq!(noon.fans, ScheduleFans::Leave);
         assert_eq!(noon.fans_schedule, "Lunch");
