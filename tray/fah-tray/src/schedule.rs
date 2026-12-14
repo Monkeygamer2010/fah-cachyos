@@ -423,7 +423,12 @@ pub fn file_text(schedules: &Schedules) -> String {
         text.push_str(&format!("end_action = \"{}\"\n", schedule.end_action.key()));
         let cause = schedule.cause.as_deref().unwrap_or("usual");
         text.push_str(&format!("cause = {}\n", quoted(cause)));
-        text.push_str(&format!("fans = {}\n", quoted(&schedule.fans.key())));
+        // Only when it is not the default: tray 0.4.0 refuses a schedule
+        // file with keys it does not know, so going back to it keeps every
+        // schedule that leaves the fans to the general setting.
+        if schedule.fans != ScheduleFans::General {
+            text.push_str(&format!("fans = {}\n", quoted(&schedule.fans.key())));
+        }
     }
     text
 }
@@ -698,7 +703,8 @@ pub mod tests {
         assert!(text.contains("date = \"2026-12-24\""), "{text}");
         assert!(text.contains("cause = \"usual\""), "{text}");
         assert!(text.contains("fans = \"max\""), "{text}");
-        assert!(text.contains("fans = \"general\""), "{text}");
+        // The default is not written (see the next test).
+        assert_eq!(text.matches("\nfans = ").count(), 1, "{text}");
 
         // Through a real file, leaving no temporary file behind.
         let dir = std::env::temp_dir().join(format!("fah-tray-schedule-{}", std::process::id()));
@@ -708,6 +714,23 @@ pub mod tests {
         assert!(modified(&path).is_some());
         assert!(!path.with_extension("toml.tmp").exists());
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn schedules_without_a_fan_choice_still_read_in_tray_0_4_0() {
+        // Tray 0.4.0 refuses keys it does not know: a file whose schedules
+        // all leave the fans to the general setting has no `fans` key.
+        let schedules = Schedules {
+            list: vec![repeating(
+                "Days",
+                &[Weekday::Mon],
+                &[window("06:00", "23:00")],
+            )],
+            ..Schedules::default()
+        };
+        let text = file_text(&schedules);
+        assert!(!text.lines().any(|line| line.starts_with("fans")), "{text}");
+        assert_eq!(parse(&text, &causes()), Ok(schedules));
     }
 
     #[test]
