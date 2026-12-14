@@ -1451,6 +1451,30 @@ mod tests {
     }
 
     #[test]
+    fn the_new_goal_follows_once_a_long_failing_measuring_put_back_is_done() {
+        // As above, but a window wants 70% meanwhile, and the put-back
+        // fails for longer than READ_EVERY before it works.
+        let mut laptop = Laptop::new();
+        laptop.situation.general = Some(MAX);
+        laptop.setting = Setting::Levels(vec![30, 30]);
+        laptop.fold();
+        laptop.check_after(2);
+        laptop.setting = Setting::Levels(vec![10, 10]);
+        laptop.memory.restore = Some(Restore::new(AppKind::Damx, Setting::Max, None, T));
+        laptop.failing_restores = 1000;
+        laptop.window(ScheduleFans::Goal(Goal::Percent(70)), T + 3600);
+        laptop.run_for(4 * READ_EVERY);
+        assert!(laptop.memory.held.is_some() && !laptop.memory.hands_off);
+        assert_eq!(laptop.setting, Setting::Levels(vec![10, 10]));
+        laptop.failing_restores = 0;
+        laptop.run_for(600);
+        assert_eq!(laptop.setting, Setting::Levels(vec![70, 70]));
+        let held = laptop.memory.held.as_ref().unwrap();
+        assert_eq!(held.goal, Goal::Percent(70));
+        assert_eq!(held.before, Some(Setting::Levels(vec![30, 30])));
+    }
+
+    #[test]
     fn an_unconfirmed_hold_is_put_back_whatever_the_fans_show() {
         // The tray stopped halfway through setting the fans: the hold on
         // disk is pending and the fans show a mix, not your change.
