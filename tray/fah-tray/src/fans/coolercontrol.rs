@@ -76,6 +76,12 @@ struct Channel {
 pub struct CoolerControl {
     url: String,
     token: String,
+    /// Where the token is kept: read again for every call, so a token you
+    /// replace in Settings is used at once.
+    token_file: Option<std::path::PathBuf>,
+    /// Where the kernel lists listening sockets (/proc/net): the token is
+    /// sent only to a port that root's service listens on. `None` in tests.
+    net_dir: Option<std::path::PathBuf>,
     commands: Arc<dyn Commands>,
     channels: Vec<Channel>,
 }
@@ -85,18 +91,57 @@ impl CoolerControl {
         CoolerControl {
             url,
             token,
+            token_file: None,
+            net_dir: None,
             commands,
             channels: Vec::new(),
         }
     }
 
+    /// Before each call, checks in `net_dir` (/proc/net) that the port is
+    /// held by root, as CoolerControl's service is: while it is stopped,
+    /// another account on this computer could listen there and receive
+    /// the token.
+    pub fn with_listener_check(mut self, net_dir: std::path::PathBuf) -> CoolerControl {
+        self.net_dir = Some(net_dir);
+        self
+    }
+
+    /// Reads the token from `path` for every call (falling back to the
+    /// one given to `new` while the file has none).
+    pub fn with_token_file(mut self, path: std::path::PathBuf) -> CoolerControl {
+        self.token_file = Some(path);
+        self
+    }
+
     /// One API call through curl. `body` is JSON for PUT. Returns the
     /// answer's JSON (Null when it had none).
     fn call(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Value, String> {
+        if let (Some(net_dir), Some(port)) = (&self.net_dir, port_of(&self.url)) {
+            match listener_owner(net_dir, port) {
+                Some(0) => {}
+                None => {
+                    return Err("CoolerControl's daemon is not running (start it with: sudo \
+                                systemctl start coolercontrold)"
+                        .to_string());
+                }
+                Some(_) => {
+                    return Err(format!(
+                        "port {port} is held by another program than CoolerControl's service, \
+                         so the access token was not sent"
+                    ));
+                }
+            }
+        }
+        let token = self
+            .token_file
+            .as_deref()
+            .and_then(read_token)
+            .unwrap_or_else(|| self.token.clone());
         let mut config = format!(
             "url = \"{}\"\nheader = \"Authorization: Bearer {}\"\nrequest = \"{method}\"\n",
             quote(&format!("{}{path}", self.url)),
-            quote(&self.token)
+            quote(&token)
         );
         if let Some(body) = body {
             config.push_str("header = \"Content-Type: application/json\"\n");
@@ -179,6 +224,9 @@ impl CoolerControl {
         if channels.is_empty() {
             return Err("CoolerControl has no fans that can be set by hand".to_string());
         }
+        // The same order every time, whatever order CoolerControl lists
+        // its devices in: levels are given in this order.
+        channels.sort_by(|a, b| (&a.device, &a.name).cmp(&(&b.device, &b.name)));
         self.channels = channels;
         Ok(())
     }
@@ -190,6 +238,37 @@ impl CoolerControl {
             encode(&channel.device),
             encode(&channel.name)
         )
+    }
+
+    /// Puts back a saved state: each line "<device>\t<channel>\t<state>",
+    /// matched by device and channel, never by position. A channel that is
+    /// gone is an error (after the others were put back), so the put-back
+    /// is not taken as done.
+    fn put_back_saved(&mut self, saved: &str) -> Result<(), String> {
+        let mut missing = Vec::new();
+        for line in saved.lines() {
+            let mut parts = line.splitn(3, '\t');
+            let (Some(device), Some(name), Some(state)) = (parts.next(), parts.next(), parts.next())
+            else {
+                continue;
+            };
+            match self
+                .channels
+                .iter()
+                .find(|channel| channel.device == device && channel.name == name)
+            {
+                Some(channel) => self.put_channel(channel, state)?,
+                None => missing.push(name.to_string()),
+            }
+        }
+        if missing.is_empty() {
+            Ok(())
+        } else {
+            Err(format!(
+                "CoolerControl no longer has the fan channel {}",
+                missing.join(", ")
+            ))
+        }
     }
 
     /// Sets one channel from a saved state: "fixed 60", "profile <uid>" or
@@ -213,6 +292,43 @@ impl CoolerControl {
         }
         Ok(())
     }
+}
+
+/// The port of a local address such as "http://localhost:11987"; `None`
+/// for any other host (then nothing is checked).
+fn port_of(url: &str) -> Option<u16> {
+    let rest = url.strip_prefix("http://")?;
+    let host_port = rest.split('/').next()?;
+    let (host, port) = host_port.rsplit_once(':')?;
+    matches!(host, "localhost" | "127.0.0.1" | "[::1]")
+        .then(|| port.parse().ok())
+        .flatten()
+}
+
+/// The user ID that owns the socket listening on `port` (on any address),
+/// from the kernel's tcp and tcp6 tables in `net_dir`; `None` if nothing
+/// listens there.
+fn listener_owner(net_dir: &Path, port: u16) -> Option<u32> {
+    let wanted = format!("{port:04X}");
+    ["tcp", "tcp6"]
+        .iter()
+        .filter_map(|file| fs::read_to_string(net_dir.join(file)).ok())
+        .flat_map(|table| {
+            table
+                .lines()
+                .skip(1)
+                .filter_map(|line| {
+                    let fields: Vec<&str> = line.split_whitespace().collect();
+                    let local_port = fields.get(1)?.rsplit_once(':')?.1;
+                    // "0A" is LISTEN.
+                    (local_port == wanted && *fields.get(3)? == "0A")
+                        .then(|| fields.get(7)?.parse().ok())
+                        .flatten()
+                })
+                .collect::<Vec<u32>>()
+        })
+        // Any listener that is not root's counts.
+        .max()
 }
 
 /// Escapes text for a double-quoted value in curl's config format.
@@ -280,8 +396,20 @@ impl FanApp for CoolerControl {
         } else {
             match levels {
                 Some(levels) if levels.iter().all(|level| *level == 100) => Setting::Max,
-                Some(levels) => Setting::Levels(levels),
-                None => Setting::Saved(states.join("\n")),
+                // A fixed 0 is not automatic (which Levels' 0 means).
+                Some(levels) if !levels.contains(&0) => Setting::Levels(levels),
+                // Profiles, or a fixed 0: saved exactly, each with its
+                // device and channel, so it goes back to the same fan.
+                _ => Setting::Saved(
+                    self.channels
+                        .iter()
+                        .zip(&states)
+                        .map(|(channel, state)| {
+                            format!("{}\t{}\t{state}", channel.device, channel.name)
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                ),
             }
         };
         Ok(Reading {
@@ -309,7 +437,7 @@ impl FanApp for CoolerControl {
                     }
                 })
                 .collect(),
-            Setting::Saved(saved) => saved.lines().map(str::to_string).collect(),
+            Setting::Saved(saved) => return self.put_back_saved(saved),
         };
         for (channel, state) in self.channels.iter().zip(&states) {
             self.put_channel(channel, state)?;
@@ -439,7 +567,7 @@ mod tests {
         let saved = app.read().unwrap().setting.unwrap();
         assert_eq!(
             saved,
-            Setting::Saved("profile p-silent\nfixed 40".to_string())
+            Setting::Saved("abc123\tfan1\tprofile p-silent\nabc123\tfan2\tfixed 40".to_string())
         );
         app.set(&saved, None).unwrap();
         app.set(&Setting::Auto, None).unwrap();
@@ -450,6 +578,92 @@ mod tests {
         assert!(puts[0].contains("/fan1/profile") && puts[0].contains("p-silent"));
         assert!(puts[1].contains("/fan2/manual") && puts[1].contains("40"));
         assert!(puts[2].contains("/fan1/reset") && puts[3].contains("/fan2/reset"));
+    }
+
+    #[test]
+    fn saved_states_go_back_to_the_same_channel_and_a_fixed_0_stays_fixed() {
+        let fake = fake(
+            r#"{"settings": [{"channel_name": "fan1", "speed_fixed": 0}, {"channel_name": "fan2", "speed_fixed": 40}]}"#,
+        );
+        let mut app = app(&fake);
+        // Fixed 0% is not automatic: kept exactly.
+        let saved = app.read().unwrap().setting.unwrap();
+        assert_eq!(
+            saved,
+            Setting::Saved("abc123\tfan1\tfixed 0\nabc123\tfan2\tfixed 40".to_string())
+        );
+        // In another order (devices listed differently), each line still
+        // goes to its own channel.
+        let reversed = Setting::Saved("abc123\tfan2\tfixed 40\nabc123\tfan1\tfixed 0".to_string());
+        app.set(&reversed, None).unwrap();
+        let puts: Vec<String> = configs(&fake)
+            .into_iter()
+            .filter(|config| config.contains("PUT"))
+            .collect();
+        assert!(puts[0].contains("/fan2/manual") && puts[0].contains(r#"{\"speed_fixed\":40}"#));
+        assert!(puts[1].contains("/fan1/manual") && puts[1].contains(r#"{\"speed_fixed\":0}"#));
+        // A channel that is gone: not done.
+        let gone = Setting::Saved("abc123\tfan9\tfixed 40".to_string());
+        assert!(app.set(&gone, None).unwrap_err().contains("fan9"));
+    }
+
+    #[test]
+    fn a_replaced_token_is_used_at_once() {
+        let dir = TempDir::new();
+        let path = dir.path().join("coolercontrol-token");
+        save_token(&path, "old-token").unwrap();
+        let fake = fake(r#"{"settings": []}"#);
+        let mut app = CoolerControl::new(URL.to_string(), "old-token".to_string(), fake.clone())
+            .with_token_file(path.clone());
+        app.read().unwrap();
+        save_token(&path, "new-token").unwrap();
+        app.read().unwrap();
+        let last = configs(&fake).pop().unwrap();
+        assert!(last.contains("Bearer new-token"), "{last}");
+    }
+
+    /// A /proc/net with `listeners` (port, uid) in tcp6.
+    fn net(dir: &Path, listeners: &[(u16, u32)]) {
+        let header = "  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n";
+        let mut tcp6 = header.to_string();
+        for (index, (port, uid)) in listeners.iter().enumerate() {
+            tcp6.push_str(&format!(
+                "   {index}: 00000000000000000000000000000000:{port:04X} 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000  {uid}        0 1234 1 0000000000000000 100 0 0 10 0\n"
+            ));
+        }
+        // An established connection from port 11987 is not a listener.
+        let tcp = format!(
+            "{header}   0: 0100007F:2EB3 0100007F:9C40 01 00000000:00000000 00:00000000 00000000  1000        0 99 1 0000000000000000 20 4 30 10 -1\n"
+        );
+        fs::write(dir.join("tcp"), tcp).unwrap();
+        fs::write(dir.join("tcp6"), tcp6).unwrap();
+    }
+
+    #[test]
+    fn the_token_goes_only_to_a_port_root_listens_on() {
+        assert_eq!(port_of("http://localhost:11987"), Some(11987));
+        assert_eq!(port_of("http://example.com:11987"), None);
+        let dir = TempDir::new();
+        let checked = |answers: &Arc<FakeCommands>| {
+            CoolerControl::new(URL.to_string(), "s3cret".to_string(), answers.clone())
+                .with_listener_check(dir.path().to_path_buf())
+        };
+        // CoolerControl's service (root) listens: fine.
+        net(dir.path(), &[(22, 0), (11987, 0)]);
+        let answers = fake(r#"{"settings": []}"#);
+        checked(&answers).read().unwrap();
+        // Nothing listens: not running, and curl is not even started.
+        net(dir.path(), &[(22, 0)]);
+        let answers = fake(r#"{"settings": []}"#);
+        let problem = checked(&answers).read().unwrap_err();
+        assert!(problem.starts_with("CoolerControl's daemon is not running"), "{problem}");
+        assert!(answers.calls.lock().unwrap().is_empty());
+        // Another account listens there: the token is not sent.
+        net(dir.path(), &[(11987, 1001)]);
+        let answers = fake(r#"{"settings": []}"#);
+        let problem = checked(&answers).read().unwrap_err();
+        assert!(problem.contains("not sent"), "{problem}");
+        assert!(answers.calls.lock().unwrap().is_empty());
     }
 
     #[test]

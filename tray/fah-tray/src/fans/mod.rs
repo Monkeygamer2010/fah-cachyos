@@ -468,15 +468,17 @@ pub fn make(kind: AppKind, setup: &Setup) -> Option<Box<dyn FanApp>> {
             .nbfc_socket()
             .map(|path| Box::new(nbfc::Nbfc::new(path.to_path_buf())) as Box<dyn FanApp>),
         AppKind::CoolerControl => {
-            let token = setup
-                .coolercontrol_token_file
-                .as_deref()
-                .and_then(coolercontrol::read_token)?;
-            Some(Box::new(coolercontrol::CoolerControl::new(
-                setup.coolercontrol_url.clone(),
-                token,
-                setup.commands.clone(),
-            )))
+            let file = setup.coolercontrol_token_file.clone()?;
+            let token = coolercontrol::read_token(&file)?;
+            Some(Box::new(
+                coolercontrol::CoolerControl::new(
+                    setup.coolercontrol_url.clone(),
+                    token,
+                    setup.commands.clone(),
+                )
+                .with_token_file(file)
+                .with_listener_check(PathBuf::from("/proc/net")),
+            ))
         }
         AppKind::Asusctl => Some(Box::new(asusctl::Asusctl::new(setup.commands.clone()))),
         AppKind::Custom => {
