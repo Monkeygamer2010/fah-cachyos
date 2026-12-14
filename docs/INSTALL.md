@@ -977,9 +977,9 @@ asusctl fan-curve --get-enabled
 
 ASUS laptops have no single fan level, so the tray gives every fan a flat
 curve at the level it needs, on the active profile, and turns the curves
-on; for automatic it turns them off. Your own curves, also ones that are
-switched off, are saved first and put back afterwards, points and
-switches as they were.
+on; for automatic it turns them off. All curves are saved first, as
+they are (switched on or off, flat or not, with their own temperatures),
+and put back exactly afterwards.
 
 ### CoolerControl
 

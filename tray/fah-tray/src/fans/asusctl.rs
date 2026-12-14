@@ -16,12 +16,12 @@
 //! - sets automatic by turning the curves off (the firmware's own control),
 //! - puts back what was there by writing the old curves and switches again.
 //!
-//! Curves that are off read as a saved state, not as automatic: they may
-//! hold points of your own, which the flat curves overwrite, so they are
-//! put back with their points and switched off again.
-//!
-//! asusd stores levels as 0-255 and shows them as percent, so a level can
-//! read back one or two percent lower than it was set; `same` allows that.
+//! A reading is always every curve as it is, points and switches
+//! (`Setting::Saved`), never just a level: curves that are off may hold
+//! points of your own, and so may flat ones, and the flat curves the tray
+//! writes overwrite them. So they go back exactly. asusd stores levels as
+//! 0-255 and shows them as percent, so the tray's own curves read back a
+//! percent or two off; readings are only ever compared with readings.
 
 use std::sync::Arc;
 
@@ -40,8 +40,6 @@ struct Curve {
     enabled: bool,
     /// The curve's points: "30c:1%,49c:2%,...", as asusctl takes them.
     points: String,
-    /// Each point's level in percent.
-    levels: Vec<u8>,
 }
 
 impl Curve {
@@ -56,6 +54,7 @@ impl Curve {
         let (enabled, points) = rest.split_once(',')?;
         let enabled = enabled.trim() == "true";
         let points = points.trim().to_string();
+        // Eight points, each "<temperature>c:<level>%".
         let levels: Option<Vec<u8>> = points
             .split(',')
             .map(|point| {
@@ -63,12 +62,11 @@ impl Curve {
                 level.trim().trim_end_matches('%').parse().ok()
             })
             .collect();
-        let levels = levels.filter(|levels| levels.len() == 8)?;
+        levels.filter(|levels| levels.len() == 8)?;
         Some(Curve {
             fan,
             enabled,
             points,
-            levels,
         })
     }
 
@@ -80,15 +78,6 @@ impl Curve {
             self.enabled,
             self.points
         )
-    }
-
-    /// Its level if the curve is flat.
-    fn flat_level(&self) -> Option<u8> {
-        let first = *self.levels.first()?;
-        self.levels
-            .iter()
-            .all(|level| level.abs_diff(first) <= 1)
-            .then_some(first)
     }
 }
 
@@ -206,26 +195,17 @@ impl FanApp for Asusctl {
         if self.curves.is_empty() {
             return Err("asusctl found no fan curves on this laptop".to_string());
         }
-        let setting = match self
-            .curves
-            .iter()
-            .map(|curve| curve.enabled.then(|| curve.flat_level()).flatten())
-            .collect::<Option<Vec<u8>>>()
-        {
-            Some(levels) if levels.iter().all(|level| *level >= 99) => Setting::Max,
-            Some(levels) => Setting::Levels(levels),
-            // Curves of your own, or curves switched off (automatic, but
-            // with points that may be yours): kept as they are, points and
-            // switches, to put back.
-            None => {
-                let mut saved = format!("profile {}\n", self.profile);
-                for curve in &self.curves {
-                    saved.push_str(&curve.line());
-                    saved.push('\n');
-                }
-                Setting::Saved(saved)
-            }
-        };
+        // Always every curve as it is, points and switches: curves of your
+        // own, curves switched off (automatic, but with points that may be
+        // yours), even flat ones (whose temperatures are yours too). That is
+        // what goes back; the tray's own flat curves read back the same way,
+        // so two readings compare exactly.
+        let mut saved = format!("profile {}\n", self.profile);
+        for curve in &self.curves {
+            saved.push_str(&curve.line());
+            saved.push('\n');
+        }
+        let setting = Setting::Saved(saved);
         Ok(Reading {
             setting: Some(setting),
             hold_off: None,
@@ -259,16 +239,6 @@ impl FanApp for Asusctl {
             .iter()
             .map(|curve| format!("{} fan", curve.fan.to_uppercase()))
             .collect()
-    }
-
-    /// Levels go through 0-255 and back: allow two percent.
-    fn same(&self, a: &Setting, b: &Setting) -> bool {
-        match (a, b) {
-            (Setting::Levels(a), Setting::Levels(b)) => {
-                a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.abs_diff(*b) <= 2)
-            }
-            _ => a == b,
-        }
     }
 }
 
@@ -346,16 +316,23 @@ GPU: enabled: false, 30c:1%,49c:2%,59c:3%,69c:4%,79c:31%,89c:49%,99c:56%,109c:58
     }
 
     #[test]
-    fn flat_curves_read_back_as_levels_allowing_for_rounding() {
-        let fake = fake(
-            "CPU: enabled: true, 30c:59%,40c:59%,50c:59%,60c:59%,70c:59%,80c:59%,90c:59%,100c:59%\n\
-             GPU: enabled: true, 30c:69%,40c:69%,50c:69%,60c:69%,70c:69%,80c:69%,90c:69%,100c:69%\n",
+    fn flat_curves_of_your_own_go_back_with_their_own_temperatures() {
+        let own = "CPU: enabled: true, 20c:40%,35c:40%,45c:40%,55c:40%,65c:40%,75c:40%,85c:40%,95c:40%\n\
+                   GPU: enabled: true, 20c:45%,35c:45%,45c:45%,55c:45%,65c:45%,75c:45%,85c:45%,95c:45%\n";
+        let fake = fake(own);
+        let mut asusctl = Asusctl::new(fake.clone());
+        let Some(Setting::Saved(saved)) = asusctl.read().unwrap().setting else {
+            panic!("expected saved curves");
+        };
+        asusctl.set(&Setting::Levels(vec![80, 80]), None).unwrap();
+        asusctl.set(&Setting::Saved(saved), None).unwrap();
+        assert!(
+            fake.lines().contains(
+                &"asusctl fan-curve --mod-profile balanced --fan cpu --data \
+              20c:40%,35c:40%,45c:40%,55c:40%,65c:40%,75c:40%,85c:40%,95c:40%"
+                    .to_string()
+            )
         );
-        let mut asusctl = Asusctl::new(fake);
-        let setting = asusctl.read().unwrap().setting.unwrap();
-        assert_eq!(setting, Setting::Levels(vec![59, 69]));
-        assert!(asusctl.same(&setting, &Setting::Levels(vec![60, 70])));
-        assert!(!asusctl.same(&setting, &Setting::Levels(vec![65, 70])));
     }
 
     #[test]

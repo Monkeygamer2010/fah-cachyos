@@ -386,34 +386,23 @@ impl FanApp for CoolerControl {
             };
             states.push(state);
         }
-        let levels: Option<Vec<u8>> = states
-            .iter()
-            .map(|state| {
-                state
-                    .strip_prefix("fixed ")
-                    .and_then(|level| level.parse().ok())
-            })
-            .collect();
+        // Automatic, or else every channel saved with its device and
+        // channel (fixed levels too, and a fixed 0, which is not
+        // automatic), so each state goes back to its own fan even when
+        // channels come and go; never levels by position.
         let setting = if states.iter().all(|state| state == "auto") {
             Setting::Auto
         } else {
-            match levels {
-                Some(levels) if levels.iter().all(|level| *level == 100) => Setting::Max,
-                // A fixed 0 is not automatic (which Levels' 0 means).
-                Some(levels) if !levels.contains(&0) => Setting::Levels(levels),
-                // Profiles, or a fixed 0: saved exactly, each with its
-                // device and channel, so it goes back to the same fan.
-                _ => Setting::Saved(
-                    self.channels
-                        .iter()
-                        .zip(&states)
-                        .map(|(channel, state)| {
-                            format!("{}\t{}\t{state}", channel.device, channel.name)
-                        })
-                        .collect::<Vec<_>>()
-                        .join("\n"),
-                ),
-            }
+            Setting::Saved(
+                self.channels
+                    .iter()
+                    .zip(&states)
+                    .map(|(channel, state)| {
+                        format!("{}\t{}\t{state}", channel.device, channel.name)
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            )
         };
         Ok(Reading {
             setting: Some(setting),
@@ -608,6 +597,29 @@ mod tests {
         // A channel that is gone: not done.
         let gone = Setting::Saved("abc123\tfan9\tfixed 40".to_string());
         assert!(app.set(&gone, None).unwrap_err().contains("fan9"));
+    }
+
+    #[test]
+    fn fixed_speeds_go_back_to_their_own_channel_when_another_is_gone() {
+        let fake = fake(
+            r#"{"settings": [{"channel_name": "fan1", "speed_fixed": 100}, {"channel_name": "fan2", "speed_fixed": 40}]}"#,
+        );
+        let mut app = app(&fake);
+        let saved = app.read().unwrap().setting.unwrap();
+        assert_eq!(
+            saved,
+            Setting::Saved("abc123\tfan1\tfixed 100\nabc123\tfan2\tfixed 40".to_string())
+        );
+        // fan1 is gone: fan2 gets its own 40, and the put-back is not done.
+        app.channels.retain(|channel| channel.name != "fan1");
+        let problem = app.set(&saved, None).unwrap_err();
+        assert!(problem.contains("fan1"), "{problem}");
+        let puts: Vec<String> = configs(&fake)
+            .into_iter()
+            .filter(|config| config.contains("PUT"))
+            .collect();
+        assert_eq!(puts.len(), 1);
+        assert!(puts[0].contains("/fan2/manual") && puts[0].contains(r#"{\"speed_fixed\":40}"#));
     }
 
     #[test]
