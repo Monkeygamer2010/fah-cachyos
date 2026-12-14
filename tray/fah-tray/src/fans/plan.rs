@@ -517,12 +517,14 @@ pub fn decide(
         // first.
         // Nor one for somewhere else than the app shows now (another
         // profile): ending it would raise this one on the other's saved
-        // state, with this one's own never saved; it goes first.
+        // state, with this one's own never saved; it goes first. And only
+        // on a reading of this check, which says where the app is now.
         let wanted_again = want.is_some()
             && !situation.on_battery
             && held_off.is_none()
             && restore.only_if.is_some()
-            && !situation.put_back_elsewhere;
+            && !situation.put_back_elsewhere
+            && read.is_some();
         if wanted_again && !memory.hands_off {
             // Up again before it was done: what it would have put back is
             // what to put back later. (While the tray still holds them, a

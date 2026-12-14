@@ -1803,6 +1803,9 @@ mod tests {
         profile: Option<String>,
         /// Right after the next set that works, this profile is active.
         switch_after_set: Option<String>,
+        /// The profile the last reading that worked showed (asusctl knows
+        /// only that one).
+        seen_profile: Option<String>,
         /// fan-state.json, looked at whenever something is set.
         memory_file: Option<std::path::PathBuf>,
         /// What fan-state.json held at each set.
@@ -1833,6 +1836,7 @@ mod tests {
                 scoped_auto: false,
                 profile: None,
                 switch_after_set: None,
+                seen_profile: None,
                 memory_file: None,
                 disk: Vec::new(),
                 sets: Vec::new(),
@@ -1874,6 +1878,7 @@ mod tests {
                 Some(profile) => Setting::Saved(format!("{profile}: {setting:?}")),
                 None => setting,
             };
+            state.seen_profile = state.profile.clone();
             Ok(Reading {
                 setting: (!state.hides_setting).then_some(setting),
                 hold_off: state.hold_off.clone(),
@@ -1958,7 +1963,7 @@ mod tests {
         }
         fn covers(&self, held: &Setting) -> bool {
             let state = self.state.lock().unwrap();
-            let on_profile = match (&state.profile, held) {
+            let on_profile = match (&state.seen_profile, held) {
                 (Some(profile), Setting::Saved(held)) => held.starts_with(&format!("{profile}: ")),
                 _ => true,
             };
@@ -3103,6 +3108,40 @@ mod tests {
         assert!(rig.worker.memory.held.is_none());
         // Balanced goes back; then Performance goes up, with its own state
         // saved to go back.
+        rig.state.lock().unwrap().fail_setting = None;
+        rig.run_for(300);
+        assert!(rig.sets().contains(&balanced_back), "{:?}", rig.sets());
+        let held = rig.worker.memory.held.as_ref().expect("up again");
+        let before = held.before.as_ref().expect("saved");
+        assert!(
+            matches!(before, Setting::Saved(text) if text.starts_with("performance: ")),
+            "{before:?}"
+        );
+    }
+
+    #[test]
+    fn a_waiting_put_back_stays_while_the_profile_cannot_be_read() {
+        let mut rig = Rig::new(Some(Goal::Max));
+        rig.state.lock().unwrap().profile = Some("balanced".to_string());
+        rig.run_for(30);
+        rig.doing(Doing::Folding);
+        rig.run_for(2);
+        let balanced_back = Setting::Saved("balanced: Auto".to_string());
+        rig.state.lock().unwrap().fail_setting = Some(balanced_back.clone());
+        rig.doing(Doing::Paused);
+        rig.run_for(300);
+        assert!(rig.worker.memory.restore.is_some());
+        // You switch to Performance; folding starts again while the app
+        // cannot be read for a moment (the last profile it showed is
+        // Balanced).
+        {
+            let mut state = rig.state.lock().unwrap();
+            state.profile = Some("performance".to_string());
+            state.fail_reads = 3;
+        }
+        rig.doing(Doing::Folding);
+        rig.run_for(60);
+        assert!(rig.worker.memory.restore.is_some());
         rig.state.lock().unwrap().fail_setting = None;
         rig.run_for(300);
         assert!(rig.sets().contains(&balanced_back), "{:?}", rig.sets());
