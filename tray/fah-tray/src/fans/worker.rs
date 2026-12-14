@@ -240,6 +240,12 @@ impl After {
 fn before_put_back(app: &mut dyn FanApp, restore: &plan::Restore) -> Option<PutBack> {
     match app.read() {
         Err(problem) => Some(PutBack::Failed(problem, After::Untouched)),
+        // The app holds the fans quiet (Quiet profile): nothing is written
+        // then; tried again later.
+        Ok(Reading {
+            hold_off: Some(why),
+            ..
+        }) => Some(PutBack::Failed(format!("not now: {why}"), After::Untouched)),
         Ok(reading) => {
             // An app that cannot say what it is set to: just put back.
             let setting = reading.setting?;
@@ -2922,6 +2928,20 @@ mod tests {
         rig.state.lock().unwrap().profile = Some("balanced".to_string());
         rig.run_for(60);
         assert_eq!(rig.setting(), Setting::Levels(vec![70, 70]));
+    }
+
+    #[test]
+    fn nothing_is_put_back_at_quit_while_the_app_holds_the_fans_quiet() {
+        let mut rig = Rig::new(Some(Goal::Max));
+        rig.run_for(30);
+        rig.doing(Doing::Folding);
+        rig.run_for(2);
+        assert_eq!(rig.setting(), Setting::Max);
+        // Quiet just before the tray quits: no write; kept for later.
+        rig.state.lock().unwrap().hold_off = Some("DAMX is in its Quiet profile".to_string());
+        rig.worker.quit(rig.now);
+        assert_eq!(rig.sets(), vec![Setting::Max]);
+        assert!(plan::load(&memory_file(&rig)).restore.is_some());
     }
 
     #[test]

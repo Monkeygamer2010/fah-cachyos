@@ -474,6 +474,15 @@ pub fn decide(
                     .map(|why| format!(", {why}"))
                     .unwrap_or_default()
             ));
+            // A put-back without a condition that waits (measuring's) would
+            // put back the tray's own level, which nothing wants now: it
+            // puts back what was there before the tray, once it can.
+            if unsure && let Some(restore) = memory.restore.as_mut() {
+                restore.to = match situation.after {
+                    AfterFolding::Auto => Setting::Auto,
+                    AfterFolding::Back => held.before.clone().unwrap_or(Setting::Auto),
+                };
+            }
             memory.held = None;
             memory.last = None;
             memory.hands_off = true;
@@ -532,7 +541,9 @@ pub fn decide(
                     .log
                     .push("you changed the fans meanwhile: not putting them back".to_string());
                 memory.restore = None;
-            } else {
+            } else if held_off.is_none() {
+                // (Not while the app holds them quiet: nothing is written
+                // then; it waits.)
                 outcome.actions.push(Action::Restore);
             }
         }
@@ -1472,6 +1483,32 @@ mod tests {
         let held = laptop.memory.held.as_ref().unwrap();
         assert_eq!(held.goal, Goal::Percent(70));
         assert_eq!(held.before, Some(Setting::Levels(vec![30, 30])));
+    }
+
+    #[test]
+    fn quiet_during_a_measuring_put_back_writes_nothing_and_later_puts_back_yours() {
+        // The tray holds Max (30% before); measuring left a test level and
+        // its put-back to Max keeps failing; then you choose Quiet.
+        let mut laptop = Laptop::new();
+        laptop.situation.general = Some(MAX);
+        laptop.setting = Setting::Levels(vec![30, 30]);
+        laptop.fold();
+        laptop.check_after(2);
+        laptop.setting = Setting::Levels(vec![10, 10]);
+        laptop.memory.restore = Some(Restore::new(AppKind::Damx, Setting::Max, None, T));
+        laptop.failing_restores = 3;
+        laptop.run_for(60);
+        laptop.hold_off = Some("DAMX is in its Quiet profile".to_string());
+        let sets = laptop.sets.len();
+        laptop.run_for(600);
+        // Nothing written while Quiet, and the tray lets go.
+        assert_eq!(laptop.sets.len(), sets, "{:?}", &laptop.sets[sets..]);
+        assert!(laptop.memory.held.is_none() && laptop.memory.hands_off);
+        // Out of Quiet: what you had before the tray goes back, not Max.
+        laptop.hold_off = None;
+        laptop.run_for(600);
+        assert_eq!(laptop.setting, Setting::Levels(vec![30, 30]));
+        assert!(laptop.memory.restore.is_none());
     }
 
     #[test]
