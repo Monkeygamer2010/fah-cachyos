@@ -221,41 +221,41 @@ impl After {
         }
     }
 
-    /// Notes it in the put-back that failed: a half-done write is not your
-    /// change, so the next try's condition follows what the fans show, or
-    /// is dropped while that is unknown (the next try then writes whatever
-    /// the fans show).
-    fn note(self, pending: &mut plan::Restore) {
-        if pending.only_if.is_none() {
-            return;
-        }
+    /// The next try's condition, from the one the put-back had before:
+    /// a half-done write is not your change, so the condition follows what
+    /// the fans show, or is dropped while that is unknown (the next try
+    /// then writes whatever the fans show).
+    fn guard(self, before: Option<Setting>) -> Option<Setting> {
         match self {
-            After::Untouched => {}
-            After::Shows(setting) => pending.only_if = Some(setting),
-            After::Unknown => pending.only_if = None,
+            After::Untouched => before,
+            After::Shows(setting) => before.map(|_| setting),
+            After::Unknown => None,
         }
     }
 }
 
-/// Puts the fans back with `app`: reads first (a change you made since the
-/// last check wins, and fans that are already back need nothing), then
-/// sets `restore.to`.
-fn put_back_with(app: &mut dyn FanApp, restore: &plan::Restore) -> PutBack {
+/// Reads before putting the fans back with `app`: `Some` when that settles
+/// it (they are back already, you changed them since, or the app cannot be
+/// read: no writing blind), `None` when they must be set.
+fn before_put_back(app: &mut dyn FanApp, restore: &plan::Restore) -> Option<PutBack> {
     match app.read() {
-        Err(problem) => return PutBack::Failed(problem, After::Untouched),
+        Err(problem) => Some(PutBack::Failed(problem, After::Untouched)),
         Ok(reading) => {
-            if let Some(setting) = &reading.setting {
-                if app.same(setting, &restore.to) {
-                    return PutBack::Done;
-                }
-                if let Some(only_if) = &restore.only_if
-                    && !app.same(setting, only_if)
-                {
-                    return PutBack::Yours;
-                }
+            // An app that cannot say what it is set to: just put back.
+            let setting = reading.setting?;
+            if app.same(&setting, &restore.to) {
+                return Some(PutBack::Done);
+            }
+            match &restore.only_if {
+                Some(only_if) if !app.same(&setting, only_if) => Some(PutBack::Yours),
+                _ => None,
             }
         }
     }
+}
+
+/// Sets the fans back with `app`.
+fn write_put_back(app: &mut dyn FanApp, restore: &plan::Restore) -> PutBack {
     match app.set(&restore.to, None) {
         Ok(()) => PutBack::Done,
         Err(problem) => PutBack::Failed(problem, After::of(app)),
@@ -406,21 +406,37 @@ impl Worker {
     }
 
     /// A hold or a put-back of another fan app than `kind` (you switched
-    /// apps, or auto-detect found another) is moved to `memory.others`, to
-    /// be done by its own app, never by this one.
+    /// apps, or auto-detect found another), or of other custom commands
+    /// than the ones in use (you changed them), is moved to
+    /// `memory.others`, to be done by its own app or commands, never by
+    /// these.
     fn adopt_others(&mut self, kind: AppKind, now: i64, log: &mut Vec<String>) {
-        if let Some(held) = self.memory.held.take_if(|held| held.app != kind) {
+        let current = self.places.setup.custom.clone();
+        let foreign = |app: AppKind, custom: &Option<CustomCommands>| {
+            app != kind
+                || (app == AppKind::Custom && custom.as_ref().is_some_and(|old| *old != current))
+        };
+        if let Some(held) = self
+            .memory
+            .held
+            .take_if(|held| foreign(held.app, &held.custom))
+        {
             log.push(format!(
                 "the fans were turned up with {}: putting them back with it",
                 held.app.name()
             ));
             let to = plan::back_to(self.settings.after, held.before.as_ref());
-            self.memory
-                .others
-                .push(plan::Restore::new(held.app, to, Some(held.set), now));
+            let only_if = (!held.pending).then_some(held.set);
+            let mut restore = plan::Restore::new(held.app, to, only_if, now);
+            restore.custom = held.custom;
+            self.memory.others.push(restore);
             self.correction = None;
         }
-        if let Some(restore) = self.memory.restore.take_if(|restore| restore.app != kind) {
+        if let Some(restore) = self
+            .memory
+            .restore
+            .take_if(|restore| foreign(restore.app, &restore.custom))
+        {
             self.memory.others.push(restore);
         }
         if self
@@ -433,44 +449,93 @@ impl Worker {
         }
     }
 
-    /// Tries the put-backs of other fan apps that are due, each with its
-    /// own app.
+    /// The fan app whose holds and put-backs are this worker's own: the one
+    /// in use, or, while it cannot be opened, the one chosen in Settings
+    /// (with auto-detect, unknown until one answers).
+    fn own_kind(&self) -> Option<AppKind> {
+        match self.app.as_ref() {
+            Some(app) => Some(app.kind()),
+            None => (self.settings.app != AppKind::Auto).then_some(self.settings.app),
+        }
+    }
+
+    /// Notes before writing a put-back (`which`: `None` for
+    /// `memory.restore`, else that one of `memory.others`) that it is being
+    /// written: no condition any more, saved. If the tray stops halfway, the
+    /// next try finishes it instead of taking the half-set fans for yours.
+    fn writing_put_back(&mut self, which: Option<usize>) {
+        let slot = match which {
+            None => self.memory.restore.as_mut(),
+            Some(index) => self.memory.others.get_mut(index),
+        };
+        if let Some(restore) = slot {
+            restore.only_if = None;
+        }
+        self.save();
+    }
+
+    /// Tries the put-backs of other fan apps (or other custom commands)
+    /// that are due, each with its own app.
     fn retry_others(&mut self, now: i64, log: &mut Vec<String>, notice: &mut Option<Notice>) {
-        let mut others = std::mem::take(&mut self.memory.others);
-        others.retain_mut(|pending| {
+        let mut index = 0;
+        while index < self.memory.others.len() {
+            let pending = self.memory.others[index].clone();
             if now < pending.next_try {
-                return true;
+                index += 1;
+                continue;
             }
             let name = pending.app.name();
-            let result = match (self.open)(pending.app, &self.places.setup) {
+            let mut setup = self.places.setup.clone();
+            if let Some(custom) = &pending.custom {
+                setup.custom = custom.clone();
+            }
+            let result = match (self.open)(pending.app, &setup) {
                 (None, _) => PutBack::Failed(format!("{name} is not available"), After::Untouched),
-                (Some(mut app), _) => put_back_with(&mut *app, pending),
+                (Some(mut app), _) => match before_put_back(&mut *app, &pending) {
+                    Some(result) => result,
+                    None => {
+                        self.writing_put_back(Some(index));
+                        write_put_back(&mut *app, &pending)
+                    }
+                },
             };
             match result {
                 PutBack::Done => {
                     log.push(format!("fans put back with {name} ({:?})", pending.to));
-                    false
+                    self.memory.others.remove(index);
                 }
                 PutBack::Yours => {
                     log.push(format!(
                         "you changed the fans in {name} meanwhile: not putting them back"
                     ));
-                    false
+                    self.memory.others.remove(index);
                 }
                 PutBack::Failed(problem, after) => {
                     log.push(format!(
                         "putting the fans back with {name} failed: {problem}"
                     ));
-                    after.note(pending);
-                    let (_, told) = plan::tried(pending, Err(problem), now, name);
+                    let entry = &mut self.memory.others[index];
+                    entry.only_if = after.guard(pending.only_if.clone());
+                    let (_, told) = plan::tried(entry, Err(problem), now, name);
                     if told.is_some() {
                         *notice = told;
                     }
-                    true
+                    index += 1;
                 }
             }
-        });
-        self.memory.others = others;
+        }
+    }
+
+    /// A put-back for custom commands remembers which commands: the ones in
+    /// use when it was made.
+    fn stamp_custom(&mut self) {
+        let current = &self.places.setup.custom;
+        if let Some(restore) = self.memory.restore.as_mut()
+            && restore.app == AppKind::Custom
+            && restore.custom.is_none()
+        {
+            restore.custom = Some(current.clone());
+        }
     }
 
     /// One check. Returns a report when something to show changed.
@@ -482,7 +547,12 @@ impl Worker {
             return None;
         }
         self.ensure_app(now, &mut log);
-        if let Some(kind) = self.app.as_ref().map(|app| app.kind()) {
+        // A table measured with other sensors than the ones found now (they
+        // were not there yet when the app was found): look for them again.
+        if self.table.is_some() && !self.table_fits() {
+            self.sensors = rpm::find_sensors(&self.places.hwmon);
+        }
+        if let Some(kind) = self.own_kind() {
             self.adopt_others(kind, now, &mut log);
         }
         self.retry_others(now, &mut log, &mut notice);
@@ -579,6 +649,7 @@ impl Worker {
             )
         };
         log.extend(outcome.log);
+        self.stamp_custom();
         // Held off (Quiet): remember why, so the app is not read every check.
         match &reading {
             Some(Ok(Reading {
@@ -620,7 +691,9 @@ impl Worker {
             Goal::Percent(percent) => (Setting::Levels(vec![percent.min(top); fans]), None),
             Goal::Rpm(rpm) if app.takes_rpm() => (Setting::Levels(vec![top; fans]), Some(rpm)),
             Goal::Rpm(rpm) => {
-                let table = self.table.as_ref()?;
+                // Only a table measured with the sensors found now: one
+                // from other sensors says nothing about these fans.
+                let table = self.table.as_ref().filter(|_| self.table_fits())?;
                 let levels = table.levels_for(rpm);
                 let levels = if levels.len() == fans {
                     levels
@@ -687,6 +760,15 @@ impl Worker {
                 } else {
                     plan::set_again(&mut self.memory, goal, setting.clone());
                 }
+                // Not confirmed until the app shows it (`pending`), and with
+                // the commands it was set with.
+                let custom = (kind == AppKind::Custom).then(|| self.places.setup.custom.clone());
+                if let Some(held) = self.memory.held.as_mut() {
+                    held.pending = true;
+                    if raise {
+                        held.custom = custom;
+                    }
+                }
                 if let Err(problem) = self.save_now() {
                     log.push(format!("fans not turned up: {problem}"));
                     self.memory = snapshot;
@@ -719,7 +801,10 @@ impl Worker {
                         // instead of taking what it reads as yours.
                         Some(held) => match now_shows {
                             Some(now_shows) => held.set = now_shows,
-                            None => self.memory.reconcile_due = true,
+                            None => {
+                                held.pending = true;
+                                self.memory.reconcile_due = true;
+                            }
                         },
                         // A raise half done (or unknown): put back what was
                         // there before, whatever the fans show now.
@@ -746,6 +831,11 @@ impl Worker {
                 };
                 let target = self.target_for(held.goal);
                 let (setting, rpm) = target.unwrap_or((held.set.clone(), None));
+                // Not confirmed until the app shows it.
+                if let Some(held) = self.memory.held.as_mut() {
+                    held.pending = true;
+                }
+                self.save();
                 let Some(app) = self.app.as_mut() else { return };
                 match app.set(&setting, rpm) {
                     Ok(()) => {
@@ -760,10 +850,12 @@ impl Worker {
                         ));
                         // Whatever it shows now is not your change; and try
                         // again after a moment.
-                        if let (Some(now_shows), Some(held)) =
-                            (shows(&mut **app), self.memory.held.as_mut())
-                        {
-                            held.set = now_shows;
+                        let now_shows = shows(&mut **app);
+                        if let Some(held) = self.memory.held.as_mut() {
+                            held.pending = now_shows.is_none();
+                            if let Some(now_shows) = now_shows {
+                                held.set = now_shows;
+                            }
                         }
                         self.memory.reconcile_due = true;
                         self.memory.settle_until = Some(now + plan::RETRY_SOON);
@@ -774,25 +866,34 @@ impl Worker {
                 let Some(restore) = self.memory.restore.clone() else {
                     return;
                 };
-                let Some(app) = self.app.as_mut() else { return };
                 // Read first (decide did, with this check's reading); a
                 // reading that failed means trying again later, not writing
                 // blind.
-                let result = match reading {
-                    Some(Ok(read))
-                        if read
-                            .setting
-                            .as_ref()
-                            .is_some_and(|setting| app.same(setting, &restore.to)) =>
-                    {
-                        PutBack::Done
+                let checked = {
+                    let Some(app) = self.app.as_mut() else { return };
+                    match reading {
+                        Some(Ok(read))
+                            if read
+                                .setting
+                                .as_ref()
+                                .is_some_and(|setting| app.same(setting, &restore.to)) =>
+                        {
+                            Some(PutBack::Done)
+                        }
+                        Some(Ok(_)) => None,
+                        Some(Err(problem)) => {
+                            Some(PutBack::Failed(problem.clone(), After::Untouched))
+                        }
+                        None => before_put_back(&mut **app, &restore),
                     }
-                    Some(Ok(_)) => match app.set(&restore.to, None) {
-                        Ok(()) => PutBack::Done,
-                        Err(problem) => PutBack::Failed(problem, After::of(&mut **app)),
-                    },
-                    Some(Err(problem)) => PutBack::Failed(problem.clone(), After::Untouched),
-                    None => put_back_with(&mut **app, &restore),
+                };
+                let result = match checked {
+                    Some(result) => result,
+                    None => {
+                        self.writing_put_back(None);
+                        let Some(app) = self.app.as_mut() else { return };
+                        write_put_back(&mut **app, &restore)
+                    }
                 };
                 self.correction = None;
                 let result = match result {
@@ -809,7 +910,7 @@ impl Worker {
                     PutBack::Failed(problem, after) => {
                         log.push(format!("putting the fans back failed: {problem}"));
                         if let Some(pending) = self.memory.restore.as_mut() {
-                            after.note(pending);
+                            pending.only_if = after.guard(restore.only_if.clone());
                         }
                         Err(problem)
                     }
@@ -820,6 +921,17 @@ impl Worker {
         }
     }
 
+    /// True if the measured table was measured with the sensors found now
+    /// (by device name and file, so hwmonN numbers do not matter).
+    fn table_fits(&self) -> bool {
+        self.table.as_ref().is_some_and(|table| {
+            table.fans.len() == self.sensors.len()
+                && table.fans.iter().zip(&self.sensors).all(|(fan, sensor)| {
+                    fan.sensor.device == sensor.device && fan.sensor.file == sensor.file
+                })
+        })
+    }
+
     /// Starts steering towards a target in RPM (when the sensors found now
     /// are the ones the table was measured with, one per fan of the app).
     fn start_correction(&mut self, goal: Goal, setting: &Setting) {
@@ -828,13 +940,9 @@ impl Worker {
         else {
             return;
         };
-        let same_sensors = table.fans.len() == self.sensors.len()
-            && table.fans.iter().zip(&self.sensors).all(|(fan, sensor)| {
-                fan.sensor.device == sensor.device && fan.sensor.file == sensor.file
-            });
         if self.app.as_ref().is_some_and(|app| app.takes_rpm())
             || levels.len() != self.sensors.len()
-            || !same_sensors
+            || !self.table_fits()
         {
             return;
         }
@@ -857,13 +965,19 @@ impl Worker {
             return;
         };
         let speeds = rpm::read_rpm(&self.places.hwmon, &self.sensors);
+        let target = *rpm;
         match correction.observe(table, &speeds) {
             Steer::Wait => {}
             Steer::Set(levels) => {
-                let goal = Goal::Rpm(*rpm);
+                let goal = Goal::Rpm(target);
                 let setting = Setting::Levels(levels);
+                // Not confirmed until the app shows it.
+                if let Some(held) = self.memory.held.as_mut() {
+                    held.pending = true;
+                }
+                self.save();
                 let Some(app) = self.app.as_mut() else { return };
-                match app.set(&setting, Some(*rpm)) {
+                match app.set(&setting, Some(target)) {
                     Ok(()) => {
                         log.push(format!(
                             "speeds {speeds:?}: nudging the fans to {setting:?}"
@@ -875,10 +989,12 @@ impl Worker {
                         log.push(format!("could not nudge the fans: {problem}"));
                         // Whatever it shows now is the tray's, not yours; if
                         // that is unknown, set the goal again next check.
-                        match (shows(&mut **app), self.memory.held.as_mut()) {
-                            (Some(now_shows), Some(held)) => held.set = now_shows,
-                            (None, Some(_)) => self.memory.reconcile_due = true,
-                            _ => {}
+                        let now_shows = shows(&mut **app);
+                        if let Some(held) = self.memory.held.as_mut() {
+                            held.pending = now_shows.is_none();
+                            if let Some(now_shows) = now_shows {
+                                held.set = now_shows;
+                            }
                         }
                         self.correction = None;
                     }
@@ -1050,16 +1166,20 @@ impl Worker {
             let to = plan::back_to(self.settings.after, held.before.as_ref());
             let only_if = match &self.memory.restore {
                 Some(pending) if pending.only_if.is_none() => None,
+                _ if held.pending => None,
                 _ => Some(held.set.clone()),
             };
-            self.memory.restore = Some(plan::Restore::new(held.app, to, only_if, now));
+            let mut restore = plan::Restore::new(held.app, to, only_if, now);
+            restore.custom = held.custom;
+            self.memory.restore = Some(restore);
         }
+        self.stamp_custom();
         self.correction = None;
         // On disk before trying: if the tray is gone before it is done, the
         // next start (or the runner) finishes it.
         self.save();
         self.ensure_app(now, log);
-        if let Some(kind) = self.app.as_ref().map(|app| app.kind()) {
+        if let Some(kind) = self.own_kind() {
             self.adopt_others(kind, now, log);
         }
         for attempt in 0..plan::RETRIES_SOON {
@@ -1073,7 +1193,15 @@ impl Worker {
             else {
                 break;
             };
-            match put_back_with(&mut **app, &restore) {
+            let result = match before_put_back(&mut **app, &restore) {
+                Some(result) => result,
+                None => {
+                    self.writing_put_back(None);
+                    let Some(app) = self.app.as_mut() else { break };
+                    write_put_back(&mut **app, &restore)
+                }
+            };
+            match result {
                 PutBack::Done => {
                     log.push(format!("fans put back ({:?})", restore.to));
                     self.memory.restore = None;
@@ -1087,7 +1215,7 @@ impl Worker {
                         "putting the fans back failed: {problem}; kept for later"
                     ));
                     if let Some(pending) = self.memory.restore.as_mut() {
-                        after.note(pending);
+                        pending.only_if = after.guard(restore.only_if.clone());
                     }
                 }
             }
@@ -1144,6 +1272,11 @@ impl Worker {
             )
         } else if self.app.is_none() {
             Some(self.no_app_words())
+        } else if self.app.as_ref().is_some_and(|app| app.takes_rpm()) {
+            Some(
+                "your custom command takes a speed in RPM itself, so there is nothing to measure"
+                    .to_string(),
+            )
         } else if self.sensors.is_empty() {
             Some("no fan speed sensors were found on this computer".to_string())
         } else if power::fans_on_battery(&self.places.power) {
@@ -1428,8 +1561,8 @@ mod tests {
         fail_reads: u32,
         /// fan-state.json, looked at whenever something is set.
         memory_file: Option<std::path::PathBuf>,
-        /// Whether fan-state.json held the tray's hold at each set.
-        held_on_disk: Vec<bool>,
+        /// What fan-state.json held at each set.
+        disk: Vec<Memory>,
         sets: Vec<Setting>,
         rpm_given: Vec<Option<u32>>,
         down: bool,
@@ -1448,7 +1581,7 @@ mod tests {
                 blind_after_half: false,
                 fail_reads: 0,
                 memory_file: None,
-                held_on_disk: Vec::new(),
+                disk: Vec::new(),
                 sets: Vec::new(),
                 rpm_given: Vec::new(),
                 down: false,
@@ -1491,8 +1624,8 @@ mod tests {
                 return Err("DAMX's daemon is not running".to_string());
             }
             if let Some(path) = state.memory_file.clone() {
-                let held = plan::load(&path).held.is_some();
-                state.held_on_disk.push(held);
+                let memory = plan::load(&path);
+                state.disk.push(memory);
             }
             if state.fail_sets > 0 || state.fail_setting.as_ref() == Some(setting) {
                 state.fail_sets = state.fail_sets.saturating_sub(1);
@@ -2131,7 +2264,13 @@ mod tests {
         rig.run_for(30);
         rig.doing(Doing::Folding);
         rig.run_for(2);
-        assert_eq!(rig.state.lock().unwrap().held_on_disk, vec![true]);
+        let disk = rig.state.lock().unwrap().disk.clone();
+        assert_eq!(disk.len(), 1);
+        // Saved before the write, and not confirmed yet.
+        let held = disk[0].held.clone().expect("the hold was on disk");
+        assert!(held.pending);
+        // Confirmed once the app showed it.
+        assert!(!plan::load(&memory_file(&rig)).held.unwrap().pending);
     }
 
     #[test]
@@ -2144,8 +2283,11 @@ mod tests {
         rig.run_for(30);
         rig.doing(Doing::Folding);
         rig.run_for(2);
-        // Still wanted up: tried again, and up.
-        rig.run_for(10);
+        // Put back first (the half-set fans are not yours, and not up).
+        rig.run_for(4);
+        assert_eq!(rig.setting(), Setting::Levels(vec![30, 30]));
+        // Still wanted up: tried again a little later, and up.
+        rig.run_for(40);
         assert_eq!(rig.setting(), Setting::Levels(vec![70, 70]));
         // And afterwards back to how they were before the failed try.
         rig.doing(Doing::Paused);
@@ -2188,6 +2330,165 @@ mod tests {
             "{:?}",
             rig.worker.line
         );
+    }
+
+    #[test]
+    fn a_put_back_is_saved_as_in_progress_before_it_writes() {
+        // If the tray stops halfway through a put-back, the next try must
+        // not take the half-set fans for yours.
+        let mut rig = Rig::new(Some(Goal::Max));
+        rig.run_for(30);
+        rig.doing(Doing::Folding);
+        rig.run_for(2);
+        rig.state.lock().unwrap().memory_file = Some(memory_file(&rig));
+        rig.doing(Doing::Paused);
+        rig.run_for(64);
+        assert_eq!(rig.setting(), Setting::Auto);
+        let disk = rig.state.lock().unwrap().disk.clone();
+        let restore = disk.last().unwrap().restore.clone().expect("on disk");
+        assert_eq!(restore.only_if, None, "in progress: no condition");
+    }
+
+    #[test]
+    fn a_raise_cut_short_by_a_crash_is_put_back() {
+        // NBFC had set the first fan when the tray stopped: the hold on disk
+        // is pending, the fans show a mix.
+        let mut rig = Rig::new(Some(Goal::Percent(70)));
+        let mut memory = Memory::default();
+        plan::raised(
+            &mut memory,
+            AppKind::Damx,
+            Goal::Percent(70),
+            Setting::Levels(vec![70, 70]),
+            Some(Setting::Levels(vec![30, 30])),
+            T,
+        );
+        memory.held.as_mut().unwrap().pending = true;
+        memory.folding_seen = Some(T);
+        plan::save(&memory, &memory_file(&rig)).unwrap();
+        rig.state.lock().unwrap().setting = Setting::Levels(vec![70, 30]);
+        // The next start, with folding stopped: put back, not "yours".
+        rig.worker = Rig::worker(&rig.dir, Some(Goal::Percent(70)));
+        rig.now = T + 3600;
+        rig.run_for(30);
+        assert_eq!(rig.setting(), Setting::Levels(vec![30, 30]));
+    }
+
+    #[test]
+    fn the_old_app_is_tried_again_even_when_the_new_one_is_missing() {
+        let mut rig = Rig::new(Some(Goal::Max));
+        OTHER.with(|other| *other.borrow_mut() = None);
+        rig.run_for(30);
+        rig.doing(Doing::Folding);
+        rig.run_for(2);
+        rig.state.lock().unwrap().fail_sets = 100;
+        // Switched to NBFC, which is not there.
+        let settings = FanSettings {
+            general: Some(Goal::Max),
+            app: AppKind::Nbfc,
+            ..FanSettings::default()
+        };
+        rig.worker.use_settings(settings, rig.now);
+        rig.doing(Doing::Paused);
+        rig.run_for(30);
+        // DAMX works again: it puts its own fans back.
+        rig.state.lock().unwrap().fail_sets = 0;
+        rig.run_for(240);
+        assert_eq!(rig.setting(), Setting::Auto);
+        assert!(plan::load(&memory_file(&rig)).others.is_empty());
+    }
+
+    #[test]
+    fn a_put_back_stays_with_the_custom_commands_that_raised_the_fans() {
+        // Real custom commands, run by a stand-in.
+        let dir = TempDir::new();
+        fake_hwmon(&dir.path().join("hwmon"), &[]);
+        crate::fans::power::tests::laptop(&dir.path().join("power"), true);
+        let fake = Arc::new(FakeCommands::default());
+        let old = CustomCommands {
+            up: "oldfans up {percent}".to_string(),
+            down: "oldfans down".to_string(),
+            read: String::new(),
+        };
+        let places = Places {
+            memory_file: Some(dir.path().join("state").join(plan::MEMORY_FILE)),
+            table_file: None,
+            hwmon: dir.path().join("hwmon"),
+            power: dir.path().join("power"),
+            setup: Setup {
+                damx_socket: dir.path().join("DAMX.sock"),
+                nbfc_sockets: Vec::new(),
+                coolercontrol_url: String::new(),
+                coolercontrol_token_file: None,
+                custom: old.clone(),
+                commands: fake.clone(),
+            },
+            second: Duration::ZERO,
+        };
+        let settings = |custom: &CustomCommands| FanSettings {
+            general: Some(Goal::Percent(70)),
+            app: AppKind::Custom,
+            custom: custom.clone(),
+            ..FanSettings::default()
+        };
+        let mut worker = Worker::new(places, settings(&old), crate::fans::open, Runs::Tray);
+        let now = std::cell::Cell::new(T);
+        let run = |worker: &mut Worker, doing: Doing, seconds: i64| {
+            worker.set_input(FanInput {
+                doing: Some(doing),
+                window: None,
+                active: true,
+            });
+            for _ in 0..seconds / CHECK_EVERY {
+                now.set(now.get() + CHECK_EVERY);
+                worker.check(now.get());
+            }
+        };
+        run(&mut worker, Doing::Paused, 30);
+        run(&mut worker, Doing::Folding, 2);
+        assert!(fake.lines().contains(&"sh -c oldfans up 70".to_string()));
+        // The old put-back command fails while you change the commands.
+        fake.fail("oldfans down", "busy");
+        let new = CustomCommands {
+            up: "newfans up {percent}".to_string(),
+            down: "newfans down".to_string(),
+            read: String::new(),
+        };
+        worker.use_settings(settings(&new), now.get());
+        run(&mut worker, Doing::Paused, 300);
+        // It works again: the old command puts the fans back.
+        fake.answer("oldfans down", "");
+        run(&mut worker, Doing::Paused, 240);
+        let lines = fake.lines();
+        assert!(
+            !lines.iter().any(|line| line.contains("newfans down")),
+            "{lines:?}"
+        );
+        assert!(lines.last().unwrap().contains("oldfans down"), "{lines:?}");
+        let saved = plan::load(&dir.path().join("state").join(plan::MEMORY_FILE));
+        assert!(
+            saved.others.is_empty() && saved.restore.is_none(),
+            "{saved:?}"
+        );
+    }
+
+    #[test]
+    fn a_table_from_other_sensors_is_not_used() {
+        let mut rig = Rig::new(Some(Goal::Rpm(3500)));
+        rig.measured();
+        // The table was measured with another device's sensors.
+        let path = rig.dir.path().join("state").join(rpm::TABLE_FILE);
+        let mut table = rpm::load_table(&path).unwrap();
+        for fan in &mut table.fans {
+            fan.sensor.device = "nct6775".to_string();
+        }
+        rpm::save_table(&table, &path).unwrap();
+        rig.worker = Rig::worker(&rig.dir, Some(Goal::Rpm(3500)));
+        rig.run_for(30);
+        rig.doing(Doing::Folding);
+        rig.run_for(10);
+        assert!(rig.sets().is_empty());
+        assert_eq!(rig.line(), FanLine::NotMeasured);
     }
 
     #[test]
@@ -2368,6 +2669,17 @@ mod tests {
         let notices = measure_with(&mut rig, |_| {});
         assert_eq!(notices, vec!["Fan speeds not measured"]);
         assert!(rig.sets().is_empty());
+    }
+
+    #[test]
+    fn measuring_is_refused_for_a_command_that_takes_rpm() {
+        TAKES_RPM.with(|cell| cell.set(true));
+        let mut rig = Rig::new(None);
+        rig.state.lock().unwrap().setting = Setting::Levels(vec![40, 40]);
+        let notices = measure_with(&mut rig, |_| {});
+        TAKES_RPM.with(|cell| cell.set(false));
+        assert_eq!(notices, vec!["Fan speeds not measured"]);
+        assert!(rig.sets().is_empty(), "nothing changed, nothing put back");
     }
 
     #[test]

@@ -43,6 +43,7 @@ use std::fs;
 use std::io;
 use std::path::Path;
 
+use crate::fans::custom::CustomCommands;
 use crate::fans::{AfterFolding, AppKind, Goal, Reading, ScheduleFans, Setting};
 use crate::scheduler::Doing;
 
@@ -171,11 +172,21 @@ pub struct Memory {
 pub struct Held {
     pub app: AppKind,
     pub goal: Goal,
-    /// What the app showed after the tray set it.
+    /// What the app showed after the tray set it (while `pending`: what the
+    /// tray is setting).
     pub set: Setting,
     /// What it was before; `None` if the app cannot say (then "auto").
     pub before: Option<Setting>,
     pub since: i64,
+    /// Saved just before a write, cleared once the app has shown the
+    /// result: still set after a crash, it means the fans may show
+    /// anything between the old and the new level, none of it your change.
+    #[serde(default)]
+    pub pending: bool,
+    /// For custom commands: the commands that turned the fans up (they may
+    /// be changed in Settings before they are put back).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom: Option<CustomCommands>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -191,6 +202,9 @@ pub struct Restore {
     /// You were told that it fails.
     pub told: bool,
     pub problem: Option<String>,
+    /// For custom commands: the commands to put the fans back with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom: Option<CustomCommands>,
 }
 
 impl Restore {
@@ -204,6 +218,7 @@ impl Restore {
             next_try: now,
             told: false,
             problem: None,
+            custom: None,
         }
     }
 }
@@ -286,6 +301,11 @@ pub fn observe(memory: &mut Memory, situation: &Situation) -> bool {
             ended: now,
             stop_seen: false,
         });
+    }
+    // A window ended while the client was not folding (a pause just
+    // before its end): its fans go back at its end, not a minute later.
+    if memory.window_open && situation.window.is_none() && !folding(situation.doing) {
+        memory.folding_seen = None;
     }
     memory.window_open = situation.window.is_some();
     if let Some(after) = memory.after_window.as_mut() {
@@ -373,6 +393,11 @@ pub fn decide(
         memory.settle_until = Some(now + SETTLE);
         memory.reconcile_due = true;
     }
+    // A write that was not confirmed (the tray stopped halfway): what the
+    // fans show is not yours; set the tray's level once more.
+    if memory.held.as_ref().is_some_and(|held| held.pending) {
+        memory.reconcile_due = true;
+    }
     let settling = memory.settle_until.is_some_and(|until| now < until);
     outcome.reconciling = memory.reconcile_due && !settling;
     let read = match reading {
@@ -397,21 +422,17 @@ pub fn decide(
                 "nothing wants them up"
             }
         ));
-        // A put-back left by measuring (`only_if` none) stays unconditional:
-        // the fans may still show a test level.
+        // Unconditional while the fans may show something else than the
+        // tray's level without you having changed them: a put-back left by
+        // measuring (a test level), or a write that was not confirmed.
         let only_if = match &memory.restore {
             Some(pending) if pending.only_if.is_none() => None,
+            _ if held.pending => None,
             _ => Some(held.set.clone()),
         };
-        memory.restore = Some(Restore {
-            app: held.app,
-            to,
-            only_if,
-            attempts: 0,
-            next_try: now,
-            told: false,
-            problem: None,
-        });
+        let mut restore = Restore::new(held.app, to, only_if, now);
+        restore.custom = held.custom.clone();
+        memory.restore = Some(restore);
         memory.last = Some(Last {
             app: held.app,
             set: held.set,
@@ -424,7 +445,9 @@ pub fn decide(
     // different level counts only after settling (the check right after it
     // sets the tray's level once more instead); Quiet always counts: it is
     // your choice of profile, and the fans must stay quiet in it.
-    if let (Some(held), Some(reading)) = (&memory.held, read) {
+    if let (Some(held), Some(reading)) = (&memory.held, read)
+        && (!held.pending || reading.hold_off.is_some())
+    {
         let different = reading
             .setting
             .as_ref()
@@ -463,7 +486,14 @@ pub fn decide(
 
     // A put-back that is waiting.
     if let Some(restore) = memory.restore.clone() {
-        let wanted_again = want.is_some() && !situation.on_battery && held_off.is_none();
+        // Not one without a condition (measuring's, or one interrupted
+        // halfway): the fans may be at a test or half-set level, and the
+        // goal may not be possible (a speed without a table); put back
+        // first.
+        let wanted_again = want.is_some()
+            && !situation.on_battery
+            && held_off.is_none()
+            && restore.only_if.is_some();
         if wanted_again && !memory.hands_off {
             // Up again before it was done: what it would have put back is
             // what to put back later. (While the tray still holds them, a
@@ -516,15 +546,7 @@ pub fn decide(
             AfterFolding::Auto => Setting::Auto,
             AfterFolding::Back => last.before.clone().unwrap_or(Setting::Auto),
         };
-        memory.restore = Some(Restore {
-            app: last.app,
-            to,
-            only_if: Some(last.set.clone()),
-            attempts: 0,
-            next_try: now,
-            told: false,
-            problem: None,
-        });
+        memory.restore = Some(Restore::new(last.app, to, Some(last.set.clone()), now));
         outcome.actions.push(Action::Restore);
     }
 
@@ -587,6 +609,8 @@ pub fn raised(
         set,
         before,
         since: now,
+        pending: false,
+        custom: None,
     });
     memory.before_next = None;
     memory.last = None;
@@ -598,6 +622,7 @@ pub fn set_again(memory: &mut Memory, goal: Goal, set: Setting) {
     if let Some(held) = memory.held.as_mut() {
         held.goal = goal;
         held.set = set;
+        held.pending = false;
     }
 }
 
@@ -672,8 +697,16 @@ pub fn save(memory: &Memory, path: &Path) -> io::Result<()> {
     }
     let text = serde_json::to_string_pretty(memory).map_err(io::Error::other)?;
     let temporary = path.with_extension("json.tmp");
-    fs::write(&temporary, text + "\n")?;
-    fs::rename(&temporary, path)
+    // On the disk before it replaces the old file, and the rename on the
+    // disk before returning: what it says must survive a power cut.
+    let mut file = fs::File::create(&temporary)?;
+    io::Write::write_all(&mut file, (text + "\n").as_bytes())?;
+    file.sync_all()?;
+    fs::rename(&temporary, path)?;
+    if let Some(dir) = path.parent() {
+        fs::File::open(dir)?.sync_all()?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1308,6 +1341,73 @@ mod tests {
         laptop.run_for(30);
         assert_eq!(laptop.setting, Setting::Auto);
         assert!(!laptop.sets.contains(&Setting::Levels(vec![70, 70])));
+    }
+
+    #[test]
+    fn a_window_that_ends_during_a_pause_ends_its_hold_even_with_the_same_general_goal() {
+        let mut laptop = Laptop::new();
+        laptop.situation.general = Some(MAX);
+        let end = T + 3600;
+        laptop.window(ScheduleFans::Goal(MAX), end);
+        laptop.fold();
+        laptop.check_after(2);
+        assert_eq!(laptop.setting, Setting::Max);
+        // Folding until 20 seconds before the end, then a pause.
+        laptop.situation.now = end - 22;
+        laptop.check_after(2);
+        laptop.pause();
+        laptop.check_after(2);
+        assert_eq!(laptop.setting, Setting::Max, "the pause's minute");
+        laptop.situation.now = end - 2;
+        laptop.situation.window = None;
+        // Back at the window's end, not a minute after the pause.
+        laptop.run_for(6);
+        assert_eq!(laptop.setting, Setting::Auto);
+    }
+
+    #[test]
+    fn a_put_back_without_a_condition_is_done_before_the_fans_go_up() {
+        // Measuring could not put the fans back (they show a test level);
+        // folding wants a speed that may not be possible yet.
+        let mut laptop = Laptop::new();
+        laptop.situation.general = Some(MAX);
+        laptop.setting = Setting::Levels(vec![10, 10]);
+        laptop.memory.restore = Some(Restore::new(
+            AppKind::Damx,
+            Setting::Levels(vec![30, 30]),
+            None,
+            T,
+        ));
+        laptop.fold();
+        laptop.check_after(2);
+        assert_eq!(laptop.sets.first(), Some(&Setting::Levels(vec![30, 30])));
+        laptop.run_for(4);
+        assert_eq!(laptop.setting, Setting::Max);
+        assert_eq!(
+            laptop.memory.held.as_ref().unwrap().before,
+            Some(Setting::Levels(vec![30, 30]))
+        );
+    }
+
+    #[test]
+    fn an_unconfirmed_hold_is_put_back_whatever_the_fans_show() {
+        // The tray stopped halfway through setting the fans: the hold on
+        // disk is pending and the fans show a mix, not your change.
+        let mut laptop = Laptop::new();
+        laptop.situation.general = Some(MAX);
+        raised(
+            &mut laptop.memory,
+            AppKind::Damx,
+            MAX,
+            Setting::Levels(vec![70, 70]),
+            Some(Setting::Levels(vec![30, 30])),
+            T,
+        );
+        laptop.memory.held.as_mut().unwrap().pending = true;
+        laptop.setting = Setting::Levels(vec![70, 30]);
+        laptop.run_for(10);
+        assert_eq!(laptop.setting, Setting::Levels(vec![30, 30]));
+        assert!(!laptop.memory.hands_off);
     }
 
     #[test]
