@@ -3,8 +3,10 @@
 //! would have been run.
 
 use std::io::{Read, Write};
+use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::mpsc::{self, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -65,6 +67,9 @@ impl Commands for RealCommands {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
+            // A process group of its own, so that stopping it also stops
+            // every program it started.
+            .process_group(0)
             .spawn()
             .map_err(|error| {
                 // A folder in PATH that cannot be read makes a missing
@@ -75,6 +80,8 @@ impl Commands for RealCommands {
                     format!("could not start {program}: {error}")
                 }
             })?;
+        // The group's number is the program's process ID.
+        let group = child.id() as libc::pid_t;
         // Write the input, then close it so the program sees its end.
         if let Some(mut stdin) = child.stdin.take() {
             let input = input.unwrap_or("").to_string();
@@ -84,36 +91,80 @@ impl Commands for RealCommands {
             });
         }
         // Read what it prints on other threads, so a program that prints a
-        // lot never waits for us to read.
-        let stdout = child.stdout.take().map(read_all);
-        let stderr = child.stderr.take().map(read_all);
+        // lot never waits for us to read. Each sends what it read when its
+        // pipe closes.
+        let (sender, outputs) = mpsc::channel();
+        if let Some(pipe) = child.stdout.take() {
+            read_all(pipe, Stream::Out, sender.clone());
+        }
+        if let Some(pipe) = child.stderr.take() {
+            read_all(pipe, Stream::Err, sender);
+        }
         let deadline = Instant::now() + self.limit;
+        let too_long = || {
+            format!(
+                "{program} did not finish within {} seconds",
+                self.limit.as_secs()
+            )
+        };
         let status = loop {
             match child.try_wait() {
                 Ok(Some(status)) => break status,
                 Ok(None) if Instant::now() >= deadline => {
+                    stop_group(group);
                     let _ = child.kill();
                     let _ = child.wait();
-                    return Err(format!(
-                        "{program} did not finish within {} seconds",
-                        self.limit.as_secs()
-                    ));
+                    return Err(too_long());
                 }
                 Ok(None) => thread::sleep(Duration::from_millis(20)),
-                Err(error) => return Err(format!("{program}: {error}")),
+                Err(error) => {
+                    stop_group(group);
+                    return Err(format!("{program}: {error}"));
+                }
             }
         };
-        let text = |handle: Option<thread::JoinHandle<String>>| {
-            handle
-                .and_then(|handle| handle.join().ok())
-                .unwrap_or_default()
-        };
-        Ok(Output {
+        // It ended, but something it started may still hold its output open
+        // (`sleep 60 &`). Wait for the output until the same deadline; then
+        // stop what is left of its group, which closes the output.
+        let mut output = Output {
             success: status.success(),
-            stdout: text(stdout),
-            stderr: text(stderr),
-        })
+            ..Output::default()
+        };
+        let mut open = 2;
+        let mut until = deadline;
+        let mut stopped = false;
+        while open > 0 {
+            let wait = until.saturating_duration_since(Instant::now());
+            match outputs.recv_timeout(wait) {
+                Ok((Stream::Out, text)) => output.stdout = text,
+                Ok((Stream::Err, text)) => output.stderr = text,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(mpsc::RecvTimeoutError::Timeout) if !stopped => {
+                    stop_group(group);
+                    stopped = true;
+                    // A moment for the pipes to close.
+                    until = Instant::now() + Duration::from_secs(1);
+                    continue;
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => return Err(too_long()),
+            }
+            open -= 1;
+        }
+        Ok(output)
     }
+}
+
+/// Stops every program left in a process group.
+fn stop_group(group: libc::pid_t) {
+    // SAFETY: kill with a negative number signals that process group only;
+    // the group is one this runner made for the program it started.
+    unsafe { libc::kill(-group, libc::SIGKILL) };
+}
+
+/// Which output a reader thread reads.
+enum Stream {
+    Out,
+    Err,
 }
 
 /// True if `program` is a path that exists, or a name found in a folder
@@ -127,13 +178,14 @@ fn on_path(program: &str) -> bool {
     })
 }
 
-/// Reads everything from `pipe` on a new thread.
-fn read_all(mut pipe: impl Read + Send + 'static) -> thread::JoinHandle<String> {
+/// Reads everything from `pipe` on a new thread and sends it to `done`
+/// when the pipe closes.
+fn read_all(mut pipe: impl Read + Send + 'static, stream: Stream, done: Sender<(Stream, String)>) {
     thread::spawn(move || {
         let mut bytes = Vec::new();
         let _ = pipe.read_to_end(&mut bytes);
-        String::from_utf8_lossy(&bytes).into_owned()
-    })
+        let _ = done.send((stream, String::from_utf8_lossy(&bytes).into_owned()));
+    });
 }
 
 /// A stand-in for the tests: answers from a script and records every call.
@@ -291,14 +343,62 @@ mod tests {
 
     #[test]
     fn a_program_that_hangs_is_stopped() {
+        let dir = crate::fans::damx::tests::tempdir::TempDir::new();
+        let pid_file = dir.path().join("pid");
         let commands = RealCommands {
             limit: Duration::from_secs(1),
         };
         let started = Instant::now();
+        // The shell waits for a program it started: both must be stopped.
+        let script = format!("sleep 30 & echo $! > {}; wait", pid_file.display());
         let problem = commands
-            .run("sh", &["-c".to_string(), "sleep 30".to_string()], None)
+            .run("sh", &["-c".to_string(), script], None)
             .unwrap_err();
         assert_eq!(problem, "sh did not finish within 1 seconds");
         assert!(started.elapsed() < Duration::from_secs(10));
+        assert_gone(&pid_file);
+    }
+
+    #[test]
+    fn a_program_left_holding_the_output_does_not_hang_the_runner() {
+        let dir = crate::fans::damx::tests::tempdir::TempDir::new();
+        let pid_file = dir.path().join("pid");
+        let commands = RealCommands {
+            limit: Duration::from_secs(1),
+        };
+        let started = Instant::now();
+        // The shell ends at once, but `sleep` keeps its output open.
+        let script = format!("sleep 30 & echo $! > {}; echo set", pid_file.display());
+        let output = commands
+            .run("sh", &["-c".to_string(), script], None)
+            .unwrap();
+        assert!(output.success);
+        assert_eq!(output.stdout, "set\n");
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert_gone(&pid_file);
+    }
+
+    /// The program whose process ID is in `pid_file` has ended (or is only
+    /// waiting to be collected).
+    fn assert_gone(pid_file: &std::path::Path) {
+        let pid = std::fs::read_to_string(pid_file)
+            .unwrap()
+            .trim()
+            .to_string();
+        let stat = format!("/proc/{pid}/stat");
+        for _ in 0..100 {
+            match std::fs::read_to_string(&stat) {
+                Err(_) => return,
+                Ok(text)
+                    if text
+                        .rsplit_once(") ")
+                        .is_some_and(|(_, rest)| rest.starts_with('Z')) =>
+                {
+                    return;
+                }
+                Ok(_) => thread::sleep(Duration::from_millis(20)),
+            }
+        }
+        panic!("process {pid} still runs");
     }
 }
