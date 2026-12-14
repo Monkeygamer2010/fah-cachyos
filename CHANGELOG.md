@@ -11,6 +11,46 @@ What changed in each version of the two packages, newest first.
 
 To update, see [Updating](docs/INSTALL.md#8-updating).
 
+## 2026-12-14: tray 0.5.0
+
+### Tray 0.5.0
+
+- **Fans while folding**: the tray can turn the laptop's fans up while the
+  client folds, and put them back afterwards. New in the Settings menu:
+  **Fans while folding** (off, Max, or a speed in RPM), **After folding,
+  fans go** (back to how they were, or to auto), **Fan app** and **Measure
+  fan speeds…**. The tooltip says what the fans do, for example "Fans:
+  6,000 RPM (DAMX) until 5:00 PM". See
+  [docs/INSTALL.md](docs/INSTALL.md#11-fans-while-folding).
+- **Through a fan-control app** that already runs as a system service and
+  needs no password: **DAMX** (tested, on an Acer Nitro with the
+  Linuwu-Sense driver), **NBFC-Linux**, **asusctl** and **CoolerControl**
+  (built from their source and tested only against stand-ins, so marked
+  untested), or **custom commands** of your own. Auto-detect picks the one
+  that answers. The tray never writes to the fans itself and adds no
+  password rule.
+- **Speeds in RPM**: **Measure fan speeds…** (on AC power, after a
+  warning; two or three minutes) finds out which RPM each fan level gives
+  on your laptop. The tray then sets the level for the speed you chose,
+  checks the real speed and corrects it a few times at most. Where the
+  speed cannot be read, the menu offers levels in percent instead.
+- **Schedules** choose for each window: the general setting, Max, a speed,
+  or leave the fans alone. A window's fans go back at its end time, even
+  while Finish keeps folding.
+- **Your own changes win**: if you change the fans yourself, the tray
+  leaves them alone until nothing wants them up any more. Never on
+  battery: the fans go back at once when you unplug, and up again when you
+  plug in. DAMX's Quiet and Low-power profiles keep the fans quiet.
+- **Safety**: the fans are put back when the tray quits (also when you log
+  out or it is stopped with a signal). What the tray changed is remembered
+  in `~/.local/state/fah-tray/fan-state.json` until it was put back, so
+  after a crash or a reboot the tray, or the logged-out schedule runner,
+  puts the fans back. A put-back that fails (DAMX's "Invalid argument" bug)
+  is tried again, and you are told.
+- **The schedule editor** has a Fans choice.
+- The tray now quits cleanly on SIGTERM, SIGINT and SIGHUP, like the
+  menu's Quit.
+
 ## 2026-12-10: documentation, issue form
 
 - **Docs:** the README says which systems the packages are for

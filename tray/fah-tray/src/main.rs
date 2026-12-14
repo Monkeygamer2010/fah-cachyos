@@ -10,7 +10,8 @@
 //!   gpu.rs     (GPU monitor) +--> Event channel --> main loop (app.rs) --> tray (tray.rs)
 //!   tray.rs    (menu clicks) +                         |  |
 //!   desktop.rs (systemctl)   +                         |  +--> Command channel --> client.rs
-//!   editor.rs  (schedules)  -+                         |
+//!   editor.rs  (schedules)   +                         |  |
+//!   fans/worker.rs (fans)   -+                         |  +--> fan channel (ToFans) --> fans/worker.rs
 //!                                                      +-----> GPU control (on/off) --> gpu.rs
 //! ```
 

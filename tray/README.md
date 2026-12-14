@@ -2,9 +2,11 @@
 
 A KDE Plasma system tray icon for the Folding@home v8 client, written in
 Rust. On Windows the client draws its own tray icon; on Linux it has none.
-This replaces it, and adds two things: folding pauses by itself while a
-game (or anything else) needs the NVIDIA GPU, and resumes afterwards; and
-[schedules](#schedules), so it folds only at the times you choose.
+This replaces it, and adds three things: folding pauses by itself while a
+game (or anything else) needs the NVIDIA GPU, and resumes afterwards;
+[schedules](#schedules), so it folds only at the times you choose; and
+[fans while folding](#fans-while-folding), which turns the laptop's fans up
+through your fan-control app while it folds and puts them back afterwards.
 
 It talks to the client that runs as the `fah-client` systemd service, from
 the AUR's `foldingathome` package or this repository's
@@ -69,6 +71,13 @@ Hover over the icon for the tooltip:
   or what keeps it from folding: "Scheduled to fold until 11:00 PM, but the
   client is not running (schedules never start it)" or "Scheduled to fold
   until 11:00 PM, but paused: choose Fold to go on"
+- the fans (see [Fans while folding](#fans-while-folding)): "Fans: 6,000 RPM
+  (DAMX) until 5:00 PM" or "Fans: Max (DAMX) while folding" while the tray
+  has them up; or why it does not: "Fans: not turned up on battery", "Fans:
+  not turned up: DAMX is in its Quiet profile, which keeps the fans
+  quiet", "Fans: not turned up: measure the fan speeds first (Settings)",
+  "Fans: you changed them, so the tray leaves them alone"; and "Fans: could
+  not be put back (...); trying again"
 - "Settings not used, defaults instead (line 2: ...)" if the settings file
   has a mistake; see [The settings file](#the-settings-file). The same for
   the schedule file: "Schedules not used: the schedule file has a mistake
@@ -239,6 +248,10 @@ until the file is fixed, and the menu never writes over it meanwhile.
   unit waits).
 - **Cause**: "My usual cause (whatever the client is set to)" or one of
   the causes (see [Causes](#causes)).
+- **Fans**: "Use the general setting (…)", "Max", "This speed:" with a
+  number in RPM (or "This level:" in percent where the fan speeds cannot be
+  read), or "Don't change the fans" (see
+  [Fans while folding](#fans-while-folding)).
 - **This schedule is on** (when editing).
 - Warnings, shown before you save: windows of this schedule, or of another
   schedule that is on, that overlap.
@@ -400,6 +413,7 @@ days = ["mon", "tue", "wed", "thu", "fri"]
 windows = [{ start = "06:00", end = "23:00" }]
 end_action = "finish"       # or "pause"
 cause = "usual"             # or e.g. "cancer"
+fans = "general"            # or "max", "6000 rpm", "70%", "leave"
 
 [[schedule]]
 name = "Movie night"
@@ -408,11 +422,114 @@ date = "2026-12-24"         # instead of days: one date
 windows = [{ start = "18:00", end = "02:00" }]
 end_action = "pause"
 cause = "usual"
+fans = "leave"
 ```
 
-Times are in 24-hour form in the file. What the tray remembers between
+Times are in 24-hour form in the file. `fans` may be left out: it is then
+"general". What the tray remembers between
 checks (the last check, the cause to switch back to, a change waiting to
 be made) is in `~/.local/state/fah-tray/schedule-state.json`.
+
+## Fans while folding
+
+Folding keeps the processor and graphics card busy for hours, and a laptop
+runs cooler (and throttles less) with its fans turned up. The tray can do
+that for you: while the client folds, it asks your fan-control app to turn
+the fans up, and puts them back when folding stops.
+
+The tray never writes to the fans itself; that needs root. It asks an app
+that already runs as a system service and lets normal users in, without a
+password, the same way the app's own window does:
+
+| Fan app | How the tray asks it | Tested |
+| --- | --- | --- |
+| [DAMX](https://github.com/PXDiv/Div-Acer-Manager-Max) (Acer, with its Div-Linuwu-Sense driver) | its daemon's socket, `/var/run/DAMX.sock` | yes, on an Acer Nitro ANV15-51 with DAMX 1.0.2-h1 |
+| [NBFC-Linux](https://github.com/nbfc-linux/nbfc-linux) | its service's socket, `/run/nbfc_service.socket` | untested |
+| [asusctl](https://gitlab.com/asus-linux/asusctl) (ASUS) | its command, `asusctl`: a flat fan curve on the active profile | untested |
+| [CoolerControl](https://gitlab.com/coolercontrol/coolercontrol) | its web API on `localhost:11987`, with an access token you make once | untested |
+| Custom commands | two commands of your own, for any other app | — |
+
+"Untested" means built from the app's source code and tested against
+stand-ins, not on a real computer. Apps that need a password every time,
+or cannot set a level, are not built in; see
+[docs/INSTALL.md](../docs/INSTALL.md#11-fans-while-folding).
+
+**What the fans do.** Outside schedules, **Fans while folding** in
+Settings decides: Off, Max (the app's Max mode), a speed in RPM, or, where
+the fan speeds cannot be read, a level in percent. A schedule can choose
+for its own windows (in the editor): the general setting, Max, a speed, or
+"Don't change the fans". When windows overlap, the one that started last
+decides, as for the cause.
+
+- **Up** when folding starts, also when a schedule starts it.
+- **Back** about a minute after folding stops (a pause, auto-pause, the
+  client stopping), so a short pause does not make them flip back and
+  forth. A schedule's window puts them back at its end time, even when
+  Finish keeps folding past it: a window from 8:00 AM to 5:00 PM with Max
+  turns them to Max at 8:00 AM and back at 5:00 PM. The general setting
+  then waits until folding stops, or until you choose Fold again.
+- **After folding, fans go**: back to how they were (what the app was set
+  to before the tray turned them up, read and remembered first), or to the
+  app's automatic mode.
+- **Your own changes win.** If the app shows something other than what the
+  tray set, you changed the fans: the tray leaves them alone, and does not
+  put them back, until nothing wants them up any more. This is the same
+  rule as for the cause. What the app shows in the first 20 seconds after
+  the laptop wakes from sleep, the charger is plugged in or out, the fan
+  app's service restarts, or the tray starts is not taken as yours. After
+  those 20 seconds the tray sets its level once more if something still
+  wants the fans up (the firmware may have reset them), or puts them back
+  if nothing does but they still show the tray's level (some Acer models
+  set remembered fan speeds again when the charger changes).
+- **Never on battery.** On battery the fans are not turned up, and fans the
+  tray turned up go back at once; they go up again when the charger is
+  back, if something still wants them up.
+- **DAMX's Quiet and Low-power profiles**: the fans are not turned up (DAMX
+  hides Max and manual fan control in Quiet too), and the tooltip says so.
+  Switching to Quiet while the tray has them up counts as your change.
+- **Putting back fails?** It is tried again three times, five seconds
+  apart; then a notification says that the fans may still be up (open the
+  fan app and choose Auto), and it is tried every two minutes until it
+  works.
+- **Safety.** The tray puts the fans back when it quits, also at logout
+  and shutdown. It remembers in `~/.local/state/fah-tray/fan-state.json`
+  that it changed them, so after a crash, logout or reboot the tray (or the
+  logged-out runner, with "Run schedules when logged out" on) puts them
+  back when nothing should hold them up any more. The record stays until
+  putting back has worked.
+
+**RPM, not percent.** Fan apps take a level in percent, and the same level
+spins different laptops at different speeds. So the tray measures this
+laptop once, with **Measure fan speeds** in Settings: only on AC power, and
+only after a warning, the fans step from 10% to the top level for two or
+three minutes while the tray reads their speed, finds the lowest level
+that still spins each fan, and measures the app's Max mode separately. The
+fans go back to how they were afterwards, also when you stop it. The table
+is kept in `~/.local/state/fah-tray/fan-speeds.json`, and Settings shows
+each fan's top speed ("CPU fan up to 5,400 RPM (Max mode 6,100)").
+
+One RPM target is for both fans; a fan that cannot spin that fast runs at
+its own top speed. After setting the levels, the tray waits until the
+speed settles, reads it, and nudges the levels at most three times to get
+within 150 RPM or 4%; then it stops adjusting and remembers the levels that
+worked. Without a table it asks once whether to measure now (it never
+measures without asking) and leaves the fans alone meanwhile.
+
+The speed comes from the kernel's hwmon sensors
+(`/sys/class/hwmon/hwmon*/fanN_input`, readable without root), as DAMX's own
+window reads it. With DAMX's driver that is the device named "acer": fan1
+is the CPU fan, fan2 the GPU fan. Without any fan sensor, the menu offers
+levels in percent instead and says why.
+
+**What the tray sends to DAMX.** One JSON request per connection to
+`/var/run/DAMX.sock`, waiting for each reply before the next:
+`{"command": "get_all_settings", "params": {}}` to read the fan levels
+(`fan_speed`, which DAMX reports as text) and the thermal profile, and
+`{"command": "set_fan_speed", "params": {"cpu": 70, "gpu": 70}}` to set
+them (numbers, not text). 0,0 is automatic; 100,100 is the firmware's Max
+mode; 1 to 100 are custom levels. Every reply's "success" is checked. DAMX
+writes each request to its log, so while the tray has the fans up it reads
+them every 30 seconds, not more often.
 
 ## The Settings menu
 
@@ -434,6 +551,10 @@ progress goes on under the new settings. It is also saved in
 | Debug log | Write what auto-pause sees and does to a log file, to find out why it paused or did not resume. | off (default), on; "Open debug log" while on |
 | Start folding at boot | Start the Folding@home client when the computer starts; turning this off does not stop folding now, and the tray icon has its own setting, Start the tray at login. | on or off, as systemd has it (KDE asks for your password to change it) |
 | Start the tray at login | Start this tray icon when you log in to Plasma; whether folding itself starts with the computer is the setting Start folding at boot. | on (default), off |
+| Fans while folding | Turn the laptop's fans up through your fan app while the client folds, and put them back about a minute after it stops; schedules can choose their own. | **Off**, Max, speeds in RPM up to the measured top speed, or Custom speed… (500-20,000 RPM); levels in percent where the fan speeds cannot be read |
+| After folding, fans go | Where the fans go when folding stops: back to how they were before the tray turned them up, or to the fan app's automatic mode. | **back to how they were**, to auto |
+| Fan app | The fan-control app the tray asks to change the fans; only DAMX has been tried on a real laptop, the others are marked untested. | **Auto-detect**, DAMX, NBFC-Linux, asusctl, CoolerControl, Custom commands; also CoolerControl access token… and the custom commands |
+| Measure fan speeds | Spins the fans up and down for two or three minutes (only on AC power) to learn which RPM each level gives on this laptop. | Measure now… (asks first), Stop measuring |
 
 Defaults are in bold. Below them: **Open settings file** opens
 `config.toml` in your text editor, and **Reset to defaults…** asks first,
@@ -471,6 +592,15 @@ the tray at login" back to its default.
 - **Without an NVIDIA GPU** the auto-pause settings say "unavailable: no
   NVIDIA GPU found"; the others work. The whole menu also works while the
   client is stopped.
+- **Fan app** lists what auto-detect found ("DAMX: found (daemon 0.5.2)",
+  "NBFC-Linux (untested): not running (no service socket)"). Auto-detect
+  tries DAMX, NBFC-Linux, CoolerControl and asusctl, in that order; it
+  never picks the custom commands by itself. **CoolerControl access
+  token…** asks for the token in a password box and keeps it in
+  `~/.config/fah-tray/coolercontrol-token`, readable only by you, never in
+  `config.toml`. The three custom commands (turn up, put back, and an
+  optional one that reads) are asked for one at a time; see
+  [docs/INSTALL.md](../docs/INSTALL.md#custom-commands).
 
 ### The settings file
 
@@ -547,6 +677,9 @@ when you are done.
 | `$XDG_RUNTIME_DIR/fah-tray-editor.qml` | Only while the schedule editor is open |
 | `~/.local/state/fah-tray/pause.json` | Only while auto-pause holds a pause |
 | `~/.local/state/fah-tray/debug.log`, `debug.log.old` | Only with the debug log on |
+| `~/.local/state/fah-tray/fan-state.json` | What the tray did to the fans: whether it has them up, what to put back, a put-back still to do |
+| `~/.local/state/fah-tray/fan-speeds.json` | The measured fan speeds (Measure fan speeds) |
+| `~/.config/fah-tray/coolercontrol-token` | Only with CoolerControl: your access token, readable only by you |
 | `~/.config/autostart/fah-tray.desktop` | Only while "Start the tray at login" is off |
 
 `$XDG_CONFIG_HOME`, `$XDG_STATE_HOME` and `$XDG_CACHE_HOME` replace

@@ -133,8 +133,8 @@ impl FanCommand {
     pub fn description(self) -> &'static str {
         match self {
             FanCommand::Up => {
-                "Runs to turn the fans up; {percent} becomes the level (1 to 100) and {rpm} the \
-                 target in RPM (or max)."
+                "Runs to turn the fans up; where it says {percent} or {rpm}, the level (1 to \
+                 100) or the target in RPM (or max) is filled in."
             }
             FanCommand::Down => "Runs to put the fans back, also when the tray quits.",
             FanCommand::Read => {
@@ -175,9 +175,8 @@ impl FanCommand {
             return Err("Put the command on one line.".to_string());
         }
         match self {
-            FanCommand::Up if !command.contains("{percent}") && !command.contains("{rpm}") => Err(
-                "The command needs {percent} or {rpm} where the level or speed goes, such as: \
-                 myfans set {percent}"
+            FanCommand::Up if command.is_empty() => Err(
+                "Enter the command that turns the fans up, such as: myfans set {percent}"
                     .to_string(),
             ),
             FanCommand::Down if command.is_empty() => {
@@ -638,7 +637,13 @@ mod tests {
             FanCommand::Up.check(" myfans {percent} "),
             Ok("myfans {percent}".to_string())
         );
-        assert!(FanCommand::Up.check("myfans max").is_err());
+        // A command without a placeholder is fine (it sets a fixed level or
+        // switches a profile); an empty one is not.
+        assert_eq!(
+            FanCommand::Up.check("fw-fanctrl use deaf"),
+            Ok("fw-fanctrl use deaf".to_string())
+        );
+        assert!(FanCommand::Up.check("  ").is_err());
         assert!(FanCommand::Down.check("  ").is_err());
         assert_eq!(FanCommand::Read.check(""), Ok(String::new()));
         assert!(FanCommand::Read.check("a\nb").is_err());
@@ -734,6 +739,12 @@ mod tests {
         ];
         descriptions.extend(switches.iter().map(|s| s.description()));
         descriptions.push(IGNORE_DESCRIPTION);
+        descriptions.extend([
+            FANS_DESCRIPTION,
+            FANS_AFTER_DESCRIPTION,
+            FAN_APP_DESCRIPTION,
+            MEASURE_DESCRIPTION,
+        ]);
         for description in descriptions {
             assert!(
                 readme.contains(&words(description)),

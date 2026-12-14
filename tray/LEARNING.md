@@ -35,7 +35,8 @@ The design in one picture (also at the top of `main.rs`):
   gpu.rs     (GPU monitor) +--> Event channel --> main loop (app.rs) --> tray (tray.rs)
   tray.rs    (menu clicks) +                         |  |
   desktop.rs (systemctl)   +                         |  +--> Command channel --> client.rs
-  editor.rs  (schedules)  -+                         |
+  editor.rs  (schedules)   +                         |  |
+  fans/worker.rs (fans)   -+                         |  +--> fan channel (ToFans) --> fans/worker.rs
                                                      +-----> GPU control (on/off) --> gpu.rs
 ```
 
@@ -43,7 +44,8 @@ The schedules add a few files without threads of their own: `schedule.rs`
 reads the file, `timetable.rs` and `scheduler.rs` decide, and `app.rs` acts
 once a second. While you are logged out, `runner.rs` does the same job
 once a minute, as a separate run of the same program
-(`fah-tray --run-schedule`).
+(`fah-tray --run-schedule`). The fans have a thread of their own
+(`fans/worker.rs`, section 22), so a slow fan app never holds up the menu.
 
 Several parts run at the same time on their own **threads**. They never
 share data; they send messages through **channels** to one main loop. That
@@ -872,12 +874,94 @@ systemd unit files: the timer starts the service at the start of every
 minute, and the service runs `fah-tray --run-schedule` (section 20). Each
 line has a comment saying what it does.
 
+## 22. `src/fans/`: fans while folding
+
+The fan code is a folder of its own, a **module with submodules**:
+`src/fans/mod.rs` is the module, and each `pub mod damx;` line in it
+brings in `src/fans/damx.rs` as `fans::damx`. `main.rs` only says
+`mod fans;`. [Separating Modules into Different
+Files](https://doc.rust-lang.org/book/ch07-05-separating-modules-into-different-files.html)
+
+**One trait, five apps.** The tray never writes to the fans itself (that
+needs root); it asks a fan-control app that already runs as a system
+service. `FanApp` in `mod.rs` is the **trait** every app implements:
+`read` (what the app is set to now), `set`, and two methods with a
+default body (`same`, `takes_rpm`) that only some apps override. The
+rest of the code holds a `Box<dyn FanApp>` and never knows which app it
+is talking to. `open` returns the app chosen in Settings, or with
+Auto-detect the first one that answers. [Using Trait Objects That Allow
+for Values of Different
+Types](https://doc.rust-lang.org/book/ch18-02-trait-objects.html)
+
+**Sockets, two ways.** `damx.rs` and `nbfc.rs` talk JSON over a Unix
+socket (`std::os::unix::net::UnixStream`), with a time limit on every
+read and write. DAMX sends no end marker, so `read_reply` keeps reading
+until what came in is complete JSON: serde's error has `is_eof()` for
+"not finished yet". NBFC ends each message with a line saying `END`.
+
+**Running programs that may hang.** `commands.rs` has a `Commands`
+trait with one method, `run`. `RealCommands` starts the program with
+`std::process::Command`, reads what it prints on threads of their own,
+and kills it after 15 seconds (`try_wait` in a loop). asusctl,
+CoolerControl (through `curl`) and custom commands all go through it, so
+the tests swap in `FakeCommands`, which answers from a list and records
+what was asked. The trait says `Send + Sync`, and `Setup` holds it in an
+`Arc`: several apps share one runner, and the fan thread owns them.
+[Shared-State
+Concurrency](https://doc.rust-lang.org/book/ch16-03-shared-state.html)
+
+**The rules as plain functions.** `plan.rs` decides; it never touches a
+fan. `decide` gets a `&mut Memory` (what the tray has done, saved as
+`fan-state.json` in the state folder so it survives a crash), a
+`Situation` (what the client does, which window is open, battery or
+not, the time) and what the app said. It returns an `Outcome`: a list of
+`Action`s (`Raise`, `Change`, `Reapply`, `Restore`) and lines for the
+debug log. Because time comes in as a number, a test can say "70 seconds
+later" without waiting, and most of the fan tests are of this kind.
+
+**Doing it on a thread.** `worker.rs` carries out what `plan.rs`
+decides. `run` is the fan thread's loop: it waits for messages
+(`ToFans`) with `recv_timeout`, and checks every two seconds. The main
+loop in `app.rs` sends it what the client is doing; the fan thread
+sends `Event::Fans` back for the menu and the tooltip, through the same
+Event channel as everything else. So a fan app that is slow to answer
+never freezes the menu. `ToFans::Quit` carries a `Sender<()>`: the main
+loop waits on it (at most 15 seconds) so the fans are put back before
+the tray exits. [Using Message Passing to Transfer Data Between
+Threads](https://doc.rust-lang.org/book/ch16-02-message-passing.html)
+
+**RPM.** `rpm.rs` finds the fans' speed sensors in `/sys/class/hwmon`
+(reading those files needs no root). `measure.rs` steps the fans through
+the levels and builds a `Table` of level → RPM per fan; it reaches the
+world only through the `Probe` trait, so the tests measure a pretend
+laptop. `FanTable::level_for` works out a level between two measured
+points along a straight line. After the levels are set, `Correction`
+waits until three readings agree, then `nudge`s the levels at most three
+times.
+
+**Quitting cleanly on a signal.** When you log out, systemd sends the
+tray SIGTERM. `main.rs` blocks SIGTERM, SIGINT and SIGHUP for every
+thread (`libc::pthread_sigmask`, before any thread starts, because new
+threads inherit the mask), and one thread waits for them with
+`libc::sigwait`, then sends `CloseTray` like the menu's Quit. These are
+C functions, so they are called in `unsafe` blocks, each with a comment
+saying why it is sound. [Unsafe
+Rust](https://doc.rust-lang.org/book/ch20-01-unsafe-rust.html)
+
+**Tests that never touch real fans.** `damx.rs` has a `FakeDaemon`: a
+real Unix socket in a temporary folder, answering like DAMX's daemon
+does (and sending each answer in two pieces, to test `read_reply`). The
+`/sys` folders for fan speeds and the charger are imitated by small
+folders in a temporary directory. `test_app` replaces starting the fan
+thread with a recorder, so the App tests never start one.
+
 ## Running the tests
 
 ```bash
 cargo test                       # all unit tests
 cargo test autopause             # only tests with "autopause" in their name
 cargo test timetable             # only the timetable's tests
+cargo test fans                  # only the fan tests
 cargo test -- --ignored          # the live test (needs a running client)
 ```
 

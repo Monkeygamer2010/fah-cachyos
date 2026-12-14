@@ -41,6 +41,11 @@ If you run into a problem, especially with the tray icon, please
     then Finish or Pause; optionally for a cause of your choice (Cancer,
     Alzheimer's, …). A simple form to set them up, and they can also run
     while you are logged out.
+  - **fans while folding**: turns the laptop's fans up while it folds (Max,
+    or a speed in RPM measured for your laptop), through a fan-control app
+    such as DAMX, and puts them back afterwards. Never on battery, and a
+    change you make yourself wins. See
+    [Fans while folding](docs/INSTALL.md#11-fans-while-folding).
   - a **Settings menu** where every change applies at once: auto-pause and
     its thresholds, ignored programs, notifications, a debug log, starting
     folding at boot, starting the tray at login
@@ -65,6 +70,7 @@ If you run into a problem, especially with the tray icon, please
 | **Desktop** | Made for KDE Plasma. Elsewhere the icon needs a system tray that supports StatusNotifierItem (on GNOME, the "AppIndicator and KStatusNotifierItem Support" extension), the tray pulls in KDE parts (`kdialog`, `qqc2-desktop-style`), and password prompts need a polkit agent. Whether notifications show buttons depends on the desktop; if they cannot, a small `kdialog` window asks instead. |
 | **GPU** | The client folds on NVIDIA GPUs, and on AMD and Intel GPUs that Folding@home supports (Web Control shows whether yours is); AMD and Intel are untested here. The tray's auto-pause for games needs an NVIDIA GPU (NVIDIA's NVML library) and turns itself off otherwise; everything else works. |
 | **Laptops** | Stopping the client on battery works when the laptop reports its charger as a "Mains" power supply, as most do. A laptop that reports only USB-C chargers is never seen as on battery, by the client's own "on battery" setting either. |
+| **Fan control** | Needs a fan-control app that works without a password. Tested with DAMX on an Acer Nitro laptop (with the Linuwu-Sense driver). NBFC-Linux, asusctl, CoolerControl and custom commands are built from their source and tested only against stand-ins. Without one, the tray never touches the fans. |
 | **Processor** | x86_64 only. |
 
 ## How it works

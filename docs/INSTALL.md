@@ -15,6 +15,7 @@ Konsole).
 8. [Updating](#8-updating)
 9. [Uninstalling](#9-uninstalling)
 10. [Troubleshooting](#10-troubleshooting)
+11. [Fans while folding](#11-fans-while-folding) (optional)
 
 For the details behind each part, see [client/README.md](../client/README.md)
 and [tray/README.md](../tray/README.md).
@@ -754,6 +755,69 @@ tooltip names:
   client keeps trying.
 - **"Finish is set and no work is left"**: choose Fold.
 
+### The fans are not turned up while folding
+
+Hover over the tray icon: a line starting with "Fans:" says why.
+
+- **"no fan app found"**: open **Settings → Fan app**. Its submenu lists
+  what was tried and why it cannot be used. For DAMX, check that its
+  daemon runs:
+
+  ```bash
+  systemctl status damx-daemon
+  ```
+
+- **"measure the fan speeds first"**: a speed in RPM needs the table from
+  **Settings → Measure fan speeds** (see
+  [Measuring](#measuring-the-fan-speeds)). Max works without it.
+- **"on battery"**: the fans are never turned up on battery.
+- **"DAMX is in its Quiet profile"**: choose another profile in DAMX
+  (Balanced or Performance). In Quiet and Low-power the fans stay quiet.
+- **"you changed them"**: you (or something else) changed the fans while
+  the tray had them up, so the tray leaves them alone until folding stops.
+  The next time folding starts, it turns them up again.
+- **Inside a schedule's window**, the window's own Fans choice counts, not
+  the general setting. "Don't change the fans" means the tray does nothing.
+
+To see the real fan speeds (what the tray measures):
+
+```bash
+find -L /sys/class/hwmon -maxdepth 2 -name 'fan*_input' -exec grep -H . {} +
+```
+
+No output means this computer has no fan speed sensor that Linux can read;
+the tray then offers levels in percent instead of RPM.
+
+### "Fans not put back" (DAMX and "Invalid argument")
+
+DAMX 1.0.2-h1 sometimes fails to set the fans back to automatic on newer
+kernels (CachyOS's 7.2 among them) with the error "Invalid argument". This
+is a bug in DAMX's daemon, fixed on DAMX's main branch on 16 November 2026
+(pull request 261) but not yet in a release. The tray tries again three
+times, five seconds apart, then shows "Fans not put back" and keeps trying
+every two minutes. Meanwhile:
+
+- In DAMX, choose the **Quiet** profile, then your usual one again: in
+  Quiet the driver puts the fans on automatic by itself.
+- Or choose **Auto** in DAMX's fan settings (this can hit the same bug).
+- A newer DAMX release with the fix ends the problem.
+
+The tray remembers that the fans still have to go back
+(`~/.local/state/fah-tray/fan-state.json`), also across a restart, until it
+has worked.
+
+### The fans went back too early, or stayed up too long
+
+- They go back about a minute after folding stops (pause, auto-pause, the
+  client stopping), not at once.
+- A schedule's window puts them back at its end time, even while Finish
+  keeps folding the last work unit.
+- With **After folding, fans go: back to how they were**, they return to
+  what the fan app was set to before the tray changed them. Choose **to
+  auto** for automatic every time.
+- The debug log (**Settings → Debug log**) has a "fans:" line for every
+  change and why.
+
 ### Saving the client's log
 
 The client writes `/var/log/fah-client/log.txt`. Each start, and each new
@@ -813,3 +877,170 @@ logs, work in progress and credits.
   [Report a bug](https://github.com/Monkeygamer2010/fah-cachyos/issues/new?template=bug_report.yml).
   Please leave out your passkey, and anything else private, from logs and
   screenshots.
+
+## 11. Fans while folding
+
+Optional. While the client folds, the tray can turn the laptop's fans up
+through your fan-control app (so the laptop runs cooler and slows down
+less), and put them back when folding stops. It never raises them on
+battery. See [tray/README.md](../tray/README.md#fans-while-folding) for every
+rule.
+
+The tray works with these apps. Only DAMX has been tried on a real laptop;
+the others are built from their source code and marked "untested" in the
+menu.
+
+| Fan app | Laptops | Set it up |
+| --- | --- | --- |
+| [DAMX](#damx) | Acer (Nitro, Predator) | nothing else |
+| [NBFC-Linux](#nbfc-linux) (untested) | many laptops | its service runs, with a model config |
+| [asusctl](#asusctl) (untested) | ASUS | your user is in the `wheel` (or `users`) group |
+| [CoolerControl](#coolercontrol) (untested) | many computers | an access token |
+| [Custom commands](#custom-commands) | anything else | two commands of your own |
+
+Other popular apps are not built in, because a normal user cannot set a
+fan level with them without typing a password each time
+(LenovoLegionLinux, CoreCtrl, fan2go, thinkfan), because they have no fan
+level to set (TUXEDO Control Center, fw-fanctrl and system76-power switch
+whole profiles; LACT only sets graphics cards' fans), or because they write
+raw embedded-controller addresses that depend on the model (MControlCenter).
+Some of them can still be used through [custom commands](#custom-commands).
+
+To start:
+
+1. **Settings → Fan app**: leave it on **Auto-detect**, or choose your app.
+   The submenu shows what was found.
+2. **Settings → Measure fan speeds → Measure now…**, with the charger
+   plugged in (see [Measuring](#measuring-the-fan-speeds)).
+3. **Settings → Fans while folding**: choose Max or a speed in RPM.
+4. Optional: in the [schedule editor](#6-using-the-tray), a schedule's
+   **Fans** choice: the general setting, Max, a speed, or "Don't change the
+   fans".
+
+Hover over the tray icon while it folds: "Fans: 6,000 RPM (DAMX) until
+5:00 PM".
+
+### DAMX
+
+[DAMX](https://github.com/PXDiv/Div-Acer-Manager-Max) with its
+Div-Linuwu-Sense driver, for Acer laptops. Tested with DAMX 1.0.2-h1 (its
+daemon reports 0.5.2) on an Acer Nitro ANV15-51. Install DAMX as its own
+instructions say; the tray needs nothing more. It talks to DAMX's daemon
+the way DAMX's own window does, through `/var/run/DAMX.sock`, which needs no
+password.
+
+Check that the daemon runs and that DAMX offers fan control (in DAMX's
+window, the fan speed controls show):
+
+```bash
+systemctl status damx-daemon
+```
+
+Max is DAMX's Max mode, which can spin the fans faster than 100% in its
+custom mode. In DAMX's **Quiet** and **Low-power** profiles the tray does
+not turn the fans up, as DAMX itself hides fan control there. If you change
+the fans in DAMX while the tray has them up, the tray leaves them alone. If
+putting the fans back fails with "Invalid argument", see
+[Fans not put back](#fans-not-put-back-damx-and-invalid-argument).
+
+The NitroSense (turbo) key on some Nitro models changes the fan mode in the
+firmware without telling DAMX, so the tray cannot see that change.
+
+### NBFC-Linux
+
+Untested. [NBFC-Linux](https://github.com/nbfc-linux/nbfc-linux) needs its
+service running, with a config for your model (`sudo nbfc config --set
+auto` picks one, as its own guide explains). Then check:
+
+```bash
+nbfc status
+```
+
+The tray talks to its service through `/run/nbfc_service.socket`, which
+needs no password. NBFC has no Max mode of its own: Max is 100%.
+
+### asusctl
+
+Untested. [asusctl](https://gitlab.com/asus-linux/asusctl) (asusd) for ASUS
+laptops. Its service lets members of the `wheel`, `users`, `sudo` and `adm`
+groups change fan curves without a password. Check that your user is in
+one of them and that your laptop has fan curves:
+
+```bash
+groups
+```
+
+```bash
+asusctl fan-curve --get-enabled
+```
+
+ASUS laptops have no single fan level, so the tray gives every fan a flat
+curve at the level it needs, on the active profile, and turns the curves
+on; for automatic it turns them off. Your own curves are saved first and
+put back afterwards.
+
+### CoolerControl
+
+Untested. [CoolerControl](https://gitlab.com/coolercontrol/coolercontrol)
+needs a login for every change. Make an access token once: in
+CoolerControl, open the **Access** menu → **Access Tokens**, create one
+with write access, and copy it. Then in the tray, **Settings → Fan app → CoolerControl
+access token…** and paste it. The tray keeps it in
+`~/.config/fah-tray/coolercontrol-token`, readable only by you.
+
+The tray changes only CoolerControl channels named "fan…" that can be set
+by hand, never pumps. CoolerControl's own Modes can also change those
+channels; the tray then counts that as your change.
+
+### Custom commands
+
+For any other fan app: **Settings → Fan app → Custom commands**, then the
+three command entries below it:
+
+- **Command to turn the fans up**: where it says `{percent}`, the level (1
+  to 100) is filled in; where it says `{rpm}`, the target speed in RPM (or
+  `max`). A command with `{rpm}` and no `{percent}` gets the speed
+  directly, so no measuring is needed for it.
+- **Command to put the fans back**: also run when the tray quits.
+- **Command to read the fans** (optional): it should print what the fans
+  are set to now. Without it, the tray cannot tell whether you changed the
+  fans yourself, and putting back always runs the command above.
+
+They run with `sh -c`, as you, so they must not need a password. Examples
+(untested; check the commands in your app's own documentation):
+
+| App | Turn up | Put back |
+| --- | --- | --- |
+| fw-fanctrl (Framework) | `fw-fanctrl use deaf` | `fw-fanctrl reset` |
+| TUXEDO Control Center | `busctl call com.tuxedocomputers.tccd /com/tuxedocomputers/tccd com.tuxedocomputers.tccd SetTempProfileById s ID` with the ID of a profile you made for folding | the same with your usual profile's ID |
+
+### Measuring the fan speeds
+
+Fan apps take a level in percent, but the same level spins different
+laptops at different speeds. **Settings → Measure fan speeds → Measure
+now…** finds out which speed each level gives on this laptop:
+
+- Plug in the charger first: measuring only runs on AC power, and
+  unplugging stops it.
+- After a warning, the fans spin up and down, loudly, for two or three
+  minutes. Folding goes on meanwhile.
+- **Stop measuring** in the same submenu stops it. Either way the fans go
+  back to how they were.
+
+Afterwards Settings shows each fan's top speed ("CPU fan up to 5,400 RPM
+(Max mode 6,100)"), and **Fans while folding** offers speeds up to it. The
+tray then turns a speed into levels, checks the real speed, and adjusts at
+most three times. Measure again after changing the fan app or cleaning the
+fans.
+
+If the tray wants a speed in RPM before you measured, it asks once whether
+to measure now. It never measures without asking.
+
+### Safety
+
+- The tray puts the fans back when it quits, at logout and at shutdown.
+- If it crashed or the laptop lost power while the fans were up, it
+  remembers that (`~/.local/state/fah-tray/fan-state.json`) and puts them
+  back at the next start, or within a minute while you are logged out if
+  **Run schedules when logged out** is on.
+- To put them back by hand at any time: choose Auto in your fan app.
