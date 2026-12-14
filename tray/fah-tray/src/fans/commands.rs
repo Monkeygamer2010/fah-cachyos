@@ -3,6 +3,7 @@
 //! would have been run.
 
 use std::io::{Read, Write};
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -65,9 +66,14 @@ impl Commands for RealCommands {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .map_err(|error| match error.kind() {
-                std::io::ErrorKind::NotFound => format!("{program} is not installed"),
-                _ => format!("could not start {program}: {error}"),
+            .map_err(|error| {
+                // A folder in PATH that cannot be read makes a missing
+                // program fail with "Permission denied" instead.
+                if error.kind() == std::io::ErrorKind::NotFound || !on_path(program) {
+                    format!("{program} is not installed")
+                } else {
+                    format!("could not start {program}: {error}")
+                }
             })?;
         // Write the input, then close it so the program sees its end.
         if let Some(mut stdin) = child.stdin.take() {
@@ -108,6 +114,17 @@ impl Commands for RealCommands {
             stderr: text(stderr),
         })
     }
+}
+
+/// True if `program` is a path that exists, or a name found in a folder
+/// in PATH.
+fn on_path(program: &str) -> bool {
+    if program.contains('/') {
+        return Path::new(program).exists();
+    }
+    std::env::var_os("PATH").is_some_and(|path| {
+        std::env::split_paths(&path).any(|folder| folder.join(program).exists())
+    })
 }
 
 /// Reads everything from `pipe` on a new thread.
@@ -263,6 +280,13 @@ mod tests {
             .run("fah-tray-no-such-program", &[], None)
             .unwrap_err();
         assert_eq!(problem, "fah-tray-no-such-program is not installed");
+    }
+
+    #[test]
+    fn programs_are_looked_for_in_path() {
+        assert!(on_path("sh"));
+        assert!(!on_path("fah-tray-no-such-program"));
+        assert!(!on_path("/nonexistent/fah-tray-no-such-program"));
     }
 
     #[test]
