@@ -110,13 +110,25 @@ fn read_reply(stream: &mut UnixStream) -> Result<Value, String> {
     read_reply_within(stream, TIME_LIMIT)
 }
 
-fn read_reply_within(stream: &mut UnixStream, limit: Duration) -> Result<Value, String> {
+/// What a reply is read from: DAMX's socket, or a stand-in in the tests.
+trait ReplySource: Read {
+    /// How long the next read may wait at most.
+    fn set_time_limit(&mut self, limit: Duration) -> std::io::Result<()>;
+}
+
+impl ReplySource for UnixStream {
+    fn set_time_limit(&mut self, limit: Duration) -> std::io::Result<()> {
+        self.set_read_timeout(Some(limit))
+    }
+}
+
+fn read_reply_within(stream: &mut impl ReplySource, limit: Duration) -> Result<Value, String> {
     let deadline = Instant::now() + limit;
     let mut bytes = Vec::new();
     let mut buffer = [0u8; 4096];
     loop {
         let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() || stream.set_read_timeout(Some(left)).is_err() {
+        if left.is_zero() || stream.set_time_limit(left).is_err() {
             return Err("DAMX's daemon did not answer in time".to_string());
         }
         let count = match stream.read(&mut buffer) {
@@ -124,6 +136,11 @@ fn read_reply_within(stream: &mut UnixStream, limit: Duration) -> Result<Value, 
             Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
                 return Err("DAMX's daemon did not answer in time".to_string());
             }
+            // A read with a time limit is not restarted after the process
+            // was stopped and continued (while the laptop suspends, say;
+            // see "man 7 signal"): it fails with "Interrupted system call".
+            // Nothing is lost: read again, within the same time limit.
+            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
             Err(error) => return Err(format!("lost DAMX's daemon: {error}")),
         };
         if count == 0 {
@@ -558,6 +575,42 @@ pub mod tests {
         assert!(
             problem.starts_with("DAMX's daemon is not running"),
             "{problem}"
+        );
+    }
+
+    /// A stand-in for DAMX's socket: each read gives the next piece, or
+    /// fails as given.
+    struct Pieces(Vec<std::io::Result<&'static [u8]>>);
+
+    impl Read for Pieces {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            if self.0.is_empty() {
+                return Ok(0);
+            }
+            let piece = self.0.remove(0)?;
+            buffer[..piece.len()].copy_from_slice(piece);
+            Ok(piece.len())
+        }
+    }
+
+    impl ReplySource for Pieces {
+        fn set_time_limit(&mut self, _limit: Duration) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_read_interrupted_while_the_laptop_suspends_reads_again() {
+        // The second read fails as a read with a time limit does after the
+        // process was stopped and continued; the rest still comes.
+        let mut socket = Pieces(vec![
+            Ok(b"{\"success\": tr"),
+            Err(std::io::Error::from(ErrorKind::Interrupted)),
+            Ok(b"ue, \"data\": {\"fan_speed\": \"0,0\"}}"),
+        ]);
+        assert_eq!(
+            read_reply_within(&mut socket, Duration::from_secs(5)),
+            Ok(json!({ "success": true, "data": { "fan_speed": "0,0" } }))
         );
     }
 
