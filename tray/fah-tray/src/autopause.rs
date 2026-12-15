@@ -214,7 +214,7 @@ impl AutoPause {
         self.resumed_by_us = false;
     }
 
-    /// Takes new settings from the Settings menu. Everything else stays as
+    /// Takes new settings from the settings window. Everything else stays as
     /// it is, so a pause in progress goes on under the new rules: a new
     /// resume delay counts from when the GPU became free, a new threshold
     /// or ignore list applies from the next reading.
@@ -1050,7 +1050,7 @@ mod tests {
         let t = Instant::now();
         play(&mut auto, t, 0, 10, &[("steam", 80)], false);
         play(&mut auto, t, 12, 20, &[("steam", 80)], true);
-        // Steam is still busy, then the user ignores it in the Settings menu
+        // Steam is still busy, then the user ignores it in the settings window
         // and shortens the resume delay: the pause goes on, and ends 10 s
         // after the first reading that no longer counts Steam.
         let config = Config {

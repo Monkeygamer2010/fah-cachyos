@@ -10,8 +10,8 @@ study diseases by simulating how proteins move. This repository packages the
 Folding@home v8 client for **Arch Linux and CachyOS**, built from
 Folding@home's official source code, and adds a **KDE Plasma tray icon**. The
 icon shows what folding is doing, pauses it while a game needs the NVIDIA
-GPU, can fold on a schedule, and has a Settings menu. On laptops, the client stops on battery so the
-NVIDIA GPU can sleep. See [Works on](#works-on) for which systems it is
+GPU, can fold on a schedule, and has a settings window. On laptops, the
+client stops on battery so the NVIDIA GPU can sleep. See [Works on](#works-on) for which systems it is
 for.
 
 If you run into a problem, especially with the tray icon, please
@@ -46,9 +46,11 @@ If you run into a problem, especially with the tray icon, please
     such as DAMX, and puts them back afterwards. Never on battery, and a
     change you make yourself wins. See
     [Fans while folding](docs/INSTALL.md#11-fans-while-folding).
-  - a **Settings menu** where every change applies at once: auto-pause and
-    its thresholds, ignored programs, notifications, a debug log, starting
-    folding at boot, starting the tray at login
+  - a **settings window** (Settings… in the tray menu) that stays open
+    while you change several things, and where every change applies at
+    once: auto-pause and its thresholds, ignored programs, the fans,
+    notifications, a debug log (and deleting it), starting folding at
+    boot, starting the tray at login
 - **Battery-friendly on laptops.** If you tell Folding@home not to fold on
   battery, the tray package stops the client when you unplug and starts it
   again when you plug in, so the NVIDIA GPU can power down. This is a

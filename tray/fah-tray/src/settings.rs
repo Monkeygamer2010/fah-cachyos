@@ -1,11 +1,11 @@
 //! Everything about each setting in one place: its name, a one-sentence
-//! description, the choices the Settings menu offers, the range a custom
+//! description, the choices the settings window offers, the range a custom
 //! value must be in, and how to check what someone typed.
 //!
-//! The menu (tray.rs), the dialogs (desktop.rs) and the comments in the
-//! config file (`file_text` below) all take the descriptions from here, and
-//! a test checks that README.md uses the same sentences, so they cannot
-//! drift apart.
+//! The settings window (settings_window.rs) and the comments in the config
+//! file (`file_text` below) both take the descriptions from here, and a
+//! test checks that README.md uses the same sentences, so they cannot drift
+//! apart.
 
 use crate::config::Config;
 use crate::fans::{self, AfterFolding, AppKind, Goal};
@@ -75,7 +75,7 @@ impl BootStart {
     }
 }
 
-/// What the user asked to change, from the menu or a dialog.
+/// What the user asked to change, in the settings window.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Change {
     Switch(Switch, bool),
@@ -98,7 +98,7 @@ pub enum Change {
 
 /// A secret, such as CoolerControl's access token. `{:?}` shows it as
 /// "<hidden>", so it never reaches the debug log (which people attach to
-/// bug reports) when the menu action carrying it is logged.
+/// bug reports) when the change carrying it is logged.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Secret(pub String);
 
@@ -108,8 +108,8 @@ impl std::fmt::Debug for Secret {
     }
 }
 
-/// The fan settings' names and descriptions. In the menu they are all in
-/// one submenu, "Fans".
+/// The fan settings' names and descriptions. In the settings window they
+/// are all in one group, "Fans".
 pub const FANS_GROUP_NAME: &str = "Fans";
 pub const FANS_GROUP_DESCRIPTION: &str =
     "Turn the laptop's fans up through your fan app while the client folds.";
@@ -124,6 +124,21 @@ pub const FAN_APP_DESCRIPTION: &str = "The app the tray asks to change the fans;
 pub const MEASURE_NAME: &str = "Measure fan speeds…";
 pub const MEASURE_DESCRIPTION: &str = "Spins the fans up and down for two or three minutes, on \
      AC power, to learn which RPM each level gives.";
+
+/// The warning before measuring the fan speeds.
+pub const MEASURE_WARNING: &str = "Measure the fan speeds now?\n\nThe fans will spin up and down, \
+     loudly, for two or three minutes, while the tray learns which speed in RPM each level gives \
+     on this laptop. Folding goes on meanwhile. Keep the laptop plugged in: unplugging the \
+     charger stops measuring. Afterwards the fans go back to how they are now.";
+
+/// What to do in CoolerControl to get an access token for the tray.
+pub const TOKEN_HELP: &str = "In CoolerControl, open the Access menu, then Access Tokens, and \
+     make a token with write access. Paste it here. The tray keeps it in a file only you can \
+     read.";
+
+/// A reminder under the custom commands.
+pub const COMMAND_HELP: &str = "Each command runs with sh -c, as you, without a password, so it \
+     must not need one.";
 
 /// The custom commands (fans/custom.rs).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -230,6 +245,65 @@ pub fn check_percent(text: &str) -> Result<u8, String> {
     }
 }
 
+/// Checks a pasted CoolerControl access token.
+pub fn check_coolercontrol_token(text: &str) -> Result<Secret, String> {
+    let token = text.trim();
+    if token.is_empty() || token.contains(char::is_whitespace) {
+        Err("Paste the access token as CoolerControl showed it, on one line.".to_string())
+    } else {
+        Ok(Secret(token.to_string()))
+    }
+}
+
+/// The question before "Reset to defaults", listing the defaults.
+pub fn reset_question() -> String {
+    let defaults = Config::default();
+    let numbers: Vec<String> = Number::ALL
+        .iter()
+        .map(|number| format!("{} {}", number.name(), number.show(number.get(&defaults))))
+        .collect();
+    format!(
+        "Reset all settings to their defaults?\n\nAuto-pause on, {}, no ignored programs, \
+         pause/resume notifications on, fans while folding off, fan app Auto-detect, debug log \
+         off. Starting at login and folding at boot are not changed.",
+        numbers.join(", ")
+    )
+}
+
+/// The question before "Delete debug log…". `debug_on`: the Debug log
+/// setting is on, so a new log starts at once.
+pub fn delete_log_question(debug_on: bool) -> String {
+    let mut text = "Delete the debug log?\n\nThe debug log, and the older copy the tray keeps \
+                    (debug.log.old), will be deleted and cannot be brought back."
+        .to_string();
+    if debug_on {
+        text.push_str(" Debug log is on, so a new log starts right away.");
+    }
+    text
+}
+
+/// Applies `change` to `config`. Starting at login, folding at boot and
+/// the access token are not kept in the settings file, so they change
+/// nothing here (app.rs handles them).
+pub fn apply(config: &mut Config, change: &Change) {
+    match change {
+        Change::Switch(switch, on) => switch.set(config, *on),
+        Change::Number(number, value) => number.set(config, *value),
+        Change::AddIgnored(name) => {
+            if !config.ignore.contains(name) {
+                config.ignore.push(name.clone());
+            }
+        }
+        Change::RemoveIgnored(name) => config.ignore.retain(|ignored| ignored != name),
+        Change::ResetToDefaults => *config = Config::default(),
+        Change::Fans(goal) => config.fans_while_folding = *goal,
+        Change::FansAfter(after) => config.fans_after_folding = *after,
+        Change::FanApp(kind) => config.fan_app = *kind,
+        Change::FanCommand(command, text) => command.set(config, text.clone()),
+        Change::CoolerControlToken(_) => {}
+    }
+}
+
 /// The name and description of the ignore list.
 pub const IGNORE_NAME: &str = "Ignored programs";
 pub const IGNORE_DESCRIPTION: &str = "Programs that never pause folding; a name ending in * matches every name starting with the rest.";
@@ -239,10 +313,10 @@ pub const IGNORE_DESCRIPTION: &str = "Programs that never pause folding; a name 
 const LONGEST_NAME: usize = 40;
 
 impl Number {
-    /// All of them, in menu order.
+    /// All of them, in the settings window's order.
     pub const ALL: [Number; 3] = [Number::Threshold, Number::Sustain, Number::ResumeDelay];
 
-    /// The name in the menu.
+    /// The name in the settings window.
     pub fn name(self) -> &'static str {
         match self {
             Number::Threshold => "GPU threshold",
@@ -273,7 +347,7 @@ impl Number {
         }
     }
 
-    /// The values offered in the menu.
+    /// The values offered in the settings window's list.
     pub fn choices(self) -> &'static [u64] {
         match self {
             Number::Threshold => &[3, 5, 6, 8, 10, 15, 20],
@@ -291,7 +365,7 @@ impl Number {
         }
     }
 
-    /// The unit, in words, for the dialog and the config file.
+    /// The unit, in words, for the settings window and the config file.
     pub fn unit_words(self) -> &'static str {
         match self {
             Number::Threshold => "percent",
@@ -318,7 +392,7 @@ impl Number {
         }
     }
 
-    /// A value as the menu shows it: "8%", "5 s", "2 min".
+    /// A value as the settings window shows it: "8%", "5 s", "2 min".
     pub fn show(self, value: u64) -> String {
         match self {
             Number::Threshold => format!("{value}%"),
@@ -327,8 +401,8 @@ impl Number {
         }
     }
 
-    /// Checks what someone typed in the "Custom…" dialog. Returns the value,
-    /// or a message saying what is wrong.
+    /// Checks a value chosen or typed ("Custom…") in the settings window.
+    /// Returns the value, or a message saying what is wrong.
     pub fn check(self, text: &str) -> Result<u64, String> {
         let (min, max) = self.range();
         let wanted = format!("Enter a whole number from {min} to {max}.");
@@ -343,7 +417,7 @@ impl Number {
 }
 
 impl Switch {
-    /// The name in the menu.
+    /// The name in the settings window.
     pub fn name(self) -> &'static str {
         match self {
             Switch::AutoPause => "Auto-pause",
@@ -381,6 +455,27 @@ impl Switch {
         }
     }
 
+    /// All of them, in the settings window's order.
+    pub const ALL: [Switch; 5] = [
+        Switch::AutoPause,
+        Switch::Notifications,
+        Switch::Debug,
+        Switch::BootStart,
+        Switch::Autostart,
+    ];
+
+    /// The name the settings window uses for it (the config file's name for
+    /// the three kept there).
+    pub fn key(self) -> &'static str {
+        match self {
+            Switch::AutoPause => "auto_pause",
+            Switch::Notifications => "notifications",
+            Switch::Debug => "debug",
+            Switch::Autostart => "autostart",
+            Switch::BootStart => "boot_start",
+        }
+    }
+
     /// Stores `on` in `config` (nothing for the two that are not kept there).
     pub fn set(self, config: &mut Config, on: bool) {
         match self {
@@ -392,7 +487,7 @@ impl Switch {
     }
 }
 
-/// Checks a program name typed in the "Add by name…" dialog. Returns the
+/// Checks a program name typed in the settings window ("Add"). Returns the
 /// name without surrounding spaces, or a message saying what is wrong.
 pub fn check_program_name(text: &str) -> Result<String, String> {
     let name = text.trim();
@@ -418,15 +513,15 @@ pub fn check_program_name(text: &str) -> Result<String, String> {
 
 /// The text of the config file for `config`: every setting with its
 /// description as a comment. Written on first run and whenever the
-/// Settings menu changes something; `config::parse` reads it back.
+/// settings window changes something; `config::parse` reads it back.
 pub fn file_text(config: &Config) -> String {
     let mut text = String::new();
     comment(
         &mut text,
-        "fah-tray settings. Changes made in the tray's Settings menu apply at once and \
-         rewrite this file. After editing it by hand, restart the tray:",
+        "fah-tray settings. Changes made in the tray's settings window (tray menu, \
+         Settings…) apply at once and rewrite this file. The tray also reads this file \
+         again within a second or two after you save it by hand.",
     );
-    text.push_str("#   pkill -x fah-tray; setsid -f fah-tray >/dev/null 2>&1\n");
 
     setting(
         &mut text,
@@ -587,7 +682,12 @@ mod tests {
         );
         assert!(text.contains("\ngpu_threshold_percent = 8\n"));
         assert!(text.contains("from 1 to 100."));
-        assert!(text.contains("#   pkill -x fah-tray; setsid -f fah-tray >/dev/null 2>&1"));
+        let words = text
+            .split_whitespace()
+            .filter(|word| *word != "#")
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(words.contains("The tray also reads this file again within a second or two"));
         assert!(text.contains("Read it with:\n#   tail -n 50 ~/.local/state/fah-tray/debug.log\n"));
         assert!(text.lines().all(|line| line.len() <= 76), "{text}");
     }
@@ -752,32 +852,79 @@ mod tests {
     }
 
     #[test]
-    fn the_readme_uses_the_same_descriptions() {
-        // Line breaks in README.md do not matter, only the words.
-        let words = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
-        let readme = words(include_str!("../../README.md"));
-        let mut descriptions: Vec<&str> = Number::ALL.iter().map(|n| n.description()).collect();
-        let switches = [
-            Switch::AutoPause,
-            Switch::Notifications,
-            Switch::Debug,
-            Switch::Autostart,
-            Switch::BootStart,
-        ];
-        descriptions.extend(switches.iter().map(|s| s.description()));
-        descriptions.push(IGNORE_DESCRIPTION);
-        descriptions.extend([
-            FANS_GROUP_DESCRIPTION,
-            FANS_DESCRIPTION,
-            FANS_AFTER_DESCRIPTION,
-            FAN_APP_DESCRIPTION,
-            MEASURE_DESCRIPTION,
-        ]);
-        for description in descriptions {
-            assert!(
-                readme.contains(&words(description)),
-                "README.md lacks: {description}"
-            );
-        }
+    fn applying_changes() {
+        let mut config = Config::default();
+        apply(&mut config, &Change::Number(Number::Sustain, 7));
+        apply(&mut config, &Change::AddIgnored("obs*".to_string()));
+        apply(&mut config, &Change::AddIgnored("obs*".to_string()));
+        apply(&mut config, &Change::AddIgnored("steam".to_string()));
+        apply(&mut config, &Change::RemoveIgnored("obs*".to_string()));
+        apply(&mut config, &Change::Switch(Switch::Debug, true));
+        apply(&mut config, &Change::Fans(Some(Goal::Rpm(6000))));
+        apply(&mut config, &Change::FanApp(AppKind::Custom));
+        apply(
+            &mut config,
+            &Change::FanCommand(FanCommand::Down, "myfans auto".to_string()),
+        );
+        assert_eq!(config.sustain_seconds, 7);
+        assert_eq!(config.ignore, ["steam"], "each name once");
+        assert!(config.debug);
+        assert_eq!(config.fans_while_folding, Some(Goal::Rpm(6000)));
+        assert_eq!(config.fan_command_down, "myfans auto");
+        // Not kept in the settings file: nothing changes here.
+        let before = config.clone();
+        apply(&mut config, &Change::Switch(Switch::Autostart, false));
+        apply(
+            &mut config,
+            &Change::CoolerControlToken(Secret("abc".to_string())),
+        );
+        assert_eq!(config, before);
+        apply(&mut config, &Change::ResetToDefaults);
+        assert_eq!(config, Config::default());
+    }
+
+    #[test]
+    fn checking_the_access_token() {
+        assert_eq!(
+            check_coolercontrol_token("  cc_123abc \n"),
+            Ok(Secret("cc_123abc".to_string()))
+        );
+        assert!(check_coolercontrol_token("").is_err());
+        assert!(check_coolercontrol_token("two words").is_err());
+        // The token never shows in `{:?}` (the debug log).
+        let change = Change::CoolerControlToken(Secret("cc_123abc".to_string()));
+        assert!(!format!("{change:?}").contains("cc_123abc"));
+    }
+
+    #[test]
+    fn the_questions_say_what_happens() {
+        let reset = reset_question();
+        assert!(
+            reset.contains("GPU threshold 8%, Pause after 5 s, Resume after 30 s"),
+            "{reset}"
+        );
+        assert!(reset.contains("Starting at login and folding at boot are not changed."));
+        let off = delete_log_question(false);
+        assert!(off.contains("cannot be brought back"), "{off}");
+        assert!(off.contains("debug.log.old"));
+        assert!(!off.contains("new log"));
+        assert!(
+            delete_log_question(true).ends_with("Debug log is on, so a new log starts right away.")
+        );
+    }
+
+    #[test]
+    fn every_switch_has_its_own_key() {
+        let keys: Vec<&str> = Switch::ALL.iter().map(|switch| switch.key()).collect();
+        assert_eq!(
+            keys,
+            [
+                "auto_pause",
+                "notifications",
+                "debug",
+                "boot_start",
+                "autostart"
+            ]
+        );
     }
 }

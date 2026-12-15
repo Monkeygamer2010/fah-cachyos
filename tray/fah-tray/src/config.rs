@@ -1,6 +1,6 @@
 //! Settings from ~/.config/fah-tray/config.toml, created with the defaults
-//! on first run and rewritten by the Settings menu (see settings.rs for
-//! what each setting means).
+//! on first run, rewritten by the settings window and read again when it
+//! is saved by hand (see settings.rs for what each setting means).
 
 use serde::{Deserialize, Deserializer};
 use std::ffi::OsString;
@@ -110,15 +110,25 @@ pub struct Paths {
     /// ~/.config/fah-tray/coolercontrol-token: CoolerControl's access
     /// token, readable only by you (fans/coolercontrol.rs).
     pub coolercontrol_token: Option<PathBuf>,
+    /// $XDG_RUNTIME_DIR (/run/user/<uid>), or the state directory if that
+    /// is not set: the settings window's two files, while it is open
+    /// (settings_window.rs).
+    pub runtime_dir: Option<PathBuf>,
 }
 
 impl Paths {
     /// The usual places, honouring $XDG_CONFIG_HOME and $XDG_STATE_HOME.
     pub fn for_this_user() -> Paths {
         let config = base_dir("XDG_CONFIG_HOME", ".config");
+        let state_dir = base_dir("XDG_STATE_HOME", ".local/state").map(|dir| dir.join("fah-tray"));
+        let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR")
+            .map(PathBuf::from)
+            .filter(|dir| dir.is_absolute())
+            .or_else(|| state_dir.clone());
         Paths {
             config_file: config.clone().map(|dir| dir.join("fah-tray/config.toml")),
-            state_dir: base_dir("XDG_STATE_HOME", ".local/state").map(|dir| dir.join("fah-tray")),
+            state_dir,
+            runtime_dir,
             schedule_file: config.clone().map(|dir| dir.join("fah-tray/schedule.toml")),
             cause_cache: crate::causes::cache_file(),
             autostart_file: config

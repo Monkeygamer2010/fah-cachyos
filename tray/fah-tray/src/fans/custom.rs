@@ -1,5 +1,5 @@
-//! Custom commands: the way to use any other fan app. You enter, in
-//! Settings, one command that turns the fans up and one that puts them
+//! Custom commands: the way to use any other fan app. You enter, in the
+//! settings window, one command that turns the fans up and one that puts them
 //! back, and optionally one that prints what the fans are set to now. They
 //! run with `sh -c`, as you, without a password (so they must not need one).
 //!
@@ -100,7 +100,7 @@ impl FanApp for Custom {
         };
         if rpm.is_none() && !max && self.commands.up.contains("{rpm}") {
             // Not filled in with nothing: measuring and levels in percent
-            // have no RPM (Settings refuses {percent} with {rpm}).
+            // have no RPM (the settings window refuses {percent} with {rpm}).
             return Err(
                 "your turn-up command needs a speed in RPM, and there is none here: use \
                  {percent} or {rpm}, not both"

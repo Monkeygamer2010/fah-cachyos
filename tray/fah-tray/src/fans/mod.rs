@@ -134,7 +134,7 @@ impl Goal {
         }
     }
 
-    /// As the menu and tooltip say it: "Max", "6,000 RPM", "70%".
+    /// As the settings window and tooltip say it: "Max", "6,000 RPM", "70%".
     pub fn words(self) -> String {
         match self {
             Goal::Max => "Max".to_string(),
@@ -257,7 +257,7 @@ pub struct Reading {
     /// socket file; NBFC: its process ID). A restart can put the fans back
     /// on its own, so it is treated like a wake from sleep.
     pub instance: Option<String>,
-    /// "DAMX 0.5.2", for Settings.
+    /// "DAMX 0.5.2", for the settings window.
     pub version: Option<String>,
 }
 
@@ -317,11 +317,11 @@ pub trait FanApp: Send {
     }
 }
 
-/// The fan apps the tray knows, and the choice in Settings.
+/// The fan apps the tray knows, and the choice in the settings window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum AppKind {
-    /// Use the first app found running (Settings shows which).
+    /// Use the first app found running (the settings window shows which).
     #[default]
     Auto,
     Damx,
@@ -333,7 +333,7 @@ pub enum AppKind {
 }
 
 impl AppKind {
-    /// The choices in Settings, in menu order.
+    /// The choices in the settings window, in order.
     pub const ALL: [AppKind; 6] = [
         AppKind::Auto,
         AppKind::Damx,
@@ -381,7 +381,7 @@ impl AppKind {
         matches!(self, AppKind::Damx | AppKind::Auto)
     }
 
-    /// The name with "(untested)" where that applies, for Settings.
+    /// The name with "(untested)" where that applies, for the settings window.
     pub fn menu_name(self) -> String {
         if self.tested() || self == AppKind::Custom {
             self.name().to_string()
@@ -431,7 +431,7 @@ impl Setup {
     }
 }
 
-/// What auto-detect (or the chosen app) found, for Settings.
+/// What auto-detect (or the chosen app) found, for the settings window.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Found {
     /// The app in use, if one answered.
@@ -441,7 +441,7 @@ pub struct Found {
     pub lines: Vec<String>,
 }
 
-/// Opens the app chosen in Settings, or with `AppKind::Auto` the first one
+/// Opens the app chosen in the settings window, or with `AppKind::Auto` the first one
 /// that answers. Returns the app and what was found.
 pub fn open(choice: AppKind, setup: &Setup) -> (Option<Box<dyn FanApp>>, Found) {
     let kinds: Vec<AppKind> = match choice {

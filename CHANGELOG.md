@@ -15,11 +15,36 @@ To update, see [Updating](docs/INSTALL.md#8-updating).
 
 ### Tray 0.5.0
 
+- **A settings window instead of the Settings menu.** On Plasma a tray menu
+  closes after every click, and a tray app cannot keep it open (Plasma
+  shows it as a plain Qt menu, which closes when an item is chosen), so
+  changing several settings meant opening the menu again each time. Now
+  **Settings…** in the tray menu opens one window with every setting and
+  action the menu had, in the same groups (Auto-pause, Fans, General) and
+  with the same one-line descriptions. It stays open until you close it,
+  and each change applies at once, as in the menu. Typed values (Custom…,
+  program names, commands, the CoolerControl token) apply when you press
+  Set, Add or Save token, and the window says in red why one was not
+  accepted. **Settings…** again brings the open window to the front. If it
+  cannot open, a notification says why and the settings file opens
+  instead. The kdialog dialogs for settings are gone; kdialog still asks
+  before a schedule is deleted. See
+  [tray/README.md](tray/README.md#the-settings-window).
+- **The settings file is read again after a hand edit**, within a second
+  or two, so a restart is no longer needed, and the settings window never
+  writes an old value over it: it only sends what you just changed.
+- **Delete debug log…** next to the Debug log setting: asks first, then
+  deletes `debug.log` and `debug.log.old` (nothing else) and says so in a
+  notification; with the debug log on, a new log starts right away.
+- **Stop measuring fans** in the tray menu while the fan speeds are being
+  measured, so measuring can be stopped without the window. **Measure
+  now…** is greyed out, with the reason, while measuring cannot start (on
+  battery, for example).
 - **Fans while folding**: the tray can turn the laptop's fans up while the
-  client folds, and put them back afterwards. New in the Settings menu,
+  client folds, and put them back afterwards. New in the settings window,
   all under **Fans**: **Fans while folding** (off, Max, or a speed in RPM),
   **After folding, fans go** (back to how they were, or to auto), **Fan
-  app** and **Measure fan speeds…**. The tooltip says what the fans do,
+  app** and **Measure fan speeds** (Measure now…). The tooltip says what the fans do,
   for example "Fans: 6,000 RPM (DAMX) until 5:00 PM", or "Fans: Max (DAMX)
   in a few seconds" while the tray waits after it starts, the laptop
   wakes or the charger changes. The debug log has a "fans:" line for
@@ -33,11 +58,12 @@ To update, see [Updating](docs/INSTALL.md#8-updating).
   untested), or **custom commands** of your own. Auto-detect picks the one
   that answers. The tray never writes to the fans itself and adds no
   password rule.
-- **Speeds in RPM**: **Measure fan speeds…** (on AC power, after a
+- **Speeds in RPM**: **Measure now…** (on AC power, after a
   warning; two or three minutes) finds out which RPM each fan level gives
   on your laptop. The tray then sets the level for the speed you chose,
   checks the real speed and corrects it a few times at most. Where the
-  speed cannot be read, the menu offers levels in percent instead.
+  speed cannot be read, the settings window offers levels in percent
+  instead.
 - **Schedules** choose for each window: the general setting, Max, a speed,
   or leave the fans alone. A window's fans go back at its end time, even
   while Finish keeps folding.

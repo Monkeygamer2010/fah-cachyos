@@ -22,13 +22,13 @@ depends=(
                  # fah-cachyos-client, which provides it
   glibc
   hicolor-icon-theme  # the icon directory our icons go into
-  kdialog     # the Settings menu's dialogs ("Custom…", "Add by name…", "Reset")
+  kdialog     # questions: deleting a schedule, a missed schedule
   libgcc
   libnotify   # notify-send
   python      # the battery check (extras/)
   python-websocket-client  # ...which reads the client's settings
-  qqc2-desktop-style  # the schedule editor's Plasma look
-  qt6-declarative     # qml6, which shows the schedule editor
+  qqc2-desktop-style  # the Plasma look of the settings window and schedule editor
+  qt6-declarative     # qml6, which shows the settings window and schedule editor
   systemd     # systemctl, loginctl
   xdg-utils   # xdg-open
 )
@@ -71,7 +71,9 @@ check() {
   export RUSTUP_TOOLCHAIN=stable
   export CARGO_TARGET_DIR=target
   # Unit tests only; the live test needs a running client (see README.md).
-  cargo test --frozen --all-features
+  # The settings window's own test runs too, offscreen in qml6;
+  # FAH_TRAY_QML_TESTS=1 makes it fail, not skip, if qml6 is missing.
+  FAH_TRAY_QML_TESTS=1 cargo test --frozen --all-features
 
   # The battery check's decisions, against the recording and made-up cases
   cd ../extras

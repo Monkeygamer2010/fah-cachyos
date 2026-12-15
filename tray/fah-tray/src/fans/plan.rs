@@ -187,7 +187,7 @@ pub struct Held {
     #[serde(default)]
     pub pending: bool,
     /// For custom commands: the commands that turned the fans up (they may
-    /// be changed in Settings before they are put back).
+    /// be changed in the settings window before they are put back).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub custom: Option<CustomCommands>,
 }

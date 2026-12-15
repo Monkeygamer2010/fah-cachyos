@@ -6,7 +6,7 @@
 //! Its daemon runs as root and answers on http://localhost:11987. Every call
 //! needs a login: the tray uses an access token that you make once in
 //! CoolerControl (Settings, Access Tokens, with write access) and paste
-//! into the tray's Settings; it is kept in a file only you can read, and
+//! into the tray's settings window; it is kept in a file only you can read, and
 //! handed to curl on its standard input, never on the command line where
 //! other users could see it.
 //!
@@ -78,7 +78,7 @@ pub struct CoolerControl {
     url: String,
     token: String,
     /// Where the token is kept: read again for every call, so a token you
-    /// replace in Settings is used at once.
+    /// replace in the settings window is used at once.
     token_file: Option<std::path::PathBuf>,
     /// Where the kernel lists listening sockets (/proc/net): the token is
     /// sent only to a port that root's service listens on. `None` in tests.

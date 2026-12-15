@@ -273,7 +273,8 @@ sudo systemctl enable --now fah-client
 ```
 
 `enable` is what makes it start at boot, whether or not the tray runs. The
-tray's Settings menu has "Start folding at boot" to change that later.
+tray's settings window (Settings… in its menu) has "Start folding at boot"
+to change that later.
 
 Open <https://v8-5.foldingathome.org/> in a browser on the same machine to
 sign in and configure folding. `fahctl` works too:

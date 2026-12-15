@@ -16,14 +16,21 @@
 //!
 //! It holds program names and busy percentages, resource group names and
 //! what the tray did; nothing else about you or the computer.
+//!
+//! "Delete debug log…" in the settings window deletes both files (`delete`
+//! below), and nothing else.
 
 use std::fs::{self, OpenOptions};
-use std::io::Write;
-use std::path::PathBuf;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Start a new log once the current one is bigger than this (in bytes).
 const MAX_SIZE: u64 = 1_000_000;
+
+/// The log's file name in the state directory, and the older copy's.
+pub const LOG_NAME: &str = "debug.log";
+pub const OLD_NAME: &str = "debug.log.old";
 
 /// Where to write, or nowhere.
 pub struct DebugLog {
@@ -35,7 +42,7 @@ impl DebugLog {
     /// A log in `state_dir` if `enabled`, otherwise one that writes nothing.
     pub fn new(state_dir: Option<PathBuf>, enabled: bool) -> DebugLog {
         let path = match state_dir {
-            Some(dir) if enabled => Some(dir.join("debug.log")),
+            Some(dir) if enabled => Some(dir.join(LOG_NAME)),
             _ => None,
         };
         DebugLog { path }
@@ -52,7 +59,7 @@ impl DebugLog {
         }
         // Too big: keep it as debug.log.old and start a new one.
         if fs::metadata(path).is_ok_and(|info| info.len() > MAX_SIZE) {
-            let _ = fs::rename(path, path.with_extension("log.old"));
+            let _ = fs::rename(path, path.with_file_name(OLD_NAME));
         }
         let file = OpenOptions::new().create(true).append(true).open(path);
         if let Ok(mut file) = file {
@@ -62,6 +69,30 @@ impl DebugLog {
             let _ = writeln!(file, "{} UTC  {message}", utc_time(seconds));
         }
     }
+}
+
+/// True if there is a debug log (or its older copy) in `state_dir`.
+pub fn exists(state_dir: &Path) -> bool {
+    [LOG_NAME, OLD_NAME]
+        .iter()
+        .any(|name| state_dir.join(name).exists())
+}
+
+/// Deletes the debug log and its older copy in `state_dir`, and nothing
+/// else. Returns the names of the files deleted (none if there were none),
+/// or what went wrong. A file that is a link is removed as a link: what it
+/// points to is not touched.
+pub fn delete(state_dir: &Path) -> Result<Vec<&'static str>, String> {
+    let mut deleted = Vec::new();
+    for name in [LOG_NAME, OLD_NAME] {
+        let path = state_dir.join(name);
+        match fs::remove_file(&path) {
+            Ok(()) => deleted.push(name),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(format!("{}: {error}", path.display())),
+        }
+    }
+    Ok(deleted)
 }
 
 /// Seconds since 1970 as "YYYY-MM-DD hh:mm:ss" in UTC.
@@ -123,6 +154,50 @@ mod tests {
         let old = fs::metadata(dir.join("debug.log.old")).unwrap().len();
         assert_eq!(old, MAX_SIZE + 1);
         let text = fs::read_to_string(dir.join("debug.log")).unwrap();
+        assert_eq!(text.lines().count(), 1);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn deleting_removes_the_log_and_its_older_copy_only() {
+        let dir =
+            std::env::temp_dir().join(format!("fah-tray-debuglog-delete-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        // Nothing there yet.
+        assert!(!exists(&dir));
+        assert_eq!(delete(&dir), Ok(Vec::new()));
+
+        for name in [
+            LOG_NAME,
+            OLD_NAME,
+            "pause.json",
+            "debug.log.bak",
+            "fan-memory.json",
+        ] {
+            fs::write(dir.join(name), "x").unwrap();
+        }
+        assert!(exists(&dir));
+        assert_eq!(delete(&dir), Ok(vec![LOG_NAME, OLD_NAME]));
+        assert!(!exists(&dir));
+        let mut left: Vec<String> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().to_string())
+            .collect();
+        left.sort();
+        assert_eq!(left, ["debug.log.bak", "fan-memory.json", "pause.json"]);
+
+        // A log that is a link: the link goes, the file it points to stays.
+        let elsewhere = dir.join("elsewhere.txt");
+        fs::write(&elsewhere, "keep me").unwrap();
+        std::os::unix::fs::symlink(&elsewhere, dir.join(LOG_NAME)).unwrap();
+        assert_eq!(delete(&dir), Ok(vec![LOG_NAME]));
+        assert_eq!(fs::read_to_string(&elsewhere).unwrap(), "keep me");
+
+        // On, a new log starts with the next line.
+        let log = DebugLog::new(Some(dir.clone()), true);
+        log.write("a new log starts here");
+        let text = fs::read_to_string(dir.join(LOG_NAME)).unwrap();
         assert_eq!(text.lines().count(), 1);
         fs::remove_dir_all(&dir).unwrap();
     }

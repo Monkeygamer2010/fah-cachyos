@@ -4,7 +4,7 @@
 //! The main loop (app.rs) sends it what the client does and which window
 //! is open about once a second; it checks every CHECK_EVERY seconds on its
 //! own thread, so a fan app that is slow to answer never holds up the tray
-//! menu. It reports back what the Settings menu and the tooltip should
+//! menu. It reports back what the settings window and the tooltip should
 //! show. The logged-out runner (runner.rs) uses the same `Worker` for one
 //! check a minute.
 //!
@@ -36,7 +36,7 @@ use crate::fans::{
     AfterFolding, AppKind, FanApp, Found, Goal, Reading, ScheduleFans, Setting, Setup, power,
 };
 use crate::scheduler::Doing;
-use crate::tray::FanView;
+use crate::settings_window::FanView;
 
 /// How often the fan thread checks.
 pub const CHECK_EVERY: i64 = 2;
@@ -170,7 +170,7 @@ impl FanLine {
             FanLine::HeldOff(why) => format!("Fans: not turned up: {why}"),
             FanLine::OnBattery => "Fans: not turned up on battery".to_string(),
             FanLine::NotMeasured => {
-                "Fans: not turned up: measure the fan speeds first (Settings → Fans)".to_string()
+                "Fans: not turned up: measure the fan speeds first (Settings… → Fans)".to_string()
             }
             FanLine::Soon { goal, app } => {
                 format!("Fans: {} ({app}) in a few seconds", goal.words())
@@ -565,8 +565,8 @@ impl Worker {
     }
 
     /// The fan app whose holds and put-backs are this worker's own: the one
-    /// in use, or, while it cannot be opened, the one chosen in Settings
-    /// (with auto-detect, `None` until one answers: then only custom
+    /// in use, or, while it cannot be opened, the one chosen in the settings
+    /// window (with auto-detect, `None` until one answers: then only custom
     /// commands' are known not to be its own).
     fn own_kind(&self) -> Option<AppKind> {
         match self.app.as_ref() {
@@ -1396,7 +1396,7 @@ impl Worker {
     /// Why no app can be used, in words.
     fn no_app_words(&self) -> String {
         match self.settings.app {
-            AppKind::Auto => "no fan app found (see Settings → Fans → Fan app)".to_string(),
+            AppKind::Auto => "no fan app found (see Settings… → Fans → Fan app)".to_string(),
             kind => self
                 .found
                 .lines
@@ -1406,7 +1406,39 @@ impl Worker {
         }
     }
 
-    /// What the Settings menu shows.
+    /// Why the fan speeds cannot be measured now, if they cannot.
+    /// `on_battery` is read just now when measuring starts; the settings
+    /// window gets it as last read, so it can grey out "Measure now…".
+    fn measure_problem(&self, on_battery: bool) -> Option<String> {
+        if !self.input.active {
+            Some(
+                "the schedules are still being run in the background (you were logged out a \
+                 moment ago); try again in a minute"
+                    .to_string(),
+            )
+        } else if self.app.is_none() {
+            Some(self.no_app_words())
+        } else if self.memory.restore.is_some() || !self.memory.others.is_empty() {
+            Some(
+                "the tray holds the fans up now, or still has to put them back; measure once they \
+                 are back"
+                    .to_string(),
+            )
+        } else if self.app.as_ref().is_some_and(|app| app.takes_rpm()) {
+            Some(
+                "your custom command takes a speed in RPM itself, so there is nothing to measure"
+                    .to_string(),
+            )
+        } else if self.sensors.is_empty() {
+            Some("no fan speed sensors were found on this computer".to_string())
+        } else if on_battery {
+            Some("the laptop runs on battery: plug in the charger first".to_string())
+        } else {
+            None
+        }
+    }
+
+    /// What the settings window shows.
     pub fn view(&self) -> FanView {
         let takes_rpm = self.app.as_ref().is_some_and(|app| app.takes_rpm());
         FanView {
@@ -1420,6 +1452,11 @@ impl Worker {
             no_rpm: (self.app.is_some() && self.sensors.is_empty() && !takes_rpm)
                 .then(|| "no fan speed sensors were found on this computer".to_string()),
             measuring: self.measuring.clone(),
+            cannot_measure: if self.measuring.is_some() {
+                None
+            } else {
+                self.measure_problem(self.battery == Some(true))
+            },
         }
     }
 
@@ -1597,31 +1634,7 @@ impl Worker {
                 ..FanReport::default()
             }));
         };
-        let problem = if !self.input.active {
-            Some(
-                "the schedules are still being run in the background (you were logged out a \
-                 moment ago); try again in a minute"
-                    .to_string(),
-            )
-        } else if self.app.is_none() {
-            Some(self.no_app_words())
-        } else if self.memory.restore.is_some() || !self.memory.others.is_empty() {
-            Some(
-                "the fans are still to be put back from before; measure once that is done"
-                    .to_string(),
-            )
-        } else if self.app.as_ref().is_some_and(|app| app.takes_rpm()) {
-            Some(
-                "your custom command takes a speed in RPM itself, so there is nothing to measure"
-                    .to_string(),
-            )
-        } else if self.sensors.is_empty() {
-            Some("no fan speed sensors were found on this computer".to_string())
-        } else if power::fans_on_battery(&self.places.power) {
-            Some("the laptop runs on battery: plug in the charger first".to_string())
-        } else {
-            None
-        };
+        let problem = self.measure_problem(power::fans_on_battery(&self.places.power));
         if let Some(problem) = problem {
             return tell(self, problem, log);
         }

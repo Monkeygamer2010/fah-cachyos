@@ -11,7 +11,8 @@
 //!   tray.rs    (menu clicks) +                         |  |
 //!   desktop.rs (systemctl)   +                         |  +--> Command channel --> client.rs
 //!   editor.rs  (schedules)   +                         |  |
-//!   fans/worker.rs (fans)   -+                         |  +--> fan channel (ToFans) --> fans/worker.rs
+//!   settings_window.rs       +                         |  +--> fan channel (ToFans) --> fans/worker.rs
+//!   fans/worker.rs (fans)   -+                         |  +--> state file --> settings_window.rs
 //!                                                      +-----> GPU control (on/off) --> gpu.rs
 //! ```
 
@@ -33,6 +34,7 @@ mod runner;
 mod schedule;
 mod scheduler;
 mod settings;
+mod settings_window;
 mod state;
 mod timetable;
 mod tray;
@@ -91,7 +93,7 @@ fn main() {
     }
 
     // The GPU monitor thread is started by the main loop (App::new, or when
-    // auto-pause is turned on in the Settings menu), and only if there is an
+    // auto-pause is turned on in the settings window), and only if there is an
     // NVIDIA GPU to watch.
     let gpu = if gpu::nvidia_gpu_present() {
         GpuMonitor::NotStarted

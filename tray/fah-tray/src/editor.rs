@@ -198,9 +198,10 @@ pub fn read_result(output: &str, causes: &[String]) -> Result<Option<Schedule>, 
     Ok(check.list.into_iter().next())
 }
 
-/// The style that makes the form look like KDE: Plasma's own, if its
-/// QML module is installed (qqc2-desktop-style), otherwise Qt's Fusion.
-fn style() -> &'static str {
+/// The style that makes the form (and the settings window) look like KDE:
+/// Plasma's own, if its QML module is installed (qqc2-desktop-style),
+/// otherwise Qt's Fusion.
+pub fn style() -> &'static str {
     if Path::new("/usr/lib/qt6/qml/org/kde/desktop").exists() {
         "org.kde.desktop"
     } else {

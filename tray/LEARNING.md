@@ -36,7 +36,8 @@ The design in one picture (also at the top of `main.rs`):
   tray.rs    (menu clicks) +                         |  |
   desktop.rs (systemctl)   +                         |  +--> Command channel --> client.rs
   editor.rs  (schedules)   +                         |  |
-  fans/worker.rs (fans)   -+                         |  +--> fan channel (ToFans) --> fans/worker.rs
+  settings_window.rs       +                         |  +--> fan channel (ToFans) --> fans/worker.rs
+  fans/worker.rs (fans)   -+                         |  +--> state file --> settings_window.rs
                                                      +-----> GPU control (on/off) --> gpu.rs
 ```
 
@@ -45,7 +46,7 @@ reads the file, `timetable.rs` and `scheduler.rs` decide, and `app.rs` acts
 once a second. While you are logged out, `runner.rs` does the same job
 once a minute, as a separate run of the same program
 (`fah-tray --run-schedule`). The fans have a thread of their own
-(`fans/worker.rs`, section 22), so a slow fan app never holds up the menu.
+(`fans/worker.rs`, section 23), so a slow fan app never holds up the menu.
 
 Several parts run at the same time on their own **threads**. They never
 share data; they send messages through **channels** to one main loop. That
@@ -403,10 +404,10 @@ if it holds an absolute path; the `_` arm covers everything else.
 
 ## 8. `src/settings.rs`: one place for every setting
 
-The Settings menu, the dialogs, the comments in the settings file and the
-README all describe the same settings. If each had its own copy of the
-words, they would soon disagree. So each setting's name, one-sentence
-description, menu choices and allowed range live here, once.
+The settings window, the comments in the settings file and the README all
+describe the same settings. If each had its own copy of the words, they
+would soon disagree. So each setting's name, one-sentence description,
+choices and allowed range live here, once.
 
 **Enums with methods.** `Number` (GPU threshold, Pause after, Resume after)
 and `Switch` (the on/off settings) are enums without data. Their methods
@@ -416,19 +417,20 @@ then points at every `match` that must handle it.
 
 **Getting and setting a field by name.** `number.get(&config)` and
 `number.set(&mut config, value)` pick the right field of `Config`, so the
-menu code can treat all three numbers the same way.
+window code can treat all three numbers the same way.
 
 **Checking input.** `Number::check` and `check_program_name` take what
 someone typed and return `Result<value, String>`: the value, or a sentence
-saying what is wrong, which the dialog shows. `text.trim().parse::<u64>()`
+saying what is wrong, which the settings window shows under the field. `text.trim().parse::<u64>()`
 turns text into a number (or fails), and `(min..=max).contains(&value)`
 checks the range. `..=` makes a range that includes its last number.
 
 **`Change`.** One enum describes every change the user can ask for
 (`Change::Number(Number::Threshold, 12)`, `Change::AddIgnored(name)`, …).
-The menu and the dialogs only *describe* a change and send it to the main
+The settings window only *describes* a change and sends it to the main
 loop; app.rs decides what it means. That is the same split as everywhere
-else in this program.
+else in this program. `apply` makes a change to a `Config` (a plain
+function, so a test can use it without the rest of the program).
 
 **An enum with a default.** `BootStart` (`Unknown`, `On`, `Off`,
 `Unavailable(reason)`) says whether the client starts at boot.
@@ -440,9 +442,10 @@ output.trim() { "enabled" => ..., "disabled" | "enabled-runtime" => ...,
 other => ... }`); `|` means "or", and `other` catches every other word and
 names it.
 
-**A test that reads the README.** `include_str!("../../README.md")` puts the
-README into the test program, and the test checks that every description
-appears in it word for word, so the documentation cannot fall behind.
+**A test that reads the README.** In `settings_window.rs`,
+`include_str!("../../README.md")` puts the README into the test program,
+and the test checks that every description the window shows appears in it
+word for word, so the documentation cannot fall behind.
 
 ## 9. `src/pause_file.rs`: remembering a pause
 
@@ -495,7 +498,7 @@ the monitor thread, so code that wants to talk to the monitor must first
 check that it runs: `let GpuMonitor::Running(control) = &self.gpu else {
 return; }`. `start_gpu_monitor` moves from `NotStarted` to `Running`, which
 happens at start-up if auto-pause is on, or later when you turn it on in the
-Settings menu.
+settings window.
 
 **Applying a settings change.** `change_setting` makes a changed copy of the
 config, and `use_config` swaps it in with `std::mem::replace`, which puts
@@ -505,13 +508,20 @@ with `resume`), switched on (create an `AutoPause`, start the monitor), new
 numbers (`AutoPause::set_settings`, which keeps a pause in progress), or the
 debug log switched. Finally `save_config` rewrites the file.
 
+**Noticing a hand edit.** `reload_config_if_edited` runs before every event:
+it asks the file system when the settings file last changed, how big it
+is and which inode it has (`file_stamp`), and reads the file again only
+when that differs from what the tray last read or wrote. So a change saved
+in a text editor is used within a second, and the next change from the
+settings window is made to the new settings, not to old ones.
+
 **`if let` with a condition.** `if let Some((note, at)) = &self.note &&
 self.now.duration_since(*at) < NOTE_TIME { ... }` matches *and* checks a
 condition in one `if`; both must hold. (These "let chains" need Rust's 2024
 edition, which this project uses.)
 
-**Tests that record what happened.** `notify` and `ask` are plain function
-pointers, which cannot remember anything themselves. The tests' versions
+**Tests that record what happened.** `notify` and `open_window` are plain
+function pointers, which cannot remember anything themselves. The tests' versions
 push into a `thread_local!` list instead: a variable that each test thread
 has its own copy of, so tests running at the same time do not see each
 other's notifications.
@@ -524,7 +534,8 @@ does nothing, so running the tests does not pop up notifications.
 The same goes for every other field that reaches outside the program:
 systemd (`read_boot`, `change_boot`, `read_logged_out`,
 `switch_logged_out`, `run_service`), the schedule lock, the browser
-(`open_url`), the GPU (`read_gpu`) and the dialogs. The tests never call
+(`open_url`), the GPU (`read_gpu`), the questions (`confirm`,
+`ask_missed`) and the settings window (`open_window`). The tests never call
 `App::new` themselves: they call `test_app`, which swaps *all* of them at
 once, so no test can forget one. (One did, once: on computers without
 the tray installed it failed now and then, whenever the real systemd's
@@ -570,7 +581,7 @@ does not come back from the function: a thread sends it later as
 `Event::BootStart`, and `handle_at` stores it like any other event.
 
 **Schedules, once a second.** `check_schedules` first needs the schedule
-lock (section 20): while a timer run holds it for a moment, the tray simply
+lock (section 21): while a timer run holds it for a moment, the tray simply
 tries again at the next event. Then, at most once a second (or at once
 after an edit), it calls `scheduler::check` and hands the result to
 `carry_out`, which sends the commands and notifications. `scheduled` is
@@ -601,25 +612,25 @@ FahTray| { ... }` moves `action` into the closure, so each item remembers
 its own action. Each click sends `action.clone()`: the closure must keep its
 own copy for the next click.
 
-**Menus made of menus.** The Settings menu uses three more of ksni's item
+**Menus made of menus.** The Schedule menu uses three more of ksni's item
 types. A `SubMenu` holds a `Vec` of items, which can contain further
 submenus. A `CheckmarkItem` shows a tick (`checked`); clicking it sends the
 opposite of what it shows. A `RadioGroup` is a list of choices of which one
 is `selected`; its `select` closure gets the *position* of the clicked
-choice, so `number_menu` keeps the values in a `Vec` (moved into the
-closure) and looks the position up there. A `StandardItem` with `enabled:
-false` is a grey line of text that cannot be clicked: `text()` uses that
-for the descriptions.
+choice, and `if_missed_menu` looks that position up in `IfMissed::ALL`. A
+`StandardItem` with `enabled: false` is a grey line of text that cannot be
+clicked: `text()` uses that for the descriptions.
 
-**Building a menu from small functions.** `settings_menu` calls
-`switch_menu`, `number_menu` and `ignore_menu` for the parts that look the
-same, each returning one `MenuItem`. The tests turn the finished menu back
-into indented lines of text (`tree`), so a whole menu can be compared with
-what it should look like.
+**Building a menu from small functions.** `schedule_menu` calls
+`schedule_entry`, `if_missed_menu` and `logged_out_menu`, each returning
+one `MenuItem`. The tests turn the finished menu back into indented lines
+of text (`tree`), so a whole menu can be compared with what it should look
+like.
 
-**Not waking the GPU for a menu.** "Add a program using the GPU now" is built
-from the last GPU reading that app.rs kept (`SettingsView::using_gpu`), never
-from a new one. Building a menu must not wake the laptop's GPU.
+**Why the settings are not in the menu.** Plasma shows a tray app's menu as
+a plain Qt menu, and a Qt menu closes as soon as an item is chosen. A
+settings menu had to be opened again for every change, so the menu has a
+single **Settings…** item that opens the settings window (section 20).
 
 **Where the async is.** Rust has a second way to do things at the same time:
 `async` functions and an "async runtime".
@@ -639,18 +650,17 @@ loop, for example while KDE's password dialog is open, so each command runs
 on a `thread::spawn`ed thread, and `systemctl` reports back through the event
 channel like everything else.
 
-**Dialogs.** `ask` runs `kdialog` the same way, on a thread of its own, and
-`.output()` collects what was typed. kdialog's exit status says whether the
-user pressed OK. `answer` loops: ask, check (settings.rs), and on a mistake
-show it with `kdialog --sorry` and ask again; Cancel ends it. A valid answer
-goes back to the main loop as `Event::Menu(MenuAction::Change(...))`, the
-same event a menu click sends. If kdialog is missing, `Command` fails with
+**Questions.** `confirm` runs `kdialog` the same way, on a thread of its
+own ("Delete the schedule “Evenings”?"), and `.output()` waits for the
+answer. kdialog's exit status says whether the user pressed the button or
+Cancel. A yes goes back to the main loop as an `Event::Menu(...)`, the same
+event a menu click sends. If kdialog is missing, `Command` fails with
 `ErrorKind::NotFound`, and a notification says so.
 
-**Pure functions for what can be tested.** `input_args` and `reset_args`
-only build the list of kdialog's arguments, and `check` only checks text.
-The tests call them directly; only the few lines that really start kdialog
-are left untested.
+**Pure functions for what can be tested.** `missed_notification_args` and
+`missed_dialog_args` only build the list of arguments for a question, and
+`missed_choice` only reads an answer. The tests call them directly; only
+the few lines that really start a program are left untested.
 
 **Starting at login.** `autostart_enabled` reads one small file and
 `set_autostart` writes or removes it. Their test does it all in a temporary
@@ -826,10 +836,64 @@ what it depends on changes. The functions in it are JavaScript. The
 overlap warnings are worked out there, while you type.
 
 **Waiting without freezing.** `open` runs everything on a thread of its
-own, like the dialogs in `desktop.rs`, and sends `Event::EditorDone` back
+own, like the questions in `desktop.rs`, and sends `Event::EditorDone` back
 to the main loop when the window closes.
 
-## 20. `src/runner.rs`: running while you are logged out
+## 20. `src/settings_window.rs` and `src/settings.qml`: the settings window
+
+The settings window is QML too, run by `qml6` like the schedule editor.
+The difference: it stays open while the tray goes on working, so the two
+must talk the whole time, not just once at the end.
+
+**Tray to window: a file.** `state_json` puts everything the window shows
+into one JSON text: every setting's name, description, value and choices,
+plus a few things only the window needs (`Extras`). After every event,
+`App::update_window` writes it to `/run/user/<uid>/fah-tray-settings.json`,
+but only when it changed, and always to a temporary file that is then
+renamed, so the window never reads half a file. The window reads the file
+four times a second with JavaScript's `XMLHttpRequest`. (QML has no other
+way to read a file. Qt only allows it for local files when the
+environment variable `QML_XHR_ALLOW_FILE_READ=1` is set, which `command`
+does.)
+
+**Window to tray: lines of text.** For each change you make, the window
+prints one line, `FAH-TRAY-CHANGE {"choose":"gpu_threshold_percent","value":"12"}`.
+`open` starts `qml6` with its output going into a pipe
+(`Stdio::piped()`), and `watch`, on a thread of its own, reads that pipe
+line by line with `BufReader::read_until` and sends each line to the main
+loop as `Event::SettingsWindow`. The main loop checks it with
+`read_message`, using the same checks as everything else (`Number::check`,
+`check_program_name`, …), and only then uses it. A refused change goes back
+to the window in the next state file (`Extras::problems`), which shows it
+in red.
+
+**Only what you did.** The window only sends a change when you act:
+`onActivated` of a list, `onToggled` of a checkbox, `onClicked` of a
+button. Those signals come from your mouse or keyboard, never from the
+window updating itself from the state file. That is why a setting changed
+elsewhere is never overwritten with an old value.
+
+**Hiding a secret.** The line with CoolerControl's token travels in
+`RawLine`, whose `Debug` (what `{:?}` prints) is written by hand to say
+`<a line from the settings window>`, so no log ever shows it.
+
+**Sharing a child process between threads.** The `Child` (the running
+`qml6`) is needed by two threads: `watch` waits for it to end, and the main
+loop kills it when the tray quits (`Stop::close`). `Arc<Mutex<Child>>`
+shares it: `Arc` lets two threads own it, `Mutex` lets only one use it at a
+time. `watch` never holds the lock while it waits; it asks `try_wait` every
+50 ms instead, so `close` never has to wait.
+
+**Testing a window without a screen.** With `QT_QPA_PLATFORM=offscreen`,
+Qt draws into memory instead of onto a screen. The test
+`the_window_loads_and_every_setting_comes_back_unchanged` starts the real
+window that way with the word `selftest`, and `runSelfTest` at the end of
+`settings.qml` then does what you would: it chooses every setting as it is
+shown, answers Cancel to each question and then Delete. The test reads the
+lines it printed, applies them to a copy of the settings with
+`settings::apply`, and checks that nothing changed.
+
+## 21. `src/runner.rs`: running while you are logged out
 
 **One program, two jobs.** `main` checks its first argument:
 `std::env::args().nth(1).as_deref() == Some("--run-schedule")`. If it is
@@ -858,7 +922,7 @@ test can feed it every answer systemd gives.
 warning or a notice. `journal_line` adds that prefix only then, so the
 same program prints plain lines in a terminal.
 
-## 21. `extras/`: the battery check (Python), and the timer
+## 22. `extras/`: the battery check (Python), and the timer
 
 Not Rust: the tray package also installs a small Python program, run as
 root by systemd, which stops the client on battery and starts it again on
@@ -871,10 +935,10 @@ that the Rust tests use.
 
 `fah-tray-schedule.timer` and `fah-tray-schedule.service` are two small
 systemd unit files: the timer starts the service at the start of every
-minute, and the service runs `fah-tray --run-schedule` (section 20). Each
+minute, and the service runs `fah-tray --run-schedule` (section 21). Each
 line has a comment saying what it does.
 
-## 22. `src/fans/`: fans while folding
+## 23. `src/fans/`: fans while folding
 
 The fan code is a folder of its own, a **module with submodules**:
 `src/fans/mod.rs` is the module, and each `pub mod damx;` line in it
@@ -997,10 +1061,12 @@ these options.
    Start in `state.rs`: add a field to `Unit`, fill it in `read_units`, and
    extend `fold_creates_a_running_cpu_unit_with_ppd`. Then show it in
    `app.rs` (`view`) and fix the test `tooltip_lines`.
-2. Make the poll interval a setting in the Settings menu (choices 1, 2, 5 s).
-   Add a `Number` variant in `settings.rs` and follow the compiler's errors
-   to every `match`; then add a field to `Config`, and pass the value to
-   `gpu.rs` (`monitor` needs it).
+2. Make the poll interval a setting in the settings window (choices 1, 2,
+   5 s). Add a `Number` variant in `settings.rs` and follow the compiler's
+   errors to every `match`; then add a field to `Config`, and pass the value
+   to `gpu.rs` (`monitor` needs it). The window shows every `Number` by
+   itself (`state_json`); the README test then asks for the new
+   description in README.md.
 3. Add a test to `autopause.rs` for a game whose GPU use drops below the
    threshold for one reading every 20 seconds. What should happen? Does it?
 4. Add a third ready-made schedule to the Schedule menu: "Nights, 11:00 PM
