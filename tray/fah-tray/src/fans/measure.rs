@@ -39,6 +39,8 @@ pub trait Probe {
     fn on_ac(&mut self) -> bool;
     /// Says how far it got, for the tooltip: "Measuring fan speeds: 40%".
     fn progress(&mut self, text: &str);
+    /// A line for the debug log: each step's level and speeds.
+    fn log(&mut self, line: String);
 }
 
 /// Why measuring stopped without a table.
@@ -207,6 +209,11 @@ fn step(
             break;
         }
     }
+    probe.log(format!(
+        "measuring step {done} of {total}, {}: {}",
+        setting.words(&[]),
+        speeds_words(measuring, &history, &missing)
+    ));
     if let Some(fan) =
         (0..count).position(|fan| history[fan].len() < 3 || taken - last_seen[fan] > 2)
     {
@@ -219,6 +226,29 @@ fn step(
         .into_iter()
         .map(|readings| readings.last().copied().unwrap_or(0))
         .collect())
+}
+
+/// Each fan's last speed in a step, for the debug log: "CPU fan 2,450 RPM,
+/// GPU fan 2,300 RPM (still changing)".
+fn speeds_words(measuring: &Measuring, history: &[Vec<u32>], missing: &[bool]) -> String {
+    measuring
+        .sensors
+        .iter()
+        .zip(history.iter().zip(missing))
+        .map(|(sensor, (readings, missing))| match readings.last() {
+            None => format!("{} no reading", sensor.label),
+            Some(rpm) => {
+                let mut words = format!("{} {} RPM", sensor.label, rpm::commas(*rpm));
+                if *missing {
+                    words.push_str(" (no reading at the end)");
+                } else if !rpm::settled(readings) {
+                    words.push_str(" (still changing)");
+                }
+                words
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// The next level to try when looking for the lowest spinning level: the
@@ -272,6 +302,7 @@ mod tests {
         waits: usize,
         sets: Vec<Setting>,
         progress: Vec<String>,
+        log: Vec<String>,
     }
 
     impl PretendLaptop {
@@ -289,6 +320,7 @@ mod tests {
                 waits: 0,
                 sets: Vec::new(),
                 progress: Vec::new(),
+                log: Vec::new(),
             }
         }
 
@@ -353,6 +385,9 @@ mod tests {
         fn progress(&mut self, text: &str) {
             self.progress.push(text.to_string());
         }
+        fn log(&mut self, line: String) {
+            self.log.push(line);
+        }
     }
 
     fn sensors() -> Vec<Sensor> {
@@ -376,6 +411,33 @@ mod tests {
             has_max_mode: true,
             now: 1_800_000_000,
         }
+    }
+
+    #[test]
+    fn every_step_is_logged_with_its_level_and_each_fan_s_speed() {
+        let mut laptop = PretendLaptop::new();
+        let sensors = sensors();
+        measure(&mut laptop, &damx(&sensors)).unwrap();
+        // One line per step, each with both fans.
+        assert_eq!(laptop.log.len(), laptop.sets.len(), "{:?}", laptop.log);
+        assert!(
+            laptop.log[0].starts_with("measuring step 1 of ")
+                && laptop.log[0].contains(", 10%: CPU fan 1,4")
+                && laptop.log[0].contains("RPM, GPU fan "),
+            "{}",
+            laptop.log[0]
+        );
+        let last = laptop.log.last().unwrap();
+        assert!(last.contains(", Max: CPU fan 6,"), "{last}");
+        // A failing step is logged too, before it fails.
+        let mut laptop = PretendLaptop::new();
+        laptop.gpu_sensor_answers_per_step = Some(3);
+        assert!(measure(&mut laptop, &damx(&sensors)).is_err());
+        assert!(
+            laptop.log[0].contains("GPU fan") && laptop.log[0].contains("(no reading at the end)"),
+            "{:?}",
+            laptop.log
+        );
     }
 
     #[test]

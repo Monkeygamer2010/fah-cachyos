@@ -32,7 +32,9 @@ use crate::fans::custom::CustomCommands;
 use crate::fans::measure::{self, Measuring, Probe, Stopped};
 use crate::fans::plan::{self, Action, Memory, Notice, Situation, WindowNow};
 use crate::fans::rpm::{self, Correction, Sensor, Steer, Table};
-use crate::fans::{AfterFolding, AppKind, FanApp, Found, Goal, Reading, Setting, Setup, power};
+use crate::fans::{
+    AfterFolding, AppKind, FanApp, Found, Goal, Reading, ScheduleFans, Setting, Setup, power,
+};
 use crate::scheduler::Doing;
 use crate::tray::FanView;
 
@@ -54,6 +56,41 @@ pub struct FanInput {
     pub active: bool,
 }
 
+impl FanInput {
+    /// For the debug log: "the client folds; schedule window Work (Max)
+    /// until 5:00 PM; the tray acts on the fans".
+    pub fn words(&self, time: &dyn Fn(i64) -> String) -> String {
+        let client = match self.doing {
+            Some(Doing::Folding) => "the client folds",
+            Some(Doing::Finishing) => "the client finishes its work units",
+            Some(Doing::Paused) => "the client is paused",
+            None => "the client is not running",
+        };
+        let window = match &self.window {
+            None => "no schedule window".to_string(),
+            Some(window) => format!(
+                "schedule window {} ({}){}",
+                window.schedule,
+                match window.fans {
+                    ScheduleFans::General => "the general setting".to_string(),
+                    ScheduleFans::Goal(goal) => goal.words(),
+                    ScheduleFans::Leave => "don't change the fans".to_string(),
+                },
+                window
+                    .until
+                    .map(|until| format!(" until {}", time(until)))
+                    .unwrap_or_default()
+            ),
+        };
+        let who = if self.active {
+            "the tray acts on the fans"
+        } else {
+            "the logged-out runner still acts on the fans"
+        };
+        format!("{client}; {window}; {who}")
+    }
+}
+
 /// The fan settings from the config file.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FanSettings {
@@ -63,14 +100,28 @@ pub struct FanSettings {
     pub custom: CustomCommands,
 }
 
+impl FanSettings {
+    /// For the debug log: "Fans while folding Max; after folding back to
+    /// how they were; fan app Auto-detect".
+    pub fn words(&self) -> String {
+        format!(
+            "Fans while folding {}; after folding {}; fan app {}",
+            self.general.map_or_else(|| "Off".to_string(), Goal::words),
+            self.after.name(),
+            self.app.name()
+        )
+    }
+}
+
 /// Messages to the fan thread.
 pub enum ToFans {
     Input(FanInput),
     Settings(FanSettings),
     Measure,
     StopMeasuring,
-    /// Put the fans back and end; says so on the sender when done.
-    Quit(Sender<()>),
+    /// Put the fans back and end; sends what it did (for the debug log)
+    /// on the sender when done.
+    Quit(Sender<Vec<String>>),
 }
 
 /// What the tooltip says about the fans.
@@ -93,6 +144,12 @@ pub enum FanLine {
     OnBattery,
     /// A speed in RPM is wanted, but the fan speeds were not measured yet.
     NotMeasured,
+    /// Wanted up, after the 20 seconds that follow a start, a wake or a
+    /// plug change: "Fans: Max (DAMX) in a few seconds".
+    Soon {
+        goal: Goal,
+        app: String,
+    },
     /// No fan app to ask, or it fails, and why.
     NoApp(String),
     /// Putting them back keeps failing, and why.
@@ -114,6 +171,9 @@ impl FanLine {
             FanLine::OnBattery => "Fans: not turned up on battery".to_string(),
             FanLine::NotMeasured => {
                 "Fans: not turned up: measure the fan speeds first (Settings)".to_string()
+            }
+            FanLine::Soon { goal, app } => {
+                format!("Fans: {} ({app}) in a few seconds", goal.words())
             }
             FanLine::NoApp(why) => format!("Fans: not turned up: {why}"),
             FanLine::PutBackFailing(why) => {
@@ -294,6 +354,14 @@ fn read_back(app: &mut dyn FanApp, asked: &Setting) -> Option<Setting> {
     app.read()
         .ok()
         .map(|reading| reading.setting.unwrap_or_else(|| asked.clone()))
+}
+
+/// A reading for the debug log: "Levels([30, 30])", or that there is none.
+fn setting_words(setting: Option<&Setting>) -> String {
+    match setting {
+        Some(setting) => format!("{setting:?}"),
+        None => "nothing it can read (Auto)".to_string(),
+    }
 }
 
 /// Where the tray holds the fans, as the app showed it: after the last
@@ -1292,6 +1360,29 @@ impl Worker {
         if let Some(Err(problem)) = reading {
             return FanLine::NoApp(problem.clone());
         }
+        // Waiting out the 20 seconds after a start, a wake or a plug change
+        // (what the app shows then is not taken as yours): up after that.
+        let settling = self
+            .memory
+            .settle_until
+            .is_some_and(|until| situation.now < until);
+        if let Some(want) = want
+            && settling
+            && self.blocked.is_none()
+            && self.memory.restore.is_none()
+        {
+            if self.target_for(want.goal).is_none() {
+                return FanLine::NotMeasured;
+            }
+            return FanLine::Soon {
+                goal: want.goal,
+                app: self
+                    .app
+                    .as_ref()
+                    .map_or("fan app", |app| app.kind().name())
+                    .to_string(),
+            };
+        }
         match &self.blocked {
             Some(line) => line.clone(),
             // Still held off from the last reading, while not read again.
@@ -1352,6 +1443,18 @@ impl Worker {
             ask_measure,
             log,
         })
+    }
+
+    /// A report with lines for the debug log that leaves the tooltip as it
+    /// is (a report sets the tooltip's fan line: an empty one would clear
+    /// it until something changed).
+    fn log_report(&self, log: Vec<String>) -> FanReport {
+        FanReport {
+            view: self.view(),
+            line: self.line.clone(),
+            log,
+            ..FanReport::default()
+        }
     }
 
     /// Writes the memory file when it changed.
@@ -1452,8 +1555,13 @@ impl Worker {
     /// while the logged-out runner does, it goes on doing so).
     pub fn quit(&mut self, now: i64) -> Vec<String> {
         let mut log = Vec::new();
-        if self.input.active && (self.memory.held.is_some() || self.memory.restore.is_some()) {
+        if !self.input.active {
+            log.push("quitting: the logged-out runner acts on the fans, not the tray".to_string());
+        } else if self.memory.held.is_some() || self.memory.restore.is_some() {
+            log.push("quitting: putting the fans back first".to_string());
             self.put_back_now(now, Instant::now() + PUT_BACK_NOW_FOR, &mut log);
+        } else {
+            log.push("quitting: nothing to put back".to_string());
         }
         log
     }
@@ -1530,7 +1638,7 @@ impl Worker {
                 return tell(self, format!("{problem}; the fans were not changed"), log);
             }
         };
-        let back = before.unwrap_or(Setting::Auto);
+        let back = before.clone().unwrap_or(Setting::Auto);
         // The fans go back to how they are now, whatever test level they
         // show (no put-back was waiting: see above).
         let mut record = plan::Restore::new(kind, back.clone(), None, now);
@@ -1547,6 +1655,7 @@ impl Worker {
         let app_fans = app.fan_names().len().max(1);
         let top_level = app.top_level();
         self.measuring = Some("Measuring fan speeds…".to_string());
+        let name = kind.name();
         let result = {
             let mut probe = WorkerProbe {
                 app: &mut *app,
@@ -1559,7 +1668,12 @@ impl Worker {
                 later,
                 second: self.places.second,
                 view: self.view(),
+                progress_text: "Measuring fan speeds…".to_string(),
             };
+            probe.log(format!(
+                "measuring: before, {name} shows {}; that goes back afterwards",
+                setting_words(before.as_ref())
+            ));
             let measuring = Measuring {
                 app: kind.key(),
                 sensors: &self.sensors,
@@ -1570,16 +1684,52 @@ impl Worker {
             };
             measure::measure(&mut probe, &measuring)
         };
-        // Put the fans back as they were before measuring.
-        let put_back = app.set(&back, None);
+        log.push(match &result {
+            Ok(table) => format!("measuring: done: {}", table.summary().join("; ")),
+            Err(Stopped::Cancelled) => "measuring: stopped before the end".to_string(),
+            Err(Stopped::Failed(problem)) => format!("measuring: failed: {problem}"),
+        });
+        // Put the fans back as they were before measuring, and see that
+        // the app shows them back.
+        log.push(format!("measuring: putting the fans back: {back:?}"));
+        let put_back = app.set(&back, None).and_then(|()| match app.read() {
+            Ok(Reading {
+                setting: Some(shown),
+                ..
+            }) if app.back(&shown, &back) => {
+                log.push(format!(
+                    "measuring: {name} shows {shown:?}: the fans are back"
+                ));
+                Ok(true)
+            }
+            Ok(Reading {
+                setting: Some(shown),
+                ..
+            }) => Err(format!("{name} shows {shown:?} afterwards, not {back:?}")),
+            Ok(Reading { setting: None, .. }) => {
+                log.push(format!(
+                    "measuring: {name} cannot say what it is set to: taken as back"
+                ));
+                Ok(true)
+            }
+            Err(problem) => {
+                log.push(format!(
+                    "measuring: {name} could not be read after putting back ({problem}): \
+                     checking again at the next check"
+                ));
+                Ok(false)
+            }
+        });
         self.app = Some(app);
         self.measuring = None;
         let ended = now.max(self::now());
         let put_back_problem = match put_back {
-            Ok(()) => {
+            Ok(true) => {
                 self.memory.restore = None;
                 None
             }
+            // Kept as it is: the next check reads the app and finishes it.
+            Ok(false) => None,
             Err(problem) => {
                 log.push(format!(
                     "putting the fans back after measuring failed: {problem}"
@@ -1626,6 +1776,9 @@ impl Worker {
         };
         // The tray's own level, if it had the fans up, is set again soon.
         self.memory.reconcile_due = self.memory.held.is_some();
+        // The minutes spent measuring were no sleep: the next check is not
+        // taken for a wake.
+        self.memory.last_check = None;
         self.save();
         self.asked_to_measure = false;
         self.blocked = None;
@@ -1651,6 +1804,22 @@ struct WorkerProbe<'a> {
     later: &'a mut VecDeque<ToFans>,
     second: Duration,
     view: FanView,
+    /// What the tooltip says now ("Measuring fan speeds: step 3 of 15 …").
+    progress_text: String,
+}
+
+impl WorkerProbe<'_> {
+    /// Sends what measuring shows now, with `log` for the debug log.
+    fn send(&mut self, log: Vec<String>) {
+        let mut view = self.view.clone();
+        view.measuring = Some(self.progress_text.clone());
+        let _ = self.events.send(Event::Fans(FanReport {
+            view,
+            line: FanLine::Measuring(self.progress_text.clone()),
+            log,
+            ..FanReport::default()
+        }));
+    }
 }
 
 impl Probe for WorkerProbe<'_> {
@@ -1693,13 +1862,12 @@ impl Probe for WorkerProbe<'_> {
     }
 
     fn progress(&mut self, text: &str) {
-        let mut view = self.view.clone();
-        view.measuring = Some(text.to_string());
-        let _ = self.events.send(Event::Fans(FanReport {
-            view,
-            line: FanLine::Measuring(text.to_string()),
-            ..FanReport::default()
-        }));
+        self.progress_text = text.to_string();
+        self.send(Vec::new());
+    }
+
+    fn log(&mut self, line: String) {
+        self.send(vec![line]);
     }
 }
 
@@ -1721,23 +1889,16 @@ pub fn run(mut worker: Worker, control: Receiver<ToFans>, events: Sender<Event>)
             Ok(ToFans::Settings(settings)) => {
                 let log = worker.use_settings(settings, now);
                 if !log.is_empty() {
-                    let _ = events.send(Event::Fans(FanReport {
-                        view: worker.view(),
-                        log,
-                        ..FanReport::default()
-                    }));
+                    let _ = events.send(Event::Fans(worker.log_report(log)));
                 }
                 last_check = 0;
             }
             Ok(ToFans::Measure) => worker.measure(now, &control, &events, &mut later),
             Ok(ToFans::StopMeasuring) => {}
             Ok(ToFans::Quit(done)) => {
-                let log = worker.quit(now);
-                let _ = events.send(Event::Fans(FanReport {
-                    log,
-                    ..FanReport::default()
-                }));
-                let _ = done.send(());
+                // Back to the tray, which writes them to the debug log
+                // before it exits (its main loop no longer reads events).
+                let _ = done.send(worker.quit(now));
                 return;
             }
             Err(RecvTimeoutError::Timeout) => {}
@@ -1787,6 +1948,8 @@ mod tests {
         /// Shows its setting in words of its own, as a custom read command
         /// does (never as the setting the tray asked for).
         as_text: bool,
+        /// Sets of exactly this setting say yes but change nothing.
+        ignore_setting: Option<Setting>,
         /// Compares channel by channel and is back only when every channel
         /// is, as CoolerControl does; with the second fan's channel gone,
         /// it shows and sets the first only.
@@ -1829,6 +1992,7 @@ mod tests {
                 fail_reads: 0,
                 blind_after_sets: None,
                 as_text: false,
+                ignore_setting: None,
                 per_channel: false,
                 second_gone: false,
                 hides_setting: false,
@@ -1913,6 +2077,10 @@ mod tests {
                     state.fail_reads = 1;
                 }
                 return Err("NBFC could not set fan 2".to_string());
+            }
+            if state.ignore_setting.as_ref() == Some(setting) {
+                state.sets.push(setting.clone());
+                return Ok(());
             }
             if state.second_gone
                 && let (Setting::Levels(new), Setting::Levels(old)) =
@@ -2068,13 +2236,17 @@ mod tests {
         }
 
         fn worker_as(dir: &TempDir, general: Option<Goal>, runs: Runs) -> Worker {
+            Rig::worker_in(dir.path(), general, runs)
+        }
+
+        fn worker_in(dir: &std::path::Path, general: Option<Goal>, runs: Runs) -> Worker {
             let places = Places {
-                memory_file: Some(dir.path().join("state").join(plan::MEMORY_FILE)),
-                table_file: Some(dir.path().join("state").join(rpm::TABLE_FILE)),
-                hwmon: dir.path().join("hwmon"),
-                power: dir.path().join("power"),
+                memory_file: Some(dir.join("state").join(plan::MEMORY_FILE)),
+                table_file: Some(dir.join("state").join(rpm::TABLE_FILE)),
+                hwmon: dir.join("hwmon"),
+                power: dir.join("power"),
                 setup: Setup {
-                    damx_socket: dir.path().join("DAMX.sock"),
+                    damx_socket: dir.join("DAMX.sock"),
                     nbfc_sockets: Vec::new(),
                     coolercontrol_url: String::new(),
                     coolercontrol_token_file: None,
@@ -3285,6 +3457,14 @@ mod tests {
     /// Measures with a fan follower thread (500 + 50 RPM per percent);
     /// `watch` runs at each set, with the fake's state.
     fn measure_with(rig: &mut Rig, watch: impl Fn(&mut Fake) + Send + 'static) -> Vec<String> {
+        measure_logged(rig, watch).0
+    }
+
+    /// Measures as measure_with, and also returns the debug log's lines.
+    fn measure_logged(
+        rig: &mut Rig,
+        watch: impl Fn(&mut Fake) + Send + 'static,
+    ) -> (Vec<String>, Vec<String>) {
         let hwmon = rig.dir.path().join("hwmon");
         let state = rig.state.clone();
         let (control_sender, control) = mpsc::channel();
@@ -3327,13 +3507,91 @@ mod tests {
         done.store(true, std::sync::atomic::Ordering::Relaxed);
         drop(control_sender);
         let _ = follower.join();
-        receiver
-            .try_iter()
-            .filter_map(|event| match event {
-                Event::Fans(report) => report.notice.map(|notice| notice.title),
-                _ => None,
-            })
-            .collect()
+        let mut notices = Vec::new();
+        let mut log = Vec::new();
+        for event in receiver.try_iter() {
+            if let Event::Fans(report) = event {
+                notices.extend(report.notice.map(|notice| notice.title));
+                log.extend(report.log);
+            }
+        }
+        (notices, log)
+    }
+
+    #[test]
+    fn the_tooltip_says_the_fans_go_up_after_the_wait_after_a_start() {
+        let mut rig = Rig::new(Some(Goal::Max));
+        rig.doing(Doing::Folding);
+        rig.run_for(2);
+        let soon = FanLine::Soon {
+            goal: Goal::Max,
+            app: "DAMX".to_string(),
+        };
+        assert_eq!(rig.line(), soon);
+        assert_eq!(
+            soon.text(&|_| String::new()).as_deref(),
+            Some("Fans: Max (DAMX) in a few seconds")
+        );
+        assert!(rig.sets().is_empty());
+        rig.run_for(30);
+        assert!(matches!(rig.line(), FanLine::Up { .. }), "{:?}", rig.line());
+        // A speed without a table says so at once, not after the wait.
+        let mut rig = Rig::new(Some(Goal::Rpm(3500)));
+        rig.doing(Doing::Folding);
+        rig.run_for(2);
+        assert_eq!(rig.line(), FanLine::NotMeasured);
+    }
+
+    #[test]
+    fn the_check_after_measuring_does_not_take_it_for_sleep() {
+        let mut rig = Rig::new(Some(Goal::Max));
+        rig.run_for(30);
+        measure_with(&mut rig, |_| {});
+        // Measuring took three minutes of the fan thread's time.
+        rig.now += 180;
+        rig.run_for(10);
+        let log: Vec<&String> = rig.reports.iter().flat_map(|report| &report.log).collect();
+        assert!(!log.iter().any(|line| line.contains("asleep")), "{log:#?}");
+    }
+
+    #[test]
+    fn measuring_is_logged_from_the_reading_before_to_the_put_back() {
+        let mut rig = Rig::new(None);
+        rig.state.lock().unwrap().setting = Setting::Levels(vec![25, 25]);
+        let (notices, log) = measure_logged(&mut rig, |_| {});
+        assert_eq!(notices, ["Fan speeds measured"]);
+        let find = |start: &str| {
+            log.iter()
+                .position(|line| line.starts_with(start))
+                .unwrap_or_else(|| panic!("no {start:?} in {log:#?}"))
+        };
+        let before = find("measuring: before, DAMX shows Levels([25, 25])");
+        let first = find("measuring step 1 of ");
+        let done = find("measuring: done: CPU fan up to ");
+        let putting = find("measuring: putting the fans back: Levels([25, 25])");
+        let back = find("measuring: DAMX shows Levels([25, 25]): the fans are back");
+        assert!(before < first && first < done && done < putting && putting < back);
+        assert!(log[first].contains("CPU fan") && log[first].contains("RPM"));
+    }
+
+    #[test]
+    fn a_put_back_after_measuring_that_does_not_show_is_a_failed_put_back() {
+        let mut rig = Rig::new(None);
+        {
+            let mut state = rig.state.lock().unwrap();
+            state.setting = Setting::Levels(vec![25, 25]);
+            // DAMX says yes to the put-back but keeps the last test level.
+            state.ignore_setting = Some(Setting::Levels(vec![25, 25]));
+        }
+        let (notices, log) = measure_logged(&mut rig, |_| {});
+        assert_eq!(notices, ["Fans not put back after measuring"]);
+        assert!(
+            log.iter()
+                .any(|line| line.contains("DAMX shows Max afterwards, not Levels([25, 25])")),
+            "{log:#?}"
+        );
+        // Kept, to be tried again.
+        assert!(plan::load(&memory_file(&rig)).restore.is_some());
     }
 
     #[test]

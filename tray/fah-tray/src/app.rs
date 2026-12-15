@@ -522,7 +522,17 @@ impl App {
         if let Some(fans) = self.fans.take() {
             let (done, wait) = mpsc::channel();
             if fans.send(ToFans::Quit(done)).is_ok() {
-                let _ = wait.recv_timeout(self.fan_quit_wait);
+                match wait.recv_timeout(self.fan_quit_wait) {
+                    Ok(lines) => {
+                        for line in lines {
+                            self.log.write(&format!("fans: {line}"));
+                        }
+                    }
+                    Err(_) => self.log.write(
+                        "fans: quitting: the fan thread did not say in time whether the fans \
+                         are back",
+                    ),
+                }
             }
         }
     }
@@ -1090,12 +1100,26 @@ impl App {
             window,
             active: self.schedule_lock.is_some(),
         };
-        let due = match &self.fan_input_sent {
-            Some((sent, at)) => {
-                *sent != input || self.now.duration_since(*at) >= Duration::from_secs(1)
-            }
-            None => true,
-        };
+        let changed = self
+            .fan_input_sent
+            .as_ref()
+            .is_none_or(|(sent, _)| *sent != input);
+        let due = changed
+            || self
+                .fan_input_sent
+                .as_ref()
+                .is_some_and(|(_, at)| self.now.duration_since(*at) >= Duration::from_secs(1));
+        if changed {
+            let clock = &self.clock;
+            let time = |moment: i64| {
+                let (_, minute) = localtime::local_day_and_minute(&LocalZone::now(), moment);
+                clock.show(minute)
+            };
+            self.log.write(&format!(
+                "fans: the tray tells the fan thread: {}",
+                input.words(&time)
+            ));
+        }
         if due {
             let _ = fans.send(ToFans::Input(input.clone()));
             self.fan_input_sent = Some((input, self.now));
@@ -1242,7 +1266,12 @@ impl App {
         if old.fan_settings() != self.config.fan_settings()
             && let Some(fans) = &self.fans
         {
-            let _ = fans.send(ToFans::Settings(self.config.fan_settings()));
+            let settings = self.config.fan_settings();
+            self.log.write(&format!(
+                "fans: the tray tells the fan thread: {}",
+                settings.words()
+            ));
+            let _ = fans.send(ToFans::Settings(settings));
         }
     }
 
@@ -4303,6 +4332,95 @@ mod tests {
             fan_messages()
                 .iter()
                 .any(|message| matches!(message, ToFans::Quit(_)))
+        );
+    }
+
+    /// Instead of the fan thread: answers Quit as it does after putting
+    /// the fans back.
+    fn answering_fans_start(
+        _places: Places,
+        _settings: FanSettings,
+        _events: Sender<Event>,
+    ) -> Option<Sender<ToFans>> {
+        let (sender, receiver) = mpsc::channel();
+        std::thread::spawn(move || {
+            for message in receiver {
+                if let ToFans::Quit(done) = message {
+                    let _ = done.send(vec![
+                        "quitting: putting the fans back first".to_string(),
+                        "fans put back (Auto)".to_string(),
+                    ]);
+                    return;
+                }
+            }
+        });
+        Some(sender)
+    }
+
+    #[test]
+    fn what_the_tray_tells_the_fan_thread_is_logged_when_it_changes() {
+        use crate::fans::Goal;
+        let dir = TempDir::new("fan-input-log");
+        let config = Config {
+            debug: true,
+            ..Config::default()
+        };
+        let (mut app, _commands, _control) = new_app_with(config, paths_in(&dir));
+        let mut state: serde_json::Value = serde_json::from_str(RECORDING).unwrap();
+        state["initial"]["groups"][""]["config"]["paused"] = json!(false);
+        connect(&mut app, state["initial"].clone());
+        // Sent again every second, but logged only when it changes.
+        for _ in 0..3 {
+            app.handle(Event::Tick);
+        }
+        change(&mut app, json!(["groups", "", "config", "paused", true]));
+        app.handle(Event::Tick);
+        app.handle(Event::Menu(MenuAction::Change(Change::Fans(Some(
+            Goal::Max,
+        )))));
+        let log = std::fs::read_to_string(dir.0.join("state/debug.log")).unwrap();
+        let inputs: Vec<&str> = log
+            .lines()
+            .filter_map(|line| line.split_once("fans: the tray tells the fan thread: the client"))
+            .map(|(_, rest)| rest)
+            .collect();
+        // Before connecting, folding, paused: once each.
+        assert_eq!(inputs.len(), 3, "{log}");
+        assert!(
+            inputs[0].starts_with(" is not running; no schedule window"),
+            "{log}"
+        );
+        assert!(inputs[1].starts_with(" folds; no schedule window"), "{log}");
+        assert!(
+            inputs[2].starts_with(" is paused; no schedule window"),
+            "{log}"
+        );
+        assert!(
+            log.contains(
+                "fans: the tray tells the fan thread: Fans while folding Max; after folding \
+                 back to how they were; fan app Auto-detect"
+            ),
+            "{log}"
+        );
+    }
+
+    #[test]
+    fn what_the_fans_did_at_quit_reaches_the_debug_log() {
+        let dir = TempDir::new("fan-quit-log");
+        let config = Config {
+            debug: true,
+            ..Config::default()
+        };
+        let (mut app, _commands, _control) = new_app_with(config, paths_in(&dir));
+        app.start_fans = answering_fans_start;
+        app.fan_quit_wait = Duration::from_secs(5);
+        app.handle(Event::Tick);
+        app.finish();
+        let log = std::fs::read_to_string(dir.0.join("state/debug.log")).unwrap();
+        assert!(
+            log.contains("fans: quitting: putting the fans back first")
+                && log.contains("fans: fans put back (Auto)"),
+            "{log}"
         );
     }
 
