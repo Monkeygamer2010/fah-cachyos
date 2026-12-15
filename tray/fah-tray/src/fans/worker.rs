@@ -1950,6 +1950,11 @@ mod tests {
         as_text: bool,
         /// Sets of exactly this setting say yes but change nothing.
         ignore_setting: Option<Setting>,
+        /// Fake fan sensors that follow each set at once (500 RPM plus 50
+        /// per percent, Max 6,100 and 5,900): no thread to lag behind.
+        follow_in: Option<PathBuf>,
+        /// Runs right after each set (to look at fan-state.json then).
+        on_set: Option<OnSet>,
         /// Compares channel by channel and is back only when every channel
         /// is, as CoolerControl does; with the second fan's channel gone,
         /// it shows and sets the first only.
@@ -1993,6 +1998,8 @@ mod tests {
                 blind_after_sets: None,
                 as_text: false,
                 ignore_setting: None,
+                follow_in: None,
+                on_set: None,
                 per_channel: false,
                 second_gone: false,
                 hides_setting: false,
@@ -2008,6 +2015,38 @@ mod tests {
                 down: false,
                 instance: 0,
                 reads: 0,
+            }
+        }
+    }
+
+    /// A test's hook, run right after each set.
+    type OnSet = Box<dyn Fn(&mut Fake) + Send>;
+
+    impl Fake {
+        /// The fake sensors follow the setting, and the test's hook runs.
+        fn after_set(&mut self) {
+            if let Some(hwmon) = self.follow_in.clone() {
+                match &self.setting {
+                    Setting::Levels(levels) => {
+                        for (fan, level) in levels.iter().enumerate() {
+                            let rpm = if *level < 5 {
+                                0
+                            } else {
+                                500 + 50 * u32::from(*level)
+                            };
+                            set_rpm(&hwmon, 0, fan as u32 + 1, rpm);
+                        }
+                    }
+                    Setting::Max => {
+                        set_rpm(&hwmon, 0, 1, 6100);
+                        set_rpm(&hwmon, 0, 2, 5900);
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(hook) = self.on_set.take() {
+                hook(self);
+                self.on_set = Some(hook);
             }
         }
     }
@@ -2080,6 +2119,7 @@ mod tests {
             }
             if state.ignore_setting.as_ref() == Some(setting) {
                 state.sets.push(setting.clone());
+                state.after_set();
                 return Ok(());
             }
             if state.second_gone
@@ -2101,6 +2141,7 @@ mod tests {
                 Some(sets) => state.blind_after_sets = Some(sets - 1),
                 None => {}
             }
+            state.after_set();
             Ok(())
         }
         fn same(&self, a: &Setting, b: &Setting) -> bool {
@@ -2533,40 +2574,18 @@ mod tests {
     #[test]
     fn measuring_through_the_worker_and_putting_the_fans_back() {
         let mut rig = Rig::new(None);
-        rig.state.lock().unwrap().setting = Setting::Levels(vec![25, 25]);
-        // The fans follow the level at once: 500 + 50 RPM per percent.
-        let hwmon = rig.dir.path().join("hwmon");
-        let state = rig.state.clone();
-        let (control_sender, control) = mpsc::channel();
+        {
+            let mut state = rig.state.lock().unwrap();
+            state.setting = Setting::Levels(vec![25, 25]);
+            // The fans follow the level at once: 500 + 50 RPM per percent.
+            state.follow_in = Some(rig.dir.path().join("hwmon"));
+        }
+        let (_control_sender, control) = mpsc::channel();
         let (events, receiver) = mpsc::channel();
-        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let stop = done.clone();
         rig.worker.places.second = Duration::from_millis(5);
-        let follower = thread::spawn(move || {
-            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
-                if let Setting::Levels(levels) = state.lock().unwrap().setting.clone() {
-                    for (fan, level) in levels.iter().enumerate() {
-                        let rpm = if *level < 5 {
-                            0
-                        } else {
-                            500 + 50 * u32::from(*level)
-                        };
-                        set_rpm(&hwmon, 0, fan as u32 + 1, rpm);
-                    }
-                }
-                if let Setting::Max = state.lock().unwrap().setting {
-                    set_rpm(&hwmon, 0, 1, 6100);
-                    set_rpm(&hwmon, 0, 2, 5900);
-                }
-                thread::sleep(Duration::from_millis(1));
-            }
-        });
         rig.worker.ensure_app(rig.now, &mut Vec::new());
         let mut later = VecDeque::new();
         rig.worker.measure(rig.now, &control, &events, &mut later);
-        done.store(true, std::sync::atomic::Ordering::Relaxed);
-        drop(control_sender);
-        let _ = follower.join();
         assert_eq!(rig.setting(), Setting::Levels(vec![25, 25]), "put back");
         let notices: Vec<Notice> = receiver
             .try_iter()
@@ -3465,48 +3484,17 @@ mod tests {
         rig: &mut Rig,
         watch: impl Fn(&mut Fake) + Send + 'static,
     ) -> (Vec<String>, Vec<String>) {
-        let hwmon = rig.dir.path().join("hwmon");
-        let state = rig.state.clone();
-        let (control_sender, control) = mpsc::channel();
+        {
+            let mut state = rig.state.lock().unwrap();
+            state.follow_in = Some(rig.dir.path().join("hwmon"));
+            state.on_set = Some(Box::new(watch));
+        }
+        let (_control_sender, control) = mpsc::channel();
         let (events, receiver) = mpsc::channel();
-        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let stop = done.clone();
         rig.worker.places.second = Duration::from_millis(5);
-        let follower = thread::spawn(move || {
-            let mut seen = 0;
-            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
-                let mut fake = state.lock().unwrap();
-                if fake.sets.len() != seen {
-                    seen = fake.sets.len();
-                    watch(&mut fake);
-                }
-                match fake.setting.clone() {
-                    Setting::Levels(levels) => {
-                        for (fan, level) in levels.iter().enumerate() {
-                            let rpm = if *level < 5 {
-                                0
-                            } else {
-                                500 + 50 * u32::from(*level)
-                            };
-                            set_rpm(&hwmon, 0, fan as u32 + 1, rpm);
-                        }
-                    }
-                    Setting::Max => {
-                        set_rpm(&hwmon, 0, 1, 6100);
-                        set_rpm(&hwmon, 0, 2, 5900);
-                    }
-                    _ => {}
-                }
-                drop(fake);
-                thread::sleep(Duration::from_millis(1));
-            }
-        });
         rig.worker.ensure_app(rig.now, &mut Vec::new());
         let mut later = VecDeque::new();
         rig.worker.measure(rig.now, &control, &events, &mut later);
-        done.store(true, std::sync::atomic::Ordering::Relaxed);
-        drop(control_sender);
-        let _ = follower.join();
         let mut notices = Vec::new();
         let mut log = Vec::new();
         for event in receiver.try_iter() {
