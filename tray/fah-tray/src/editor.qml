@@ -545,7 +545,7 @@ ApplicationWindow {
                       + "both fans; a fan that cannot spin that fast runs at its own top speed."
                       + (input.fans.top ? "" : (fansInPercent
                           ? " The fan speeds cannot be read here, so a level is in percent."
-                          : " Measure the fan speeds in Settings to reach speeds exactly."))
+                          : " Measure the fan speeds (Settings → Fans) to reach speeds exactly."))
             }
 
             CheckBox {

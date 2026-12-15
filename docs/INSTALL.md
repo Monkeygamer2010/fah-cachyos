@@ -308,6 +308,8 @@ them in `~/.config/fah-tray/config.toml`:
   choose **Custom…** to type one.
 - **Ignored programs**: programs that never pause folding. Remove one with a
   click, add one that is using the GPU right now, or add one by name.
+- **Fans**: everything about turning the fans up while folding (see
+  [Fans while folding](#11-fans-while-folding)).
 - **Pause/resume notifications** and **Debug log** (with **Open debug log**).
 - **Start folding at boot**: whether the client starts when the computer
   starts. Changing it asks for your password. Turning it off does not stop
@@ -759,7 +761,7 @@ tooltip names:
 
 Hover over the tray icon: a line starting with "Fans:" says why.
 
-- **"no fan app found"**: open **Settings → Fan app**. Its submenu lists
+- **"no fan app found"**: open **Settings → Fans → Fan app**. Its submenu lists
   what was tried and why it cannot be used. For DAMX, check that its
   daemon runs:
 
@@ -768,7 +770,7 @@ Hover over the tray icon: a line starting with "Fans:" says why.
   ```
 
 - **"measure the fan speeds first"**: a speed in RPM needs the table from
-  **Settings → Measure fan speeds** (see
+  **Settings → Fans → Measure fan speeds** (see
   [Measuring](#measuring-the-fan-speeds)). Max works without it.
 - **"on battery"**: the fans are never turned up on battery.
 - **"DAMX is in its Quiet profile"**: choose another profile in DAMX
@@ -908,11 +910,11 @@ Some of them can still be used through [custom commands](#custom-commands).
 
 To start:
 
-1. **Settings → Fan app**: leave it on **Auto-detect**, or choose your app.
-   The submenu shows what was found.
-2. **Settings → Measure fan speeds → Measure now…**, with the charger
-   plugged in (see [Measuring](#measuring-the-fan-speeds)).
-3. **Settings → Fans while folding**: choose Max or a speed in RPM.
+1. **Settings → Fans → Fan app**: leave it on **Auto-detect**, or choose
+   your app. The submenu shows what was found.
+2. **Settings → Fans → Measure fan speeds → Measure now…**, with the
+   charger plugged in (see [Measuring](#measuring-the-fan-speeds)).
+3. **Settings → Fans → Fans while folding**: choose Max or a speed in RPM.
 4. Optional: in the [schedule editor](#6-using-the-tray), a schedule's
    **Fans** choice: the general setting, Max, a speed, or "Don't change the
    fans".
@@ -990,8 +992,9 @@ shows them in percent, so a level can come back a percent off.
 Untested. [CoolerControl](https://gitlab.com/coolercontrol/coolercontrol)
 needs a login for every change. Make an access token once: in
 CoolerControl, open the **Access** menu → **Access Tokens**, create one
-with write access, and copy it. Then in the tray, **Settings → Fan app → CoolerControl
-access token…** and paste it. The tray keeps it in
+with write access, and copy it. Then in the tray, open **Settings → Fans →
+Fan app**, choose **CoolerControl**, then **CoolerControl access token…**
+(shown only while CoolerControl is chosen) and paste it. The tray keeps it in
 `~/.config/fah-tray/coolercontrol-token`, readable only by you.
 
 The tray changes only CoolerControl channels named "fan…" that can be set
@@ -1010,8 +1013,8 @@ new token pasted in Settings is used at once.
 
 ### Custom commands
 
-For any other fan app: **Settings → Fan app → Custom commands**, then the
-three command entries below it:
+For any other fan app: **Settings → Fans → Fan app → Custom commands**,
+then the three command entries that appear below it:
 
 - **Command to turn the fans up**: where it says `{percent}`, the level (1
   to 100) is filled in; where it says `{rpm}`, the target speed in RPM (or
@@ -1038,8 +1041,8 @@ They run with `sh -c`, as you, so they must not need a password. Examples
 ### Measuring the fan speeds
 
 Fan apps take a level in percent, but the same level spins different
-laptops at different speeds. **Settings → Measure fan speeds → Measure
-now…** finds out which speed each level gives on this laptop:
+laptops at different speeds. **Settings → Fans → Measure fan speeds →
+Measure now…** finds out which speed each level gives on this laptop:
 
 - Plug in the charger first: measuring only runs on AC power, and
   unplugging stops it. (On a laptop that only reports USB-C chargers, the

@@ -16,11 +16,15 @@ To update, see [Updating](docs/INSTALL.md#8-updating).
 ### Tray 0.5.0
 
 - **Fans while folding**: the tray can turn the laptop's fans up while the
-  client folds, and put them back afterwards. New in the Settings menu:
-  **Fans while folding** (off, Max, or a speed in RPM), **After folding,
-  fans go** (back to how they were, or to auto), **Fan app** and **Measure
-  fan speeds…**. The tooltip says what the fans do, for example "Fans:
-  6,000 RPM (DAMX) until 5:00 PM". See
+  client folds, and put them back afterwards. New in the Settings menu,
+  all under **Fans**: **Fans while folding** (off, Max, or a speed in RPM),
+  **After folding, fans go** (back to how they were, or to auto), **Fan
+  app** and **Measure fan speeds…**. The tooltip says what the fans do,
+  for example "Fans: 6,000 RPM (DAMX) until 5:00 PM", or "Fans: Max (DAMX)
+  in a few seconds" while the tray waits after it starts, the laptop
+  wakes or the charger changes. The debug log has a "fans:" line for
+  each change and why, for measuring step by step, for what the tray
+  tells the fan thread, and for the put-back when the tray quits. See
   [docs/INSTALL.md](docs/INSTALL.md#11-fans-while-folding).
 - **Through a fan-control app** that already runs as a system service and
   needs no password: **DAMX** (tested, on an Acer Nitro with the

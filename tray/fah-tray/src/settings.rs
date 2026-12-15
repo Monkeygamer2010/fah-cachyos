@@ -108,20 +108,22 @@ impl std::fmt::Debug for Secret {
     }
 }
 
-/// The fan settings' names and descriptions.
+/// The fan settings' names and descriptions. In the menu they are all in
+/// one submenu, "Fans".
+pub const FANS_GROUP_NAME: &str = "Fans";
+pub const FANS_GROUP_DESCRIPTION: &str =
+    "Turn the laptop's fans up through your fan app while the client folds.";
 pub const FANS_NAME: &str = "Fans while folding";
-pub const FANS_DESCRIPTION: &str = "Turn the laptop's fans up through your fan app while the \
-     client folds, and put them back about a minute after it stops; schedules can choose their \
-     own.";
+pub const FANS_DESCRIPTION: &str = "How fast the fans run while the client folds; schedules can \
+     choose their own.";
 pub const FANS_AFTER_NAME: &str = "After folding, fans go";
-pub const FANS_AFTER_DESCRIPTION: &str = "Where the fans go when folding stops: back to how they \
-     were before the tray turned them up, or to the fan app's automatic mode.";
+pub const FANS_AFTER_DESCRIPTION: &str = "Where the fans go about a minute after folding stops.";
 pub const FAN_APP_NAME: &str = "Fan app";
-pub const FAN_APP_DESCRIPTION: &str = "The fan-control app the tray asks to change the fans; only \
-     DAMX has been tried on a real laptop, the others are marked untested.";
+pub const FAN_APP_DESCRIPTION: &str = "The app the tray asks to change the fans; only DAMX has \
+     been tried on a real laptop.";
 pub const MEASURE_NAME: &str = "Measure fan speeds…";
-pub const MEASURE_DESCRIPTION: &str = "Spins the fans up and down for two or three minutes (only \
-     on AC power) to learn which RPM each level gives on this laptop.";
+pub const MEASURE_DESCRIPTION: &str = "Spins the fans up and down for two or three minutes, on \
+     AC power, to learn which RPM each level gives.";
 
 /// The custom commands (fans/custom.rs).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -364,8 +366,8 @@ impl Switch {
                  always show."
             }
             Switch::Debug => {
-                "Write what auto-pause sees and does to a log file, to find out why it paused or \
-                 did not resume."
+                "Write what the tray sees and does (auto-pause, schedules, fans) to a log file, \
+                 to find out why something happened."
             }
             Switch::Autostart => {
                 "Start this tray icon when you log in to Plasma; whether folding itself starts \
@@ -765,6 +767,7 @@ mod tests {
         descriptions.extend(switches.iter().map(|s| s.description()));
         descriptions.push(IGNORE_DESCRIPTION);
         descriptions.extend([
+            FANS_GROUP_DESCRIPTION,
             FANS_DESCRIPTION,
             FANS_AFTER_DESCRIPTION,
             FAN_APP_DESCRIPTION,

@@ -479,7 +479,7 @@ pub fn open(choice: AppKind, setup: &Setup) -> (Option<Box<dyn FanApp>>, Found) 
 fn not_set_up(kind: AppKind) -> &'static str {
     match kind {
         AppKind::Nbfc => "not running (no service socket)",
-        AppKind::CoolerControl => "no access token yet (see Settings)",
+        AppKind::CoolerControl => "no access token yet (choose CoolerControl above to enter one)",
         AppKind::Custom => "no commands entered yet",
         _ => "not available",
     }
@@ -569,7 +569,7 @@ mod tests {
         );
         assert_eq!(
             found.lines[2],
-            "CoolerControl (untested): no access token yet (see Settings)"
+            "CoolerControl (untested): no access token yet (choose CoolerControl above to enter one)"
         );
         assert_eq!(
             found.lines[3],

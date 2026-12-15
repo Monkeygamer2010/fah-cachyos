@@ -170,7 +170,7 @@ impl FanLine {
             FanLine::HeldOff(why) => format!("Fans: not turned up: {why}"),
             FanLine::OnBattery => "Fans: not turned up on battery".to_string(),
             FanLine::NotMeasured => {
-                "Fans: not turned up: measure the fan speeds first (Settings)".to_string()
+                "Fans: not turned up: measure the fan speeds first (Settings → Fans)".to_string()
             }
             FanLine::Soon { goal, app } => {
                 format!("Fans: {} ({app}) in a few seconds", goal.words())
@@ -1396,7 +1396,7 @@ impl Worker {
     /// Why no app can be used, in words.
     fn no_app_words(&self) -> String {
         match self.settings.app {
-            AppKind::Auto => "no fan app found (see Settings, Fan app)".to_string(),
+            AppKind::Auto => "no fan app found (see Settings → Fans → Fan app)".to_string(),
             kind => self
                 .found
                 .lines
