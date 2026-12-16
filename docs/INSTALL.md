@@ -668,6 +668,36 @@ connections. Wait a moment and try again.
 
   `suspended` means asleep, `active` means awake.
 
+### The laptop won't sleep while folding
+
+That is the client's own setting, **Keep Awake**, not the tray. It is on by
+default: while a work unit folds and the laptop runs on AC power, the client
+asks systemd not to let the computer sleep. The client package's polkit
+rule (`/usr/share/polkit-1/rules.d/10-fah-client.rules`, from Folding@home)
+allows the client's own user to do that without a password. To see it:
+
+```bash
+systemd-inhibit --list
+```
+
+While the client holds it, the list has a line for `fah-client` with
+"Prevent system sleep" (WHAT `sleep`, MODE `block`).
+
+- **When it lets go:** the client checks every two seconds and allows sleep
+  again about 30 seconds after nothing folds any more (you paused,
+  auto-pause or a schedule paused, or the last work unit finished), or
+  about 30 seconds after you unplug the charger. It only knows the laptop
+  is on battery when Linux reports its charger as "Mains"
+  (`/sys/class/power_supply/*/type`), as most laptops do; one that only
+  reports USB-C chargers counts as never on battery, and stays awake
+  while folding on battery too.
+- **To let the laptop sleep while folding:** in Web Control, open your
+  machine, click the cog ("Edit machine settings"), turn off **Keep
+  Awake** under Scheduling, and press **Save**. It is a setting of each
+  resource group: if you made more than one, unlock the advanced settings
+  (the lock icon) to choose each group, and turn it off in each. `fahctl`
+  cannot change it.
+
 ### Auto-pause does not pause for a game
 
 - **Is folding running on the NVIDIA GPU?** Auto-pause only watches the GPU
@@ -916,8 +946,9 @@ battery. See [tray/README.md](../tray/README.md#fans-while-folding) for every
 rule.
 
 The tray works with these apps. Only DAMX has been tried on a real laptop;
-the others are built from their source code and marked "untested" in the
-menu.
+the others are built from their source code, tested only against
+stand-ins, and marked "untested" in the settings window. Custom commands
+are untested too.
 
 | Fan app | Laptops | Set it up |
 | --- | --- | --- |
@@ -925,7 +956,7 @@ menu.
 | [NBFC-Linux](#nbfc-linux) (untested) | many laptops | its service runs, with a model config |
 | [asusctl](#asusctl) (untested) | ASUS | your user is in the `wheel` (or `users`) group |
 | [CoolerControl](#coolercontrol) (untested) | many computers | an access token |
-| [Custom commands](#custom-commands) | anything else | two commands of your own |
+| [Custom commands](#custom-commands) (untested) | anything else | two commands of your own |
 
 Other popular apps are not built in, because a normal user cannot set a
 fan level with them without typing a password each time

@@ -456,7 +456,7 @@ password, the same way the app's own window does:
 | [NBFC-Linux](https://github.com/nbfc-linux/nbfc-linux) | its service's socket, `/run/nbfc_service.socket` | untested |
 | [asusctl](https://gitlab.com/asus-linux/asusctl) (ASUS) | its command, `asusctl`: a flat fan curve on the active profile | untested |
 | [CoolerControl](https://gitlab.com/coolercontrol/coolercontrol) | its web API on `localhost:11987`, with an access token you make once | untested |
-| Custom commands | two commands of your own, for any other app | — |
+| Custom commands | two commands of your own, for any other app | untested (only against stand-ins) |
 
 "Untested" means built from the app's source code and tested against
 stand-ins, not on a real computer. Apps that need a password every time,
