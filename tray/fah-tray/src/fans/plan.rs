@@ -115,6 +115,9 @@ pub struct Situation {
     /// The waiting put-back is for somewhere the app does not show now
     /// (another asusctl profile than the one it puts back).
     pub put_back_elsewhere: bool,
+    /// The goal wanted now cannot be set: a speed in RPM, but the fan
+    /// speeds were not measured.
+    pub goal_unmeasured: bool,
 }
 
 /// Who wants the fans up.
@@ -519,11 +522,14 @@ pub fn decide(
         // profile): ending it would raise this one on the other's saved
         // state, with this one's own never saved; it goes first. And only
         // on a reading of this check, which says where the app is now.
+        // Nor while the goal cannot be set (a speed without a table): the
+        // fans would stay up with nothing left to put them back.
         let wanted_again = want.is_some()
             && !situation.on_battery
             && held_off.is_none()
             && restore.only_if.is_some()
             && !situation.put_back_elsewhere
+            && !situation.goal_unmeasured
             && read.is_some();
         if wanted_again && !memory.hands_off {
             // Up again before it was done: what it would have put back is
@@ -719,10 +725,17 @@ pub fn tried(
 /// Reads the memory file; a missing or unreadable one means nothing to
 /// remember.
 pub fn load(path: &Path) -> Memory {
-    fs::read_to_string(path)
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_default()
+    load_checked(path).unwrap_or_default()
+}
+
+/// Reads the memory file: an empty memory if there is none yet, or what is
+/// wrong with one that is there but cannot be read.
+pub fn load_checked(path: &Path) -> Result<Memory, String> {
+    match fs::read_to_string(path) {
+        Ok(text) => serde_json::from_str(&text).map_err(|error| error.to_string()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Memory::default()),
+        Err(error) => Err(error.to_string()),
+    }
 }
 
 /// Writes the memory file (a temporary file first, then renamed).
@@ -790,6 +803,7 @@ mod tests {
                     disturbed: false,
                     gap: GAP,
                     put_back_elsewhere: false,
+                    goal_unmeasured: false,
                 },
                 last_read: None,
             }

@@ -402,6 +402,12 @@ pub struct Worker {
     /// A write would go elsewhere than where the tray holds the fans
     /// (FanApp::covers): said once.
     elsewhere: bool,
+    /// The earlier record could not be read and was moved aside: said at
+    /// the first check.
+    unreadable: Option<Notice>,
+    /// The earlier record could not be read nor moved aside: nothing is
+    /// saved over it (so the fans are not turned up either).
+    record_problem: Option<String>,
 }
 
 /// Now, in seconds since 1970.
@@ -413,12 +419,43 @@ pub fn now() -> i64 {
 
 impl Worker {
     pub fn new(places: Places, settings: FanSettings, open: Open, runs: Runs) -> Worker {
-        let memory = places
-            .memory_file
-            .as_deref()
-            .map(plan::load)
-            .unwrap_or_default();
+        // A record that is there but cannot be read may still say what to
+        // put back: it is moved aside, never written over, and you are
+        // told. If it cannot even be moved, nothing is written in its place.
+        let mut unreadable = None;
+        let mut record_problem = None;
+        let memory = match places.memory_file.as_deref() {
+            Some(path) => match plan::load_checked(path) {
+                Ok(memory) => memory,
+                Err(problem) => {
+                    let aside = path.with_extension("json.unreadable");
+                    match std::fs::rename(path, &aside) {
+                        Ok(()) => {
+                            unreadable = Some(Notice {
+                                title: "Earlier fan record unreadable".to_string(),
+                                body: format!(
+                                    "The tray could not read what it had done to the fans \
+                                 ({problem}); it is kept as {}. Check in your fan app that \
+                                 the fans are as you want them.",
+                                    aside.display()
+                                ),
+                            })
+                        }
+                        Err(error) => {
+                            record_problem = Some(format!(
+                                "{} cannot be read ({problem}) or moved aside ({error})",
+                                path.display()
+                            ))
+                        }
+                    }
+                    Memory::default()
+                }
+            },
+            None => Memory::default(),
+        };
         Worker {
+            unreadable,
+            record_problem,
             places,
             settings,
             input: FanInput::default(),
@@ -670,6 +707,10 @@ impl Worker {
         if !self.input.active || self.measuring.is_some() {
             return None;
         }
+        if let Some(unreadable) = self.unreadable.take() {
+            log.push(unreadable.body.clone());
+            notice = Some(unreadable);
+        }
         self.ensure_app(now, &mut log);
         // A table measured with other sensors than the ones found now (they
         // were not there yet when the app was found), or a sensor that does
@@ -709,6 +750,7 @@ impl Worker {
             disturbed,
             gap: self.runs.gap(),
             put_back_elsewhere: false,
+            goal_unmeasured: false,
         };
         if plan::observe(&mut self.memory, &situation) {
             log.push("a gap between checks: the computer was asleep".to_string());
@@ -771,6 +813,9 @@ impl Worker {
             }
         }
         situation.put_back_elsewhere = self.put_back_elsewhere();
+        situation.goal_unmeasured = want
+            .as_ref()
+            .is_some_and(|want| self.target_for(want.goal).is_none());
         let app = self.app.as_ref()?;
         let outcome = {
             let app = &**app;
@@ -1504,6 +1549,9 @@ impl Worker {
         if self.memory == self.saved {
             return Ok(());
         }
+        if let Some(problem) = &self.record_problem {
+            return Err(problem.clone());
+        }
         // Without a state folder (HOME not set) nothing could be put back
         // after a crash: that counts as a failed save.
         let Some(path) = &self.places.memory_file else {
@@ -1642,9 +1690,35 @@ impl Worker {
             return;
         };
         let kind = app.kind();
-        // What to put back afterwards. If the app cannot be read, nothing
-        // is changed: the fans could not be put back as they were.
+        // What to put back afterwards. If the app cannot be read, or does
+        // not say how the fans are set, nothing is changed: the fans could
+        // not be put back as they were. (Custom commands without a read
+        // command never can say: they put back with their own command.)
+        // Nor in a profile that keeps the fans quiet (DAMX's Quiet).
         let before = match app.read() {
+            Ok(Reading {
+                hold_off: Some(why),
+                ..
+            }) => {
+                self.app = Some(app);
+                return tell(
+                    self,
+                    format!("{why}: choose another profile first; the fans were not changed"),
+                    log,
+                );
+            }
+            Ok(Reading { setting: None, .. }) if app.shows_setting() => {
+                self.app = Some(app);
+                return tell(
+                    self,
+                    format!(
+                        "{} did not say how the fans are set now, so they could not be put \
+                         back afterwards; the fans were not changed",
+                        kind.name()
+                    ),
+                    log,
+                );
+            }
             Ok(reading) => reading.setting,
             Err(problem) => {
                 self.app = Some(app);
@@ -1703,39 +1777,66 @@ impl Worker {
             Err(Stopped::Failed(problem)) => format!("measuring: failed: {problem}"),
         });
         // Put the fans back as they were before measuring, and see that
-        // the app shows them back.
-        log.push(format!("measuring: putting the fans back: {back:?}"));
-        let put_back = app.set(&back, None).and_then(|()| match app.read() {
+        // the app shows them back. Not in a profile that keeps the fans
+        // quiet (you chose DAMX's Quiet meanwhile): the put-back waits, and
+        // is done like any other once that ends.
+        let quiet = match app.read() {
             Ok(Reading {
-                setting: Some(shown),
+                hold_off: Some(why),
                 ..
-            }) if app.back(&shown, &back) => {
-                log.push(format!(
-                    "measuring: {name} shows {shown:?}: the fans are back"
-                ));
-                Ok(true)
-            }
-            Ok(Reading {
-                setting: Some(shown),
-                ..
-            }) => Err(format!("{name} shows {shown:?} afterwards, not {back:?}")),
-            Ok(Reading { setting: None, .. }) => {
-                log.push(format!(
-                    "measuring: {name} cannot say what it is set to: taken as back"
-                ));
-                Ok(true)
-            }
-            Err(problem) => {
-                log.push(format!(
-                    "measuring: {name} could not be read after putting back ({problem}): \
+            }) => Some(why),
+            _ => None,
+        };
+        if let Some(why) = &quiet {
+            log.push(format!(
+                "measuring: not putting the fans back now ({why}): later"
+            ));
+        } else {
+            log.push(format!("measuring: putting the fans back: {back:?}"));
+        }
+        let put_back = if quiet.is_some() {
+            Ok(false)
+        } else {
+            app.set(&back, None).and_then(|()| match app.read() {
+                Ok(Reading {
+                    setting: Some(shown),
+                    ..
+                }) if app.back(&shown, &back) => {
+                    log.push(format!(
+                        "measuring: {name} shows {shown:?}: the fans are back"
+                    ));
+                    Ok(true)
+                }
+                Ok(Reading {
+                    setting: Some(shown),
+                    ..
+                }) => Err(format!("{name} shows {shown:?} afterwards, not {back:?}")),
+                Ok(Reading { setting: None, .. }) => {
+                    log.push(format!(
+                        "measuring: {name} cannot say what it is set to: taken as back"
+                    ));
+                    Ok(true)
+                }
+                Err(problem) => {
+                    log.push(format!(
+                        "measuring: {name} could not be read after putting back ({problem}): \
                      checking again at the next check"
-                ));
-                Ok(false)
-            }
-        });
+                    ));
+                    Ok(false)
+                }
+            })
+        };
         self.app = Some(app);
         self.measuring = None;
         let ended = now.max(self::now());
+        // Not confirmed yet (Quiet, or the app could not be read after):
+        // the notice must not say the fans are back.
+        let unconfirmed = matches!(put_back, Ok(false));
+        let back_words = if unconfirmed {
+            "The tray checks the fans again and puts them back as soon as it can."
+        } else {
+            "The fans are back to how they were."
+        };
         let put_back_problem = match put_back {
             Ok(true) => {
                 self.memory.restore = None;
@@ -1780,11 +1881,11 @@ impl Worker {
             }
             (Err(Stopped::Cancelled), None) => Notice {
                 title: "Measuring stopped".to_string(),
-                body: "The fans are back to how they were.".to_string(),
+                body: back_words.to_string(),
             },
             (Err(Stopped::Failed(problem)), None) => Notice {
                 title: "Fan speeds not measured".to_string(),
-                body: format!("{problem}. The fans are back to how they were."),
+                body: format!("{problem}. {back_words}"),
             },
         };
         // The tray's own level, if it had the fans up, is set again soon.
@@ -1837,6 +1938,15 @@ impl WorkerProbe<'_> {
 
 impl Probe for WorkerProbe<'_> {
     fn set(&mut self, setting: &Setting) -> Result<(), String> {
+        // Not a single test level more once the app keeps the fans quiet
+        // (you chose DAMX's Quiet meanwhile): measuring stops.
+        if let Ok(Reading {
+            hold_off: Some(why),
+            ..
+        }) = self.app.read()
+        {
+            return Err(why);
+        }
         // Measuring sets the same level on every fan of the app.
         let setting = match setting {
             Setting::Levels(levels) => {
@@ -2538,6 +2648,73 @@ mod tests {
         let saved = plan::load(&rig.dir.path().join("state").join(plan::MEMORY_FILE));
         assert_eq!(saved.restore, None);
         assert_eq!(saved.held, None);
+    }
+
+    #[test]
+    fn a_waiting_put_back_stays_when_the_new_goal_cannot_be_set() {
+        // Up to Max while folding; putting them back fails (DAMX's "Invalid
+        // argument"), so a put-back waits.
+        let mut rig = Rig::new(Some(Goal::Max));
+        rig.state.lock().unwrap().setting = Setting::Levels(vec![30, 30]);
+        rig.run_for(30);
+        rig.doing(Doing::Folding);
+        rig.run_for(30);
+        assert_eq!(rig.setting(), Setting::Max);
+        rig.state.lock().unwrap().fail_sets = 100;
+        rig.doing(Doing::Paused);
+        rig.run_for(120);
+        assert!(rig.worker.memory.restore.is_some());
+        assert_eq!(rig.setting(), Setting::Max);
+
+        // Folding again, now for a speed in RPM, but the fan speeds were
+        // never measured: the tray cannot set that speed.
+        let settings = FanSettings {
+            general: Some(Goal::Rpm(5000)),
+            ..FanSettings::default()
+        };
+        rig.worker.use_settings(settings, rig.now);
+        rig.doing(Doing::Folding);
+        rig.run_for(10);
+        // The put-back still waits, so quitting still puts the fans back.
+        assert!(
+            rig.worker.memory.restore.is_some(),
+            "the fans are left at Max with nothing to put them back"
+        );
+        rig.state.lock().unwrap().fail_sets = 0;
+        rig.worker.quit(rig.now);
+        assert_eq!(rig.setting(), Setting::Levels(vec![30, 30]));
+    }
+
+    #[test]
+    fn an_unreadable_record_is_kept_aside_not_written_over() {
+        let mut rig = Rig::new(Some(Goal::Max));
+        let file = rig.dir.path().join("state").join(plan::MEMORY_FILE);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, "{\"restore\": not json").unwrap();
+        rig.worker = Rig::worker(&rig.dir, Some(Goal::Max));
+        rig.run_for(4);
+        let aside = file.with_extension("json.unreadable");
+        assert_eq!(
+            std::fs::read_to_string(&aside).unwrap_or_default(),
+            "{\"restore\": not json",
+            "the old record must not be lost"
+        );
+        let notices: Vec<&Notice> = rig
+            .reports
+            .iter()
+            .filter_map(|report| report.notice.as_ref())
+            .collect();
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert!(
+            notices[0].body.contains("fan-state.json.unreadable"),
+            "{:?}",
+            notices[0]
+        );
+        // The tray goes on with a new record.
+        rig.doing(Doing::Folding);
+        rig.run_for(30);
+        assert_eq!(rig.setting(), Setting::Max);
+        assert!(plan::load(&file).held.is_some());
     }
 
     #[test]
@@ -3517,6 +3694,107 @@ mod tests {
             }
         }
         (notices, log)
+    }
+
+    /// Measures as measure_with, and returns the notices in full.
+    fn measure_notices(rig: &mut Rig, watch: impl Fn(&mut Fake) + Send + 'static) -> Vec<Notice> {
+        {
+            let mut state = rig.state.lock().unwrap();
+            state.follow_in = Some(rig.dir.path().join("hwmon"));
+            state.on_set = Some(Box::new(watch));
+        }
+        let (_control_sender, control) = mpsc::channel();
+        let (events, receiver) = mpsc::channel();
+        rig.worker.places.second = Duration::from_millis(5);
+        rig.worker.ensure_app(rig.now, &mut Vec::new());
+        rig.worker
+            .measure(rig.now, &control, &events, &mut VecDeque::new());
+        receiver
+            .try_iter()
+            .filter_map(|event| match event {
+                Event::Fans(report) => report.notice,
+                _ => None,
+            })
+            .collect()
+    }
+
+    const QUIET: &str = "DAMX is in its Quiet profile, which keeps the fans quiet";
+
+    #[test]
+    fn measuring_does_not_start_in_quiet() {
+        let mut rig = Rig::new(None);
+        rig.state.lock().unwrap().hold_off = Some(QUIET.to_string());
+        let notices = measure_notices(&mut rig, |_| {});
+        assert!(rig.sets().is_empty(), "{:?}", rig.sets());
+        assert_eq!(notices[0].title, "Fan speeds not measured");
+        assert!(notices[0].body.starts_with(QUIET), "{}", notices[0].body);
+        assert!(rig.worker.memory.restore.is_none());
+    }
+
+    #[test]
+    fn measuring_does_not_start_without_knowing_what_to_put_back() {
+        // DAMX answers without its fan levels: nothing could go back.
+        let mut rig = Rig::new(None);
+        rig.state.lock().unwrap().hides_setting = true;
+        let notices = measure_notices(&mut rig, |_| {});
+        assert!(rig.sets().is_empty(), "{:?}", rig.sets());
+        assert!(
+            notices[0].body.contains("did not say how the fans are set"),
+            "{}",
+            notices[0].body
+        );
+    }
+
+    #[test]
+    fn quiet_during_measuring_stops_it_and_the_put_back_waits() {
+        let mut rig = Rig::new(None);
+        rig.state.lock().unwrap().setting = Setting::Levels(vec![25, 25]);
+        // You choose Quiet after the third test level.
+        let notices = measure_notices(&mut rig, |fake| {
+            if fake.sets.len() == 3 {
+                fake.hold_off = Some(QUIET.to_string());
+            }
+        });
+        // Nothing more was written in Quiet: no further test level, and no
+        // put-back over Quiet.
+        assert_eq!(rig.sets().len(), 3, "{:?}", rig.sets());
+        assert_eq!(notices[0].title, "Fan speeds not measured");
+        assert!(notices[0].body.contains(QUIET), "{}", notices[0].body);
+        assert!(!notices[0].body.contains("are back"), "{}", notices[0].body);
+        assert_eq!(
+            rig.worker
+                .memory
+                .restore
+                .as_ref()
+                .map(|restore| &restore.to),
+            Some(&Setting::Levels(vec![25, 25]))
+        );
+        // Out of Quiet: the put-back is done.
+        rig.state.lock().unwrap().hold_off = None;
+        rig.state.lock().unwrap().on_set = None;
+        rig.run_for(30);
+        assert_eq!(rig.setting(), Setting::Levels(vec![25, 25]));
+        assert!(rig.worker.memory.restore.is_none());
+    }
+
+    #[test]
+    fn a_put_back_that_could_not_be_checked_is_not_called_done() {
+        let mut rig = Rig::new(None);
+        rig.state.lock().unwrap().setting = Setting::Levels(vec![25, 25]);
+        // Stops at the first step; the read after putting back fails.
+        let notices = measure_notices(&mut rig, |fake| {
+            if fake.sets.len() == 1 {
+                fake.fail_sets = 1;
+            }
+            if fake.setting == Setting::Levels(vec![25, 25]) {
+                fake.fail_reads = 1;
+            }
+        });
+        assert_eq!(rig.setting(), Setting::Levels(vec![25, 25]));
+        let body = &notices[0].body;
+        assert!(!body.contains("are back to how they were"), "{body}");
+        assert!(body.contains("checks the fans again"), "{body}");
+        assert!(rig.worker.memory.restore.is_some(), "kept until checked");
     }
 
     #[test]

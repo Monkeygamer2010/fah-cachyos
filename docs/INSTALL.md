@@ -1111,6 +1111,9 @@ fan speeds) finds out which speed each level gives on this laptop:
 - Plug in the charger first: measuring only runs on AC power, and
   unplugging stops it. (On a laptop that only reports USB-C chargers, the
   battery must say it is charging or full.)
+- Not in a profile that keeps the fans quiet (DAMX's Quiet): measuring
+  does not start then, and choosing Quiet meanwhile stops it; the fans go
+  back once Quiet ends.
 - After a warning, the fans spin up and down, loudly, for two or three
   minutes. Folding goes on meanwhile.
 - **Stop measuring** in the settings window, or **Stop measuring fans** in
