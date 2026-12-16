@@ -51,8 +51,14 @@ impl DebugLog {
     /// Adds one line. Problems (a full disk, say) are ignored: the log must
     /// never get in the way of the tray.
     pub fn write(&self, message: &str) {
+        self.try_write(message);
+    }
+
+    /// `write`, saying whether the line was written (false while the log
+    /// is off).
+    pub fn try_write(&self, message: &str) -> bool {
         let Some(path) = &self.path else {
-            return;
+            return false;
         };
         if let Some(dir) = path.parent() {
             let _ = fs::create_dir_all(dir);
@@ -62,12 +68,13 @@ impl DebugLog {
             let _ = fs::rename(path, path.with_file_name(OLD_NAME));
         }
         let file = OpenOptions::new().create(true).append(true).open(path);
-        if let Ok(mut file) = file {
-            let seconds = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |time| time.as_secs());
-            let _ = writeln!(file, "{} UTC  {message}", utc_time(seconds));
-        }
+        let Ok(mut file) = file else {
+            return false;
+        };
+        let seconds = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |time| time.as_secs());
+        writeln!(file, "{} UTC  {message}", utc_time(seconds)).is_ok()
     }
 }
 
@@ -78,21 +85,46 @@ pub fn exists(state_dir: &Path) -> bool {
         .any(|name| state_dir.join(name).exists())
 }
 
+/// What `delete` did: the files deleted, and what went wrong with the
+/// others, if anything.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Deleted {
+    pub names: Vec<&'static str>,
+    pub problem: Option<String>,
+}
+
 /// Deletes the debug log and its older copy in `state_dir`, and nothing
-/// else. Returns the names of the files deleted (none if there were none),
-/// or what went wrong. A file that is a link is removed as a link: what it
-/// points to is not touched.
-pub fn delete(state_dir: &Path) -> Result<Vec<&'static str>, String> {
-    let mut deleted = Vec::new();
+/// else. Says which files were deleted (none if there were none), and what
+/// went wrong with one that could not be. A file that is a link is removed
+/// as a link: what it points to is not touched.
+pub fn delete(state_dir: &Path) -> Deleted {
+    let mut deleted = Deleted {
+        names: Vec::new(),
+        problem: None,
+    };
     for name in [LOG_NAME, OLD_NAME] {
         let path = state_dir.join(name);
         match fs::remove_file(&path) {
-            Ok(()) => deleted.push(name),
+            Ok(()) => deleted.names.push(name),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(format!("{}: {error}", path.display())),
+            Err(error) => {
+                deleted.problem = Some(format!("{}: {error}", path.display()));
+                break;
+            }
         }
     }
-    Ok(deleted)
+    deleted
+}
+
+/// The log to open: the current one, or else the older copy.
+pub fn to_open(state_dir: &Path) -> std::path::PathBuf {
+    let log = state_dir.join(LOG_NAME);
+    let old = state_dir.join(OLD_NAME);
+    if !log.exists() && old.exists() {
+        old
+    } else {
+        log
+    }
 }
 
 /// Seconds since 1970 as "YYYY-MM-DD hh:mm:ss" in UTC.
@@ -159,6 +191,22 @@ mod tests {
     }
 
     #[test]
+    fn a_line_that_cannot_be_written_says_so() {
+        let dir = std::env::temp_dir().join(format!(
+            "fah-tray-debuglog-unwritable-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        // The state "folder" is a file: no log can be made in it.
+        fs::write(dir.join("state"), "a file").unwrap();
+        assert!(!DebugLog::new(Some(dir.join("state")), true).try_write("lost"));
+        assert!(DebugLog::new(Some(dir.join("ok")), true).try_write("kept"));
+        assert!(!DebugLog::new(Some(dir.join("off")), false).try_write("off"));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn deleting_removes_the_log_and_its_older_copy_only() {
         let dir =
             std::env::temp_dir().join(format!("fah-tray-debuglog-delete-{}", std::process::id()));
@@ -166,7 +214,7 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         // Nothing there yet.
         assert!(!exists(&dir));
-        assert_eq!(delete(&dir), Ok(Vec::new()));
+        assert_eq!(delete(&dir).names, Vec::<&str>::new());
 
         for name in [
             LOG_NAME,
@@ -178,7 +226,13 @@ mod tests {
             fs::write(dir.join(name), "x").unwrap();
         }
         assert!(exists(&dir));
-        assert_eq!(delete(&dir), Ok(vec![LOG_NAME, OLD_NAME]));
+        assert_eq!(
+            delete(&dir),
+            Deleted {
+                names: vec![LOG_NAME, OLD_NAME],
+                problem: None
+            }
+        );
         assert!(!exists(&dir));
         let mut left: Vec<String> = fs::read_dir(&dir)
             .unwrap()
@@ -191,7 +245,7 @@ mod tests {
         let elsewhere = dir.join("elsewhere.txt");
         fs::write(&elsewhere, "keep me").unwrap();
         std::os::unix::fs::symlink(&elsewhere, dir.join(LOG_NAME)).unwrap();
-        assert_eq!(delete(&dir), Ok(vec![LOG_NAME]));
+        assert_eq!(delete(&dir).names, vec![LOG_NAME]);
         assert_eq!(fs::read_to_string(&elsewhere).unwrap(), "keep me");
 
         // On, a new log starts with the next line.

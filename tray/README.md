@@ -515,13 +515,14 @@ decides, as for the cause.
 
 **RPM, not percent.** Fan apps take a level in percent, and the same level
 spins different laptops at different speeds. So the tray measures this
-laptop once, with **Measure now…** (Settings… → Fans → Measure fan speeds): only on AC power, and
-only after a warning, the fans step from 10% to the top level for two or
-three minutes while the tray reads their speed, finds the lowest level
-that still spins each fan, and measures the app's Max mode separately. The
-fans go back to how they were afterwards, also when you stop it. The table
-is kept in `~/.local/state/fah-tray/fan-speeds.json`, and the settings
-window shows each fan's top speed ("CPU fan up to 5,400 RPM (Max mode 6,100)").
+laptop once, with **Measure now…** (Settings… → Fans → Measure fan speeds):
+only on AC power, not in DAMX's Quiet profile, and only after a warning, the
+fans step from 10% to the top level for two or three minutes while the tray
+reads their speed, finds the lowest level that still spins each fan, and
+measures the app's Max mode separately. The fans go back to how they were
+afterwards, also when you stop it. The table is kept in
+`~/.local/state/fah-tray/fan-speeds.json`, and the settings window shows
+each fan's top speed ("CPU fan up to 5,400 RPM (Max mode 6,100)").
 
 One RPM target is for both fans; a fan that cannot spin that fast runs at
 its own top speed. After setting the levels, the tray waits until the
@@ -682,14 +683,14 @@ You can also edit it by hand. Numbers must be whole numbers (`8`, not
 the file was saved, reads it again and uses it, and an open settings window
 shows the new values.
 
-If the file has a mistake (at start-up, or when you save it), the tray uses
-all the defaults, the tooltip says where the mistake is (e.g. "Settings not
-used, defaults instead (line 2: invalid type: floating point `8.5`,
-expected u32)"), and the settings window shows the same at the top and
-greys out every setting kept in that file. **Open settings file** and
-**Reset to defaults…** still work, and so do "Start folding at boot" and
-"Start the tray at login". That way a change in the window never
-overwrites the file you are fixing.
+If the file has a mistake, or cannot be read (it is not UTF-8 text, say), at
+start-up or when you save it, the tray uses all the defaults, the tooltip
+says where the mistake is (e.g. "Settings not used, defaults instead (line
+2: invalid type: floating point `8.5`, expected u32)"), and the settings
+window shows the same at the top and greys out every setting kept in that
+file. **Open settings file** and **Reset to defaults…** still work, and so
+do "Start folding at boot" and "Start the tray at login". That way a change
+in the window never overwrites the file you are fixing.
 
 ### Debug log
 

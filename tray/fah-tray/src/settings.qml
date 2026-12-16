@@ -247,9 +247,20 @@ ApplicationWindow {
             field.forceActiveFocus()
         }
         // The tests: choose what is shown, then type in the value shown.
+        // Greyed out (a mistake in the settings file, say) while the field
+        // for "Custom…" was open: Set must send nothing.
         function selfTest() {
-            if (!visible || !box.enabled)
+            if (!visible)
                 return
+            if (!box.enabled) {
+                if (entry.custom && entry.custom.value !== "") {
+                    editing = true
+                    field.text = entry.custom.value
+                    if (setButton.enabled)
+                        setButton.clicked()
+                }
+                return
+            }
             box.activated(box.currentIndex)
             if (entry.custom && entry.custom.value !== "") {
                 box.currentIndex = box.count - 1
@@ -291,6 +302,8 @@ ApplicationWindow {
         }
         RowLayout {
             visible: choiceRow.editing
+            // Greyed out with the list (a mistake in the settings file).
+            enabled: !choiceRow.lockedOut
             Layout.fillWidth: true
             Layout.leftMargin: 198
             spacing: 8

@@ -604,14 +604,29 @@ pub fn open(start: &Start, events: Sender<Event>) -> Result<Stop, String> {
         .map_err(|error| {
             format!("cannot run qml6 ({error}); install the qt6-declarative package")
         })?;
-    let output = child.stderr.take().ok_or("qml6 gave no output to read")?;
+    // Without its output (or a thread to read it), the window would run
+    // untracked: it is ended at once instead.
+    let end = |mut child: Child, problem: String| {
+        let _ = child.kill();
+        let _ = child.wait();
+        problem
+    };
+    let Some(output) = child.stderr.take() else {
+        return Err(end(child, "qml6 gave no output to read".to_string()));
+    };
     let child = Arc::new(Mutex::new(child));
     let watched = Arc::clone(&child);
     let id = start.id;
-    thread::Builder::new()
+    let started = thread::Builder::new()
         .name("settings-window".to_string())
-        .spawn(move || watch(id, output, &watched, &events))
-        .map_err(|error| format!("cannot watch the window: {error}"))?;
+        .spawn(move || watch(id, output, &watched, &events));
+    if let Err(error) = started {
+        let problem = format!("cannot watch the window: {error}");
+        return Err(match Arc::try_unwrap(child).map(Mutex::into_inner) {
+            Ok(Ok(child)) => end(child, problem),
+            _ => problem,
+        });
+    }
     Ok(Stop(Some(child)))
 }
 
@@ -1311,6 +1326,20 @@ mod tests {
         // folding; the app; three commands; four general switches.
         let chosen = check_round_trip(&view, &lines);
         assert_eq!(chosen, 1 + 6 + 2 + 2 + 1 + 1 + 3 + 4, "{lines:#?}");
+    }
+
+    #[test]
+    fn with_a_mistake_in_the_settings_file_the_window_changes_nothing_kept_in_it() {
+        // Only the two settings not kept in the file can change; an open
+        // "Custom…" field is greyed out with its list.
+        let mut view = laptop();
+        view.file_problem = Some("line 3: invalid type".to_string());
+        let Some(lines) = run_window_self_test(&view, "locked") else {
+            return;
+        };
+        let chosen = check_round_trip(&view, &lines);
+        // Folding at boot and starting the tray at login.
+        assert_eq!(chosen, 2, "{lines:#?}");
     }
 
     #[test]

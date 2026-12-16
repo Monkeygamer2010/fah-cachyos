@@ -1059,7 +1059,7 @@ impl App {
             MenuAction::OpenDebugLog => {
                 if let Some(dir) = &self.paths.state_dir {
                     self.log.write("opening the debug log");
-                    (self.open_url)(&dir.join(debuglog::LOG_NAME).display().to_string());
+                    (self.open_url)(&debuglog::to_open(dir).display().to_string());
                 }
             }
             MenuAction::DeleteDebugLog => self.delete_debug_log(),
@@ -1082,24 +1082,40 @@ impl App {
         let Some(dir) = self.paths.state_dir.clone() else {
             return;
         };
-        match debuglog::delete(&dir) {
-            Ok(deleted) => {
-                let mut body = if deleted.is_empty() {
+        let deleted = debuglog::delete(&dir);
+        let names = deleted.names.join(" and ");
+        match deleted.problem {
+            None => {
+                let mut body = if deleted.names.is_empty() {
                     "There was no debug log to delete.".to_string()
                 } else {
-                    format!("Deleted {} in {}.", deleted.join(" and "), dir.display())
+                    format!("Deleted {names} in {}.", dir.display())
                 };
-                if self.config.debug {
-                    self.log
-                        .write("the debug log was deleted; a new log starts here");
+                // Said only once the new log really has its first line.
+                if self.config.debug
+                    && self
+                        .log
+                        .try_write("the debug log was deleted; a new log starts here")
+                {
                     body.push_str(" Debug log is on, so a new log has started.");
                 }
                 (self.notify)("Debug log deleted", &body, "fah-tray-folding");
             }
-            Err(problem) => {
+            Some(problem) if deleted.names.is_empty() => {
                 self.log
                     .write(&format!("the debug log was not deleted: {problem}"));
                 (self.notify)("Debug log not deleted", &problem, "fah-tray-error");
+            }
+            // The log went, its older copy did not.
+            Some(problem) => {
+                self.log.write(&format!(
+                    "the debug log was partly deleted ({names}): {problem}"
+                ));
+                (self.notify)(
+                    "Debug log partly deleted",
+                    &format!("Deleted {names}, but not {}: {problem}", debuglog::OLD_NAME),
+                    "fah-tray-error",
+                );
             }
         }
     }
@@ -1373,12 +1389,14 @@ impl App {
             return;
         }
         self.config_modified = modified;
-        let Ok(text) = fs::read_to_string(&path) else {
-            return;
-        };
-        let (config, problem) = match config::parse(&text) {
-            Ok(config) => (config, None),
-            Err(error) => (Config::default(), Some(config::short_problem(&error))),
+        // A file that cannot be read (not UTF-8 text, say) counts as a
+        // mistake too: nothing is saved over it until it is fixed or reset.
+        let (config, problem) = match fs::read_to_string(&path) {
+            Ok(text) => match config::parse(&text) {
+                Ok(config) => (config, None),
+                Err(error) => (Config::default(), Some(config::short_problem(&error))),
+            },
+            Err(error) => (Config::default(), Some(config::read_problem(&error))),
         };
         if problem.is_none() && self.config_problem.is_none() && config == self.config {
             return;
@@ -3916,6 +3934,32 @@ mod tests {
     }
 
     #[test]
+    fn a_settings_file_that_is_not_text_is_not_overwritten() {
+        let dir = TempDir::new("not-text");
+        let (mut app, _commands, _control) = app_with_files(quick_config(), &dir);
+        app.handle(Event::Menu(MenuAction::OpenSettingsWindow));
+        let id = WINDOWS.with(|windows| windows.take())[0].id;
+        app.handle(window_line(
+            id,
+            r#"{"choose":"gpu_threshold_percent","value":"15"}"#,
+        ));
+        // Saved by hand with bytes that are not UTF-8 text.
+        let file = paths_in(&dir).config_file.unwrap();
+        let mut bytes = std::fs::read(&file).unwrap();
+        bytes.extend_from_slice(b"# caf\xe9\n");
+        std::fs::write(&file, &bytes).unwrap();
+        app.handle(Event::Tick);
+        let problem = app.settings_view().file_problem.unwrap_or_default();
+        assert!(problem.contains("not valid UTF-8"), "{problem}");
+        // A change in the window does not write over it.
+        app.handle(window_line(
+            id,
+            r#"{"choose":"sustain_seconds","value":"3"}"#,
+        ));
+        assert_eq!(std::fs::read(&file).unwrap(), bytes);
+    }
+
+    #[test]
     fn a_settings_file_saved_by_hand_is_read_again_and_not_overwritten() {
         let dir = TempDir::new("hand-edit");
         let (mut app, _commands, _control) = app_with_files(quick_config(), &dir);
@@ -3989,6 +4033,49 @@ mod tests {
             .collect();
         names.sort();
         names
+    }
+
+    #[test]
+    fn open_debug_log_opens_the_older_copy_when_it_is_the_only_one() {
+        let dir = TempDir::new("open-old-log");
+        let (mut app, _commands, _control) = app_with_files(quick_config(), &dir);
+        app.open_url = record_browser;
+        BROWSED.with(|browsed| browsed.take());
+        let state_dir = dir.0.join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::write(state_dir.join("debug.log.old"), "older lines\n").unwrap();
+        app.handle(Event::Menu(MenuAction::OpenSettingsWindow));
+        let id = WINDOWS.with(|windows| windows.take())[0].id;
+        app.handle(window_line(id, r#"{"action":"open_debug_log"}"#));
+        let old = state_dir.join("debug.log.old").display().to_string();
+        assert_eq!(BROWSED.with(|browsed| browsed.take()), [old.as_str()]);
+        // With the current log there, that one.
+        std::fs::write(state_dir.join("debug.log"), "new lines\n").unwrap();
+        app.handle(window_line(id, r#"{"action":"open_debug_log"}"#));
+        let log = state_dir.join("debug.log").display().to_string();
+        assert_eq!(BROWSED.with(|browsed| browsed.take()), [log.as_str()]);
+    }
+
+    #[test]
+    fn a_partly_deleted_debug_log_is_said_so() {
+        let dir = TempDir::new("delete-log-partly");
+        let (mut app, _commands, _control) = app_with_files(quick_config(), &dir);
+        app.notify = record_notification;
+        shown();
+        let state_dir = dir.0.join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::write(state_dir.join("debug.log"), "lines\n").unwrap();
+        // The older copy cannot be deleted (here: it is a folder).
+        std::fs::create_dir(state_dir.join("debug.log.old")).unwrap();
+        app.handle(Event::Menu(MenuAction::DeleteDebugLog));
+        assert!(!state_dir.join("debug.log").exists());
+        let said = SHOWN.with(|shown| shown.take());
+        let bodies = BODIES.with(|bodies| bodies.take());
+        assert_eq!(said, ["Debug log partly deleted"], "{bodies:?}");
+        assert!(
+            bodies[0].starts_with("Deleted debug.log, but not debug.log.old:"),
+            "{bodies:?}"
+        );
     }
 
     #[test]

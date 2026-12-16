@@ -81,6 +81,9 @@ To update, see [Updating](docs/INSTALL.md#8-updating).
 - **The schedule editor** has a Fans choice.
 - The debug log now says "debug log turned off" as its last line when you
   turn it off, and "debug log turned on" only when it starts.
+- A settings file that cannot be read (not UTF-8 text) is no longer
+  replaced by the defaults at start-up: it counts as a mistake, like one
+  with a typo, and is left for you to fix.
 - **Docs:** why the laptop does not sleep while the client folds on AC
   power (the client's own Keep Awake setting, and where to turn it off);
   see [docs/INSTALL.md](docs/INSTALL.md#the-laptop-wont-sleep-while-folding).

@@ -161,13 +161,31 @@ pub fn load(path: Option<&Path>) -> (Config, Option<String>) {
                 (Config::default(), Some(short_problem(&error)))
             }
         },
-        Err(_) => {
-            // First run (or unreadable file): write the defaults.
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            // First run: write the defaults.
             if let Err(error) = save(&Config::default(), path) {
                 eprintln!("fah-tray: could not create {}: {error}", path.display());
             }
             (Config::default(), None)
         }
+        // There, but it cannot be read (not UTF-8 text, say): the defaults,
+        // and the file is left as it is for you to fix.
+        Err(error) => {
+            eprintln!(
+                "fah-tray: {}: {error}; using default settings",
+                path.display()
+            );
+            (Config::default(), Some(read_problem(&error)))
+        }
+    }
+}
+
+/// Why the settings file could not be read, in a few words.
+pub fn read_problem(error: &io::Error) -> String {
+    if error.kind() == io::ErrorKind::InvalidData {
+        "it is not valid UTF-8 text".to_string()
+    } else {
+        format!("it cannot be read: {error}")
     }
 }
 
@@ -299,6 +317,22 @@ mod tests {
         let (config, problem) = load(Some(&path));
         assert_eq!(config, Config::default());
         assert!(problem.unwrap().starts_with("line 1: invalid type"));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_read_is_not_replaced_at_start() {
+        let dir =
+            std::env::temp_dir().join(format!("fah-tray-config-bytes-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        let bytes = b"gpu_threshold_percent = 12\n# caf\xe9\n".to_vec();
+        fs::write(&path, &bytes).unwrap();
+        let (config, problem) = load(Some(&path));
+        assert_eq!(config, Config::default());
+        assert!(problem.unwrap().contains("not valid UTF-8"));
+        assert_eq!(fs::read(&path).unwrap(), bytes, "kept as it was");
         fs::remove_dir_all(&dir).unwrap();
     }
 
