@@ -1,8 +1,9 @@
 //! The messages that flow into the main loop.
 //!
 //! Every other part of the program runs on its own thread: the WebSocket
-//! connection (client.rs), the GPU monitor (gpu.rs), the tray menu (tray.rs)
-//! and short-lived threads that run `systemctl`. None of them changes the
+//! connection (client.rs), the GPU monitor (gpu.rs), the tray menu (tray.rs),
+//! the settings window (settings_window.rs) and short-lived threads that run
+//! `systemctl`. None of them changes the
 //! program's state directly. Instead each one sends an `Event` down a channel,
 //! and the main loop (app.rs) handles the events one at a time. That way only
 //! one thread ever touches the state, so no locks are needed.
@@ -11,7 +12,8 @@ use crate::editor::Target;
 use crate::gpu::GpuProcess;
 use crate::runner::{LoggedOut, Switched};
 use crate::schedule::{IfMissed, Schedule};
-use crate::settings::{BootStart, Change, Number};
+use crate::settings::{BootStart, Change};
+use crate::settings_window::WindowEvent;
 
 /// Something that happened, sent to the main loop.
 #[derive(Debug)]
@@ -53,6 +55,11 @@ pub enum Event {
     LoggedOut(LoggedOut),
     /// Turning that on or off has finished (runner::switch_logged_out).
     LoggedOutSwitched(Switched),
+    /// What the fan thread reports (fans/worker.rs).
+    Fans(crate::fans::worker::FanReport),
+    /// What the settings window said (settings_window.rs); `id` is the
+    /// window's number.
+    SettingsWindow { id: u64, what: WindowEvent },
 }
 
 /// The tray menu items. `Clone` lets every menu item keep its own copy.
@@ -66,16 +73,20 @@ pub enum MenuAction {
     StartFolding,
     QuitAndStop,
     CloseTray,
-    /// Change a setting now (a menu choice, or the answer from a dialog).
+    /// "Settings…": opens the settings window, or brings it to the front.
+    OpenSettingsWindow,
+    // --- From the settings window (settings_window.rs) ---
+    /// Change a setting now.
     Change(Change),
-    /// Ask for an exact value in a dialog ("Custom…").
-    AskNumber(Number),
-    /// Ask for the name of a program to ignore ("Add by name…").
-    AskProgramName,
-    /// Ask whether to reset every setting ("Reset to defaults…").
-    AskReset,
     OpenSettingsFile,
     OpenDebugLog,
+    /// "Delete debug log…", after the window asked first.
+    DeleteDebugLog,
+    /// "Measure now…" (after the window's warning), or the answer to the
+    /// tray's own question about measuring.
+    MeasureFans,
+    /// "Stop measuring" in the window, or "Stop measuring fans" in the menu.
+    StopMeasuringFans,
     // --- The Schedule submenu ---
     /// All schedules on or off.
     SchedulesOn(bool),

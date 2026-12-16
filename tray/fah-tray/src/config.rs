@@ -1,13 +1,14 @@
 //! Settings from ~/.config/fah-tray/config.toml, created with the defaults
-//! on first run and rewritten by the Settings menu (see settings.rs for
-//! what each setting means).
+//! on first run, rewritten by the settings window and read again when it
+//! is saved by hand (see settings.rs for what each setting means).
 
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use std::ffi::OsString;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use crate::fans::{self, AfterFolding, AppKind, Goal};
 use crate::settings;
 
 /// The settings. `#[derive(Deserialize)]` lets the `toml` crate fill this in
@@ -31,6 +32,40 @@ pub struct Config {
     pub notifications: bool,
     /// Write what auto-pause sees and does to a log file (debuglog.rs).
     pub debug: bool,
+    /// "Fans while folding": `None` for off (fans/mod.rs).
+    #[serde(deserialize_with = "read_fans")]
+    pub fans_while_folding: Option<Goal>,
+    /// "After folding, fans go".
+    pub fans_after_folding: AfterFolding,
+    /// "Fan app": which fan-control app to ask.
+    pub fan_app: AppKind,
+    /// Custom commands (fans/custom.rs): turn the fans up, put them back,
+    /// and (optional) read what they are set to.
+    pub fan_command_up: String,
+    pub fan_command_down: String,
+    pub fan_command_read: String,
+}
+
+impl Config {
+    /// The fan settings, as the fan thread takes them.
+    pub fn fan_settings(&self) -> fans::worker::FanSettings {
+        fans::worker::FanSettings {
+            general: self.fans_while_folding,
+            after: self.fans_after_folding,
+            app: self.fan_app,
+            custom: fans::custom::CustomCommands {
+                up: self.fan_command_up.clone(),
+                down: self.fan_command_down.clone(),
+                read: self.fan_command_read.clone(),
+            },
+        }
+    }
+}
+
+/// Reads `fans_while_folding`: "off", "max", "6000 rpm" or "70%".
+fn read_fans<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Goal>, D::Error> {
+    let text = String::deserialize(deserializer)?;
+    fans::parse_general(&text).map_err(serde::de::Error::custom)
 }
 
 impl Default for Config {
@@ -46,6 +81,12 @@ impl Default for Config {
             ignore: Vec::new(),
             notifications: true,
             debug: false,
+            fans_while_folding: None,
+            fans_after_folding: AfterFolding::Back,
+            fan_app: AppKind::Auto,
+            fan_command_up: String::new(),
+            fan_command_down: String::new(),
+            fan_command_read: String::new(),
         }
     }
 }
@@ -66,18 +107,34 @@ pub struct Paths {
     /// as the package's /etc/xdg/autostart/fah-tray.desktop replaces it, so
     /// one with `Hidden=true` turns starting at login off (desktop.rs).
     pub autostart_file: Option<PathBuf>,
+    /// ~/.config/fah-tray/coolercontrol-token: CoolerControl's access
+    /// token, readable only by you (fans/coolercontrol.rs).
+    pub coolercontrol_token: Option<PathBuf>,
+    /// $XDG_RUNTIME_DIR (/run/user/<uid>), or the state directory if that
+    /// is not set: the settings window's two files, while it is open
+    /// (settings_window.rs).
+    pub runtime_dir: Option<PathBuf>,
 }
 
 impl Paths {
     /// The usual places, honouring $XDG_CONFIG_HOME and $XDG_STATE_HOME.
     pub fn for_this_user() -> Paths {
         let config = base_dir("XDG_CONFIG_HOME", ".config");
+        let state_dir = base_dir("XDG_STATE_HOME", ".local/state").map(|dir| dir.join("fah-tray"));
+        let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR")
+            .map(PathBuf::from)
+            .filter(|dir| dir.is_absolute())
+            .or_else(|| state_dir.clone());
         Paths {
             config_file: config.clone().map(|dir| dir.join("fah-tray/config.toml")),
-            state_dir: base_dir("XDG_STATE_HOME", ".local/state").map(|dir| dir.join("fah-tray")),
+            state_dir,
+            runtime_dir,
             schedule_file: config.clone().map(|dir| dir.join("fah-tray/schedule.toml")),
             cause_cache: crate::causes::cache_file(),
-            autostart_file: config.map(|dir| dir.join("autostart/fah-tray.desktop")),
+            autostart_file: config
+                .clone()
+                .map(|dir| dir.join("autostart/fah-tray.desktop")),
+            coolercontrol_token: config.map(|dir| dir.join("fah-tray/coolercontrol-token")),
         }
     }
 }
@@ -104,13 +161,31 @@ pub fn load(path: Option<&Path>) -> (Config, Option<String>) {
                 (Config::default(), Some(short_problem(&error)))
             }
         },
-        Err(_) => {
-            // First run (or unreadable file): write the defaults.
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            // First run: write the defaults.
             if let Err(error) = save(&Config::default(), path) {
                 eprintln!("fah-tray: could not create {}: {error}", path.display());
             }
             (Config::default(), None)
         }
+        // There, but it cannot be read (not UTF-8 text, say): the defaults,
+        // and the file is left as it is for you to fix.
+        Err(error) => {
+            eprintln!(
+                "fah-tray: {}: {error}; using default settings",
+                path.display()
+            );
+            (Config::default(), Some(read_problem(&error)))
+        }
+    }
+}
+
+/// Why the settings file could not be read, in a few words.
+pub fn read_problem(error: &io::Error) -> String {
+    if error.kind() == io::ErrorKind::InvalidData {
+        "it is not valid UTF-8 text".to_string()
+    } else {
+        format!("it cannot be read: {error}")
     }
 }
 
@@ -242,6 +317,22 @@ mod tests {
         let (config, problem) = load(Some(&path));
         assert_eq!(config, Config::default());
         assert!(problem.unwrap().starts_with("line 1: invalid type"));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_read_is_not_replaced_at_start() {
+        let dir =
+            std::env::temp_dir().join(format!("fah-tray-config-bytes-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        let bytes = b"gpu_threshold_percent = 12\n# caf\xe9\n".to_vec();
+        fs::write(&path, &bytes).unwrap();
+        let (config, problem) = load(Some(&path));
+        assert_eq!(config, Config::default());
+        assert!(problem.unwrap().contains("not valid UTF-8"));
+        assert_eq!(fs::read(&path).unwrap(), bytes, "kept as it was");
         fs::remove_dir_all(&dir).unwrap();
     }
 

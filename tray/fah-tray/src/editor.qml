@@ -42,6 +42,33 @@ ApplicationWindow {
     property bool once: input.schedule.date !== null && input.schedule.date !== undefined
     property int untilEnd: roundUp(nowMinute + 120)
 
+    // --- Fans -------------------------------------------------------------------
+
+    // The schedule's fan choice: "general", "max", "leave", "6000 rpm", "70%".
+    readonly property string fansKey: input.schedule.fans || "general"
+    // A speed is chosen in percent where RPM cannot be read (or where the
+    // schedule already has a level in percent).
+    readonly property bool fansInPercent: fansKey.endsWith("%")
+                                          || (!fansKey.endsWith("rpm") && input.fans.percent)
+    function fansChoice() {
+        if (fansKey === "general" || fansKey === "max" || fansKey === "leave")
+            return fansKey
+        return "speed"
+    }
+    // The speed or level the schedule has now (0 for none).
+    readonly property int savedSpeed: isNaN(parseInt(fansKey)) ? 0 : parseInt(fansKey)
+    function fansValue() {
+        if (savedSpeed > 0)
+            return savedSpeed
+        return fansInPercent ? 70 : Math.min(5000, input.fans.top || 5000)
+    }
+    function fansResult() {
+        const choice = fansBox.currentValue
+        if (choice !== "speed")
+            return choice
+        return fansInPercent ? speedBox.value + "%" : speedBox.value + " rpm"
+    }
+
     ListModel {
         id: windowModel
         Component.onCompleted: {
@@ -194,7 +221,8 @@ ApplicationWindow {
                 date: input.today,
                 windows: [{ start: fileTime(nowMinute), end: fileTime(untilEnd) }],
                 end_action: endAction,
-                cause: cause
+                cause: cause,
+                fans: fansResult()
             }
         } else {
             schedule = {
@@ -204,7 +232,8 @@ ApplicationWindow {
                 date: once ? input.dates[dateBox.currentIndex].key : null,
                 windows: windowList().map(w => ({ start: fileTime(w.start), end: fileTime(w.end) })),
                 end_action: endAction,
-                cause: cause
+                cause: cause,
+                fans: fansResult()
             }
         }
         console.log("FAH-TRAY-RESULT " + JSON.stringify(schedule))
@@ -464,6 +493,59 @@ ApplicationWindow {
                 text: "A cause applies from the next work unit. It is one setting for the "
                       + "whole computer, the same as in Web Control; when the window ends, it "
                       + "goes back to what it was, unless you changed it meanwhile."
+            }
+
+            // Fans
+            Label {
+                text: "Fans"
+                font.bold: true
+                Layout.leftMargin: 16
+                Layout.topMargin: 6
+            }
+            RowLayout {
+                Layout.leftMargin: 24
+                spacing: 8
+                ComboBox {
+                    id: fansBox
+                    model: [
+                        { key: "general", text: "Use the general setting (" + input.fans.general + ")" },
+                        { key: "max", text: "Max" },
+                        { key: "speed", text: fansInPercent ? "This level:" : "This speed:" },
+                        { key: "leave", text: "Don't change the fans" }
+                    ]
+                    textRole: "text"
+                    valueRole: "key"
+                    implicitContentWidthPolicy: ComboBox.WidestText
+                    Component.onCompleted: currentIndex = Math.max(0, indexOfValue(fansChoice()))
+                }
+                SpinBox {
+                    id: speedBox
+                    visible: fansBox.currentValue === "speed"
+                    editable: true
+                    from: fansInPercent ? 1 : 500
+                    // Up to the measured top speed, or the speed the schedule
+                    // has already (saving it unchanged must not lower it).
+                    to: fansInPercent ? 100 : Math.max(500, input.fans.top || 20000, savedSpeed)
+                    stepSize: fansInPercent ? 5 : 100
+                    value: fansValue()
+                }
+                Label {
+                    visible: speedBox.visible
+                    text: fansInPercent ? "%" : "RPM"
+                }
+            }
+            Label {
+                Layout.leftMargin: 24
+                Layout.rightMargin: 16
+                Layout.fillWidth: true
+                wrapMode: Text.WordWrap
+                opacity: 0.7
+                text: "The fans go up while the window folds and back at its end time, even "
+                      + "when Finish keeps folding past it. Never on battery. A speed is for "
+                      + "both fans; a fan that cannot spin that fast runs at its own top speed."
+                      + (input.fans.top ? "" : (fansInPercent
+                          ? " The fan speeds cannot be read here, so a level is in percent."
+                          : " Measure the fan speeds (Settings… → Fans) to reach speeds exactly."))
             }
 
             CheckBox {

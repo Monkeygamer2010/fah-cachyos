@@ -18,6 +18,7 @@ use std::time::Duration;
 
 use crate::causes;
 use crate::event::Event;
+use crate::fans::Goal;
 use crate::localtime::{Clock, DAY, Date};
 use crate::schedule::{self, EndAction, Schedule, Schedules, TimeOfDay, Window};
 
@@ -56,6 +57,19 @@ pub struct Request {
     /// Today (local days since 1970) and the time now (minutes).
     pub today: i64,
     pub now_minute: u32,
+    /// What the form needs for its Fans choice.
+    pub fans: EditorFans,
+}
+
+/// The fan settings the form shows next to a schedule's own choice.
+#[derive(Debug, Clone, Default)]
+pub struct EditorFans {
+    /// "Fans while folding", for "Use the general setting (Max)".
+    pub general: Option<Goal>,
+    /// The fastest the fans went when measured, if they were.
+    pub top_rpm: Option<u32>,
+    /// Speeds in RPM cannot be used here: offer a level in percent.
+    pub percent_only: bool,
 }
 
 /// A new schedule as "Add schedule…" shows it: every day, 6 AM to 11 PM.
@@ -71,6 +85,7 @@ pub fn new_schedule() -> Schedule {
         }],
         end_action: EndAction::Finish,
         cause: None,
+        fans: crate::fans::ScheduleFans::General,
     }
 }
 
@@ -102,6 +117,11 @@ pub fn input_json(request: &Request, causes: &[String]) -> String {
         "today": Date::from_days(request.today).to_string(),
         "now": TimeOfDay(request.now_minute).to_string(),
         "dates": dates(request.today, request.schedule.date),
+        "fans": {
+            "general": request.fans.general.map_or_else(|| "off".to_string(), Goal::words),
+            "top": request.fans.top_rpm,
+            "percent": request.fans.percent_only,
+        },
     })
     .to_string()
 }
@@ -120,6 +140,7 @@ fn schedule_json(schedule: &Schedule) -> Value {
         })).collect::<Vec<_>>(),
         "end_action": schedule.end_action.key(),
         "cause": schedule.cause.as_deref().unwrap_or("usual"),
+        "fans": schedule.fans.key(),
     })
 }
 
@@ -177,9 +198,10 @@ pub fn read_result(output: &str, causes: &[String]) -> Result<Option<Schedule>, 
     Ok(check.list.into_iter().next())
 }
 
-/// The style that makes the form look like KDE: Plasma's own, if its
-/// QML module is installed (qqc2-desktop-style), otherwise Qt's Fusion.
-fn style() -> &'static str {
+/// The style that makes the form (and the settings window) look like KDE:
+/// Plasma's own, if its QML module is installed (qqc2-desktop-style),
+/// otherwise Qt's Fusion.
+pub fn style() -> &'static str {
     if Path::new("/usr/lib/qt6/qml/org/kde/desktop").exists() {
         "org.kde.desktop"
     } else {
@@ -282,6 +304,11 @@ mod tests {
             clock: Clock::twelve_hour(),
             today: Date::parse("2026-12-07").unwrap().days(),
             now_minute: 10 * 60 + 37,
+            fans: EditorFans {
+                general: Some(Goal::Max),
+                top_rpm: Some(6100),
+                percent_only: false,
+            },
         }
     }
 
@@ -311,6 +338,11 @@ mod tests {
         assert_eq!(input["dates"][1]["text"], "Tomorrow, Tue 8 Dec");
         assert_eq!(input["dates"][25]["text"], "Fri 1 Jan 2027");
         assert_eq!(input["dates"][0]["weekday"], 0);
+        assert_eq!(input["schedule"]["fans"], "general");
+        assert_eq!(
+            input["fans"],
+            json!({"general": "Max", "top": 6100, "percent": false})
+        );
     }
 
     #[test]
@@ -350,6 +382,21 @@ mod tests {
         assert_eq!(schedule.windows, vec![window("18:00", "23:30")]);
         assert_eq!(schedule.end_action, EndAction::Pause);
         assert_eq!(schedule.cause.as_deref(), Some("cancer"));
+        assert_eq!(
+            schedule.fans,
+            crate::fans::ScheduleFans::General,
+            "none sent"
+        );
+        // With a fan choice.
+        let output = output.replace(
+            "\"cause\":\"cancer\"",
+            "\"cause\":\"cancer\",\"fans\":\"6000 rpm\"",
+        );
+        let schedule = read_result(&output, &causes()).unwrap().unwrap();
+        assert_eq!(
+            schedule.fans,
+            crate::fans::ScheduleFans::Goal(Goal::Rpm(6000))
+        );
         // "Fold until": one date, the usual cause.
         let output = "FAH-TRAY-RESULT {\"name\":\"Fold until 3:00 PM\",\"on\":true,\"days\":[],\
                       \"date\":\"2026-12-07\",\"windows\":[{\"start\":\"10:37\",\"end\":\"15:00\"}],\
@@ -377,5 +424,14 @@ mod tests {
         assert!(read_result(output, &causes()).is_err());
         // Not JSON at all.
         assert!(read_result("FAH-TRAY-RESULT {", &causes()).is_err());
+        // A fan choice that is not one.
+        let output = "FAH-TRAY-RESULT {\"name\":\"x\",\"on\":true,\"days\":[\"mon\"],\"date\":null,\
+                      \"windows\":[{\"start\":\"18:00\",\"end\":\"23:30\"}],\
+                      \"end_action\":\"pause\",\"cause\":\"usual\",\"fans\":\"99 rpm\"}";
+        assert!(
+            read_result(output, &causes())
+                .unwrap_err()
+                .contains("not a fan choice")
+        );
     }
 }

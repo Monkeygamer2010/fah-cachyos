@@ -17,6 +17,7 @@ use std::io;
 use std::path::Path;
 use std::time::SystemTime;
 
+use crate::fans::ScheduleFans;
 use crate::localtime::{Clock, Date, Weekday};
 
 /// What happens when a folding window ends.
@@ -176,6 +177,9 @@ pub struct Schedule {
     /// client is set to).
     #[serde(default, deserialize_with = "read_cause")]
     pub cause: Option<String>,
+    /// What the window does with the fans (fans/mod.rs).
+    #[serde(default, deserialize_with = "read_fans")]
+    pub fans: ScheduleFans,
 }
 
 /// serde's way of saying "true when missing".
@@ -327,6 +331,12 @@ fn read_cause<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Strin
     })
 }
 
+/// Reads `fans`: "general", "max", "6000 rpm", "70%" or "leave".
+fn read_fans<'de, D: Deserializer<'de>>(deserializer: D) -> Result<ScheduleFans, D::Error> {
+    let text = String::deserialize(deserializer)?;
+    ScheduleFans::parse(&text).map_err(serde::de::Error::custom)
+}
+
 // --- The file -------------------------------------------------------------
 
 /// Reads the schedule file's text and checks it. `causes` is the list of
@@ -413,6 +423,12 @@ pub fn file_text(schedules: &Schedules) -> String {
         text.push_str(&format!("end_action = \"{}\"\n", schedule.end_action.key()));
         let cause = schedule.cause.as_deref().unwrap_or("usual");
         text.push_str(&format!("cause = {}\n", quoted(cause)));
+        // Only when it is not the default: tray 0.4.0 refuses a schedule
+        // file with keys it does not know, so going back to it keeps every
+        // schedule that leaves the fans to the general setting.
+        if schedule.fans != ScheduleFans::General {
+            text.push_str(&format!("fans = {}\n", quoted(&schedule.fans.key())));
+        }
     }
     text
 }
@@ -454,6 +470,10 @@ const FILE_HEADER: &str = "\
 # cause       \"usual\" (the cause the client is set to) or a cause to fold
 #             for while the window lasts, such as \"cancer\" (see the
 #             editor for the list)
+# fans        what the window does with the fans: \"general\" (the tray's
+#             setting Fans while folding), \"max\", a speed such as
+#             \"6000 rpm\", a level such as \"70%\", or \"leave\" (the tray
+#             does not change them). The fans go back at the window's end.
 
 ";
 
@@ -521,6 +541,7 @@ pub mod tests {
             windows: windows.to_vec(),
             end_action: EndAction::Finish,
             cause: None,
+            fans: ScheduleFans::General,
         }
     }
 
@@ -611,6 +632,7 @@ pub mod tests {
             windows = [{ start = "22:00", end = "06:00" }, { start = "12:00", end = "13:00" }]
             end_action = "pause"
             cause = "cancer"
+            fans = "5500 RPM"
 
             [[schedule]]
             name = "Holiday"
@@ -636,6 +658,15 @@ pub mod tests {
         assert_eq!(holiday.date, Date::parse("2026-12-24"));
         assert_eq!(holiday.end_action, EndAction::Finish, "the default");
         assert_eq!(holiday.cause, None, "the usual cause");
+        assert_eq!(
+            nights.fans,
+            ScheduleFans::Goal(crate::fans::Goal::Rpm(5500))
+        );
+        assert_eq!(holiday.fans, ScheduleFans::General, "the default");
+        let wrong = "[[schedule]]\nname = \"x\"\ndays = [\"mon\"]\n\
+                     windows = [{ start = \"05:00\", end = \"06:00\" }]\nfans = \"loud\"";
+        let problem = parse(wrong, &causes()).unwrap_err();
+        assert!(problem.contains("not a fan choice"), "{problem}");
     }
 
     #[test]
@@ -654,6 +685,7 @@ pub mod tests {
         );
         nights.end_action = EndAction::Pause;
         nights.cause = Some("covid-19".to_string());
+        nights.fans = ScheduleFans::Goal(crate::fans::Goal::Max);
         let mut holiday = once(
             "Ünïcode holiday",
             Date::parse("2026-12-24").unwrap(),
@@ -670,6 +702,9 @@ pub mod tests {
         assert!(text.contains("days = [\"mon\", \"fri\"]"), "{text}");
         assert!(text.contains("date = \"2026-12-24\""), "{text}");
         assert!(text.contains("cause = \"usual\""), "{text}");
+        assert!(text.contains("fans = \"max\""), "{text}");
+        // The default is not written (see the next test).
+        assert_eq!(text.matches("\nfans = ").count(), 1, "{text}");
 
         // Through a real file, leaving no temporary file behind.
         let dir = std::env::temp_dir().join(format!("fah-tray-schedule-{}", std::process::id()));
@@ -679,6 +714,23 @@ pub mod tests {
         assert!(modified(&path).is_some());
         assert!(!path.with_extension("toml.tmp").exists());
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn schedules_without_a_fan_choice_still_read_in_tray_0_4_0() {
+        // Tray 0.4.0 refuses keys it does not know: a file whose schedules
+        // all leave the fans to the general setting has no `fans` key.
+        let schedules = Schedules {
+            list: vec![repeating(
+                "Days",
+                &[Weekday::Mon],
+                &[window("06:00", "23:00")],
+            )],
+            ..Schedules::default()
+        };
+        let text = file_text(&schedules);
+        assert!(!text.lines().any(|line| line.starts_with("fans")), "{text}");
+        assert_eq!(parse(&text, &causes()), Ok(schedules));
     }
 
     #[test]

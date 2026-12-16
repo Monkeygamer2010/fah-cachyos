@@ -9,9 +9,9 @@
 # then makepkg --printsrcinfo > .SRCINFO.
 
 pkgname=fah-tray
-pkgver=0.4.0
+pkgver=0.5.0
 pkgrel=1
-pkgdesc='KDE Plasma tray icon for Folding@home: schedules, auto-pause while games use the NVIDIA GPU, stop on battery'
+pkgdesc='KDE Plasma tray icon for Folding@home: schedules, fans while folding, auto-pause while games use the NVIDIA GPU, stop on battery'
 arch=(x86_64)
 url='https://github.com/Monkeygamer2010/fah-cachyos'
 license=(GPL-3.0-or-later)
@@ -20,13 +20,13 @@ depends=(
   foldingathome  # the client (fah-client.service)
   glibc
   hicolor-icon-theme  # the icon directory the icons go into
-  kdialog     # the Settings menu's dialogs
+  kdialog     # questions: deleting a schedule, a missed schedule
   libgcc
   libnotify   # notify-send
   python      # the battery check
   python-websocket-client  # ...which reads the client's settings
-  qqc2-desktop-style  # the schedule editor's Plasma look
-  qt6-declarative     # qml6, which shows the schedule editor
+  qqc2-desktop-style  # the Plasma look of the settings window and schedule editor
+  qt6-declarative     # qml6, which shows the settings window and schedule editor
   systemd     # systemctl, loginctl
   xdg-utils   # xdg-open
 )
@@ -36,7 +36,7 @@ optdepends=('nvidia-utils: auto-pause when another program uses the NVIDIA GPU (
 conflicts=(fah-cachyos-tray)
 _tag="tray-v$pkgver"
 source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/$_tag.tar.gz")
-# SKIP only until the tag tray-v0.4.0 exists on GitHub: then run updpkgsums
+# SKIP only until the tag tray-v0.5.0 exists on GitHub: then run updpkgsums
 # to put the tarball's real checksum here, before uploading.
 sha256sums=('SKIP')
 
@@ -63,7 +63,9 @@ check() {
   export RUSTUP_TOOLCHAIN=stable
   export CARGO_TARGET_DIR=target
   # Unit tests only; the live test needs a running client.
-  cargo test --frozen --all-features
+  # The settings window's own test runs too, offscreen in qml6;
+  # FAH_TRAY_QML_TESTS=1 makes it fail, not skip, if qml6 is missing.
+  FAH_TRAY_QML_TESTS=1 cargo test --frozen --all-features
 
   # The battery check's decisions, against a recording and made-up cases
   cd ../extras

@@ -10,9 +10,9 @@ study diseases by simulating how proteins move. This repository packages the
 Folding@home v8 client for **Arch Linux and CachyOS**, built from
 Folding@home's official source code, and adds a **KDE Plasma tray icon**. The
 icon shows what folding is doing, pauses it while a game needs the NVIDIA
-GPU, can fold on a schedule, and has a Settings menu. On laptops, the client stops on battery so the
-NVIDIA GPU can sleep. See [Works on](#works-on) for which systems it is
-for.
+GPU, can fold on a schedule, can turn the laptop's fans up while it folds,
+and has a settings window. On laptops, the client stops on battery so the
+NVIDIA GPU can sleep. See [Works on](#works-on) for which systems it is for.
 
 If you run into a problem, especially with the tray icon, please
 [report a bug](https://github.com/Monkeygamer2010/fah-cachyos/issues/new?template=bug_report.yml).
@@ -41,9 +41,16 @@ If you run into a problem, especially with the tray icon, please
     then Finish or Pause; optionally for a cause of your choice (Cancer,
     Alzheimer's, …). A simple form to set them up, and they can also run
     while you are logged out.
-  - a **Settings menu** where every change applies at once: auto-pause and
-    its thresholds, ignored programs, notifications, a debug log, starting
-    folding at boot, starting the tray at login
+  - **fans while folding**: turns the laptop's fans up while it folds (Max,
+    or a speed in RPM measured for your laptop), through a fan-control app
+    such as DAMX, and puts them back afterwards. Never on battery, and a
+    change you make yourself wins. See
+    [Fans while folding](docs/INSTALL.md#11-fans-while-folding).
+  - a **settings window** (Settings… in the tray menu) that stays open
+    while you change several things, and where every change applies at
+    once: auto-pause and its thresholds, ignored programs, the fans,
+    notifications, a debug log (and deleting it), starting folding at
+    boot, starting the tray at login
 - **Battery-friendly on laptops.** If you tell Folding@home not to fold on
   battery, the tray package stops the client when you unplug and starts it
   again when you plug in, so the NVIDIA GPU can power down. This is a
@@ -57,14 +64,15 @@ If you run into a problem, especially with the tray icon, please
 
 | | |
 | --- | --- |
-| **Tested** | CachyOS with KDE Plasma, on a laptop with hybrid graphics (an NVIDIA GPU next to the built-in one). Everything else is untested. |
+| **Tested** | CachyOS with KDE Plasma, on an Acer Nitro ANV15-51 laptop with hybrid graphics (an NVIDIA GPU next to the built-in one), with DAMX 1.0.2-h1 for the fans. Everything else is untested. |
 | **Arch Linux and distros that use Arch's repositories** (CachyOS, EndeavourOS, Garuda) | Should work: both packages are built with `makepkg` from Arch's packages. |
 | **Manjaro** | Should work, untested. Its stable branch has every package both builds need, including `openssl-3` (the client needs OpenSSL 3, because cbang does not compile against OpenSSL 4); checked in December 2026. Manjaro's packages arrive later than Arch's, so a future version here may need one Manjaro does not have yet. |
 | **Fedora, Ubuntu, openSUSE and others** | Not packaged here. Folding@home publishes its own client packages (`.deb` and `.rpm`) on its [download page](https://foldingathome.org/download). The tray is not packaged for them, and building it by hand is not documented or supported. |
 | **systemd** | Required: the client runs as a systemd service, and the battery handling, **Start folding at boot**, the wait for the network at boot and running schedules while logged out all use systemd. |
-| **Desktop** | Made for KDE Plasma. Elsewhere the icon needs a system tray that supports StatusNotifierItem (on GNOME, the "AppIndicator and KStatusNotifierItem Support" extension), the tray pulls in KDE parts (`kdialog`, `qqc2-desktop-style`), and password prompts need a polkit agent. Whether notifications show buttons depends on the desktop; if they cannot, a small `kdialog` window asks instead. |
+| **Desktop** | Made for KDE Plasma. Elsewhere the icon needs a system tray that supports StatusNotifierItem (on GNOME, the "AppIndicator and KStatusNotifierItem Support" extension), the tray pulls in KDE parts (`kdialog`, and `qqc2-desktop-style` for the look of the settings window and schedule editor, which Qt's `qml6` shows), and password prompts need a polkit agent. Whether notifications show buttons depends on the desktop; if they cannot, a small `kdialog` window asks instead. |
 | **GPU** | The client folds on NVIDIA GPUs, and on AMD and Intel GPUs that Folding@home supports (Web Control shows whether yours is); AMD and Intel are untested here. The tray's auto-pause for games needs an NVIDIA GPU (NVIDIA's NVML library) and turns itself off otherwise; everything else works. |
-| **Laptops** | Stopping the client on battery works when the laptop reports its charger as a "Mains" power supply, as most do. A laptop that reports only USB-C chargers is never seen as on battery, by the client's own "on battery" setting either. |
+| **Laptops** | Stopping the client on battery works when the laptop reports its charger as a "Mains" power supply, as most do. A laptop that reports only USB-C chargers is never seen as on battery, by the client's own "on battery" setting either. While it folds on AC power, the client keeps the laptop from sleeping (its Keep Awake setting, on by default); see [The laptop won't sleep while folding](docs/INSTALL.md#the-laptop-wont-sleep-while-folding). |
+| **Fan control** | Needs a fan-control app that works without a password. Tested with DAMX 1.0.2-h1 (daemon 0.5.2) on an Acer Nitro ANV15-51 with its Linuwu-Sense driver: measuring, turning the fans up to a speed in RPM and putting them back, your own change winning, quitting, battery and AC, DAMX's Quiet profile and recovery after a crash. Not tested yet: suspend (the client keeps the laptop awake while it folds). NBFC-Linux, asusctl, CoolerControl and custom commands are untested: built from their source and tested only against stand-ins. Without a fan app, the tray never touches the fans. |
 | **Processor** | x86_64 only. |
 
 ## How it works

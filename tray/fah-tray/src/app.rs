@@ -1,6 +1,7 @@
 //! The main loop's state and rules: what to do with each `Event`, and what
 //! the tray should show.
 
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Sender};
 use std::thread;
@@ -10,10 +11,12 @@ use crate::autopause::{self, AutoPause, Decision, Holding, Settings, should_read
 use crate::causes;
 use crate::client::{Command, FoldState};
 use crate::config::{self, Config, Paths};
-use crate::debuglog::DebugLog;
-use crate::desktop::{self, Dialog};
+use crate::debuglog::{self, DebugLog};
+use crate::desktop;
 use crate::editor::{self, Request, Target};
 use crate::event::{Event, MenuAction, Preset, ServiceAction};
+use crate::fans::plan::WindowNow;
+use crate::fans::worker::{self, FanInput, FanLine, FanReport, FanSettings, Places, ToFans};
 use crate::gpu::{self, GpuProcess};
 use crate::localtime::{self, Clock, LocalZone, Utc, Weekday, Zone};
 use crate::pause_file::{self, SavedGroup, SavedPause, SavedUnit};
@@ -22,10 +25,11 @@ use crate::schedule::{self, EndAction, Schedule, Schedules, TimeOfDay, Window};
 use crate::scheduler::{
     self, Act, ClientNow, Doing, MEMORY_FILE, Memory, Outcome, Question, Situation, Step,
 };
-use crate::settings::{BootStart, Change, Switch};
+use crate::settings::{self, BootStart, Change, MEASURE_WARNING, Switch};
+use crate::settings_window::{self, Extras, FanView, SettingsView, Start, Stop, WindowEvent};
 use crate::state::{ClientState, Status, Summary};
 use crate::timetable::{self, ChangeKind};
-use crate::tray::{ScheduleLine, ScheduleView, SettingsView, View};
+use crate::tray::{ScheduleLine, ScheduleView, View};
 
 /// Used when the client has not told us its web control address.
 const DEFAULT_WEB_URL: &str = "https://v8-5.foldingathome.org/";
@@ -52,6 +56,25 @@ const BOOT_CHECK_INTERVAL: Duration = Duration::from_secs(60);
 /// at most this often when only the time of the last check changed. (It is
 /// saved at once when anything else changed, and when the tray quits.)
 const MEMORY_SAVE_INTERVAL: Duration = Duration::from_secs(60);
+
+/// How long to wait, when the tray quits, for the fan thread to put the
+/// fans back.
+const FAN_QUIT_WAIT: Duration = Duration::from_secs(15);
+
+/// Starts the fan thread (fans/worker.rs) and returns its channel.
+pub fn start_fans(
+    places: Places,
+    settings: FanSettings,
+    events: Sender<Event>,
+) -> Option<Sender<ToFans>> {
+    let (sender, receiver) = mpsc::channel();
+    let worker = worker::Worker::new(places, settings, crate::fans::open, worker::Runs::Tray);
+    thread::Builder::new()
+        .name("fans".to_string())
+        .spawn(move || worker::run(worker, receiver, events))
+        .ok()?;
+    Some(sender)
+}
 
 /// The GPU monitor thread (gpu.rs), as the main loop sees it.
 pub enum GpuMonitor {
@@ -82,6 +105,18 @@ struct PausedGroup {
     seen_paused: bool,
 }
 
+/// The settings window, while it is open (settings_window.rs).
+struct OpenWindow {
+    /// Its number, and where its files are.
+    start: Start,
+    /// Ends it when the tray quits.
+    stop: Stop,
+    /// What its state file says besides the settings (see `Extras`).
+    extras: Extras,
+    /// The state file as last written, to write it only when it changes.
+    written: String,
+}
+
 /// Our Fold commands, until the client shows every group folding.
 struct Resuming {
     /// The groups that still show paused.
@@ -102,9 +137,14 @@ pub struct App {
     gpu_problem: Option<String>,
     /// What is wrong with the config file, if anything (config::load).
     config_problem: Option<String>,
+    /// When the config file was last changed (and its size and inode), as
+    /// the tray last read or wrote it, to notice edits by hand or by
+    /// another program (`file_stamp`).
+    config_modified: Option<FileStamp>,
     /// The GPU monitor thread, started once auto-pause is on.
     gpu: GpuMonitor,
-    /// The last GPU reading, for "Add a program using the GPU now".
+    /// The last GPU reading, for "Programs using the GPU now" in the
+    /// settings window.
     last_reading: Vec<GpuProcess>,
     /// What we last told the GPU monitor.
     reading_gpu: bool,
@@ -138,6 +178,21 @@ pub struct App {
     boot_start: BootStart,
     /// When we last asked systemd about that.
     boot_checked_at: Option<Instant>,
+    /// What the fan settings show (from the fan thread).
+    fan_view: FanView,
+    /// What the tooltip says about the fans.
+    fan_line: FanLine,
+    /// The fan thread's channel, once started (with the first event).
+    fans: Option<Sender<ToFans>>,
+    fans_started: bool,
+    /// What was last sent to it, and when.
+    fan_input_sent: Option<(FanInput, Instant)>,
+    /// Asked once whether to measure the fan speeds.
+    asked_to_measure: bool,
+    /// Starts the fan thread (start_fans); swapped in tests, with how long
+    /// to wait for it when quitting.
+    start_fans: fn(Places, FanSettings, Sender<Event>) -> Option<Sender<ToFans>>,
+    fan_quit_wait: Duration,
     /// A short note for the tooltip and when it was made, e.g. "Auto-pause
     /// turned off: folding again". Shown for NOTE_TIME.
     note: Option<(String, Instant)>,
@@ -148,9 +203,11 @@ pub struct App {
     /// Shows a notification. A plain function stored in a field, so tests
     /// can swap in one that does nothing.
     notify: fn(&str, &str, &str),
-    /// Asks something in a dialog window (desktop::ask); swapped in tests
-    /// like `notify`.
-    ask: fn(Dialog, Sender<Event>),
+    /// The settings window, while it is open; how many were opened so far;
+    /// and how one is opened (settings_window::open), swapped in tests.
+    window: Option<OpenWindow>,
+    windows_opened: u64,
+    open_window: fn(&Start, Sender<Event>) -> Result<Stop, String>,
     /// Asks systemd whether the client starts at boot, and changes it
     /// (desktop.rs); swapped in tests too.
     read_boot: fn(Sender<Event>),
@@ -255,6 +312,7 @@ impl App {
         let causes = causes::known(paths.cause_cache.as_deref());
         let (schedules, schedule_problem) = load_schedules(paths.schedule_file.as_deref(), &causes);
         let schedule_modified = paths.schedule_file.as_deref().and_then(schedule::modified);
+        let config_modified = paths.config_file.as_deref().and_then(file_stamp);
         let app = App {
             config,
             connected: false,
@@ -262,6 +320,7 @@ impl App {
             auto_pause,
             gpu_problem,
             config_problem: None,
+            config_modified,
             gpu,
             last_reading: Vec::new(),
             reading_gpu: false,
@@ -279,11 +338,21 @@ impl App {
             autostart,
             boot_start: BootStart::Unknown,
             boot_checked_at: None,
+            fan_view: FanView::default(),
+            fan_line: FanLine::Nothing,
+            fans: None,
+            fans_started: false,
+            fan_input_sent: None,
+            asked_to_measure: false,
+            start_fans,
+            fan_quit_wait: FAN_QUIT_WAIT,
             note: None,
             commands,
             events,
             notify: desktop::notify,
-            ask: desktop::ask,
+            window: None,
+            windows_opened: 0,
+            open_window: settings_window::open,
             read_boot: desktop::read_boot_start,
             change_boot: desktop::change_boot_start,
             schedules,
@@ -355,7 +424,20 @@ impl App {
         if self.config.auto_pause {
             self.start_gpu_monitor();
         }
+        // The fan thread too, from the first event on.
+        if !self.fans_started {
+            self.fans_started = true;
+            let setup = crate::fans::Setup::real(
+                self.paths.coolercontrol_token.clone(),
+                self.config.fan_settings().custom,
+            );
+            let places = Places::real(self.paths.state_dir.clone(), setup);
+            self.fans = (self.start_fans)(places, self.config.fan_settings(), self.events.clone());
+        }
         self.now = now;
+        // A settings file saved by hand (or another program) is read again
+        // first, so nothing below works with old settings.
+        self.reload_config_if_edited();
         let flow = match event {
             Event::ClientConnected | Event::ClientDisconnected => {
                 let connected = matches!(event, Event::ClientConnected);
@@ -413,6 +495,14 @@ impl App {
                 self.logged_out_switched(switched);
                 Flow::Continue
             }
+            Event::Fans(report) => {
+                self.on_fan_report(report);
+                Flow::Continue
+            }
+            Event::SettingsWindow { id, what } => {
+                self.on_window(id, what);
+                Flow::Continue
+            }
             Event::MissedAnswer { at, choice } => {
                 self.log.write(&format!(
                     "answer about the missed schedule: {}",
@@ -447,12 +537,36 @@ impl App {
         self.write_auto_pause_notes();
         self.check_boot_start_now_and_then();
         self.check_schedules();
+        self.feed_fans();
+        self.update_window();
         flow
     }
 
-    /// Call when the main loop ends: saves what the schedules remember.
+    /// Call when the main loop ends: closes the settings window, saves what
+    /// the schedules remember and lets the fan thread put the fans back.
     pub fn finish(&mut self) {
+        if let Some(window) = self.window.take() {
+            window.stop.close();
+            remove_window_files(&window.start);
+            self.log.write("settings window closed: the tray quits");
+        }
         self.save_memory(true);
+        if let Some(fans) = self.fans.take() {
+            let (done, wait) = mpsc::channel();
+            if fans.send(ToFans::Quit(done)).is_ok() {
+                match wait.recv_timeout(self.fan_quit_wait) {
+                    Ok(lines) => {
+                        for line in lines {
+                            self.log.write(&format!("fans: {line}"));
+                        }
+                    }
+                    Err(_) => self.log.write(
+                        "fans: quitting: the fan thread did not say in time whether the fans \
+                         are back",
+                    ),
+                }
+            }
+        }
     }
 
     /// Asks systemd whether the client starts at boot (and whether schedules
@@ -739,7 +853,7 @@ impl App {
             .as_ref()
             .is_some_and(|auto_pause| auto_pause.holding_pause());
         // Never while auto-pause is off (it can be switched off in the
-        // Settings menu while the monitor runs).
+        // settings window while the monitor runs).
         let wanted =
             self.auto_pause.is_some() && should_read_gpu(self.summary().as_ref(), holding_pause);
         if wanted == self.reading_gpu {
@@ -895,6 +1009,11 @@ impl App {
             self.log
                 .write(&format!("you chose {action:?} in the tray menu"));
         }
+        self.carry_out_action(action)
+    }
+
+    /// Does what a menu item, the settings window or a question asked for.
+    fn carry_out_action(&mut self, action: MenuAction) -> Flow {
         match action {
             MenuAction::WebControl => (self.open_url)(&self.web_url()),
             MenuAction::Fold => {
@@ -933,33 +1052,296 @@ impl App {
             }
             MenuAction::QuitAndStop => (self.run_service)(ServiceAction::Stop, self.events.clone()),
             MenuAction::CloseTray => return Flow::Quit,
+            MenuAction::OpenSettingsWindow => self.open_settings_window(),
             MenuAction::Change(change) => self.change_setting(change),
-            MenuAction::AskNumber(number) => {
-                let current = number.get(&self.config);
-                (self.ask)(Dialog::Number(number, current), self.events.clone());
-            }
-            MenuAction::AskProgramName => (self.ask)(Dialog::ProgramName, self.events.clone()),
-            MenuAction::AskReset => (self.ask)(Dialog::Reset, self.events.clone()),
-            MenuAction::OpenSettingsFile => {
-                if let Some(path) = &self.paths.config_file {
-                    (self.open_url)(&path.display().to_string());
-                }
-            }
+            MenuAction::MeasureFans | MenuAction::StopMeasuringFans => self.on_fan_menu(action),
+            MenuAction::OpenSettingsFile => self.open_settings_file(),
             MenuAction::OpenDebugLog => {
                 if let Some(dir) = &self.paths.state_dir {
                     self.log.write("opening the debug log");
-                    (self.open_url)(&dir.join("debug.log").display().to_string());
+                    (self.open_url)(&debuglog::to_open(dir).display().to_string());
                 }
             }
+            MenuAction::DeleteDebugLog => self.delete_debug_log(),
             action => self.on_schedule_menu(action),
         }
         Flow::Continue
     }
 
+    /// Opens the settings file in the text editor.
+    fn open_settings_file(&mut self) {
+        if let Some(path) = &self.paths.config_file {
+            (self.open_url)(&path.display().to_string());
+        }
+    }
+
+    /// "Delete debug log…", after the window asked first: deletes the log
+    /// and its older copy (nothing else), and says so in a notification.
+    /// With the debug log on, a new log starts at once.
+    fn delete_debug_log(&mut self) {
+        let Some(dir) = self.paths.state_dir.clone() else {
+            return;
+        };
+        let deleted = debuglog::delete(&dir);
+        let names = deleted.names.join(" and ");
+        match deleted.problem {
+            None => {
+                let mut body = if deleted.names.is_empty() {
+                    "There was no debug log to delete.".to_string()
+                } else {
+                    format!("Deleted {names} in {}.", dir.display())
+                };
+                // Said only once the new log really has its first line.
+                if self.config.debug
+                    && self
+                        .log
+                        .try_write("the debug log was deleted; a new log starts here")
+                {
+                    body.push_str(" Debug log is on, so a new log has started.");
+                }
+                (self.notify)("Debug log deleted", &body, "fah-tray-folding");
+            }
+            Some(problem) if deleted.names.is_empty() => {
+                self.log
+                    .write(&format!("the debug log was not deleted: {problem}"));
+                (self.notify)("Debug log not deleted", &problem, "fah-tray-error");
+            }
+            // The log went, its older copy did not.
+            Some(problem) => {
+                self.log.write(&format!(
+                    "the debug log was partly deleted ({names}): {problem}"
+                ));
+                (self.notify)(
+                    "Debug log partly deleted",
+                    &format!("Deleted {names}, but not {}: {problem}", debuglog::OLD_NAME),
+                    "fah-tray-error",
+                );
+            }
+        }
+    }
+
+    // --- The settings window ----------------------------------------------
+
+    /// "Settings…": opens the settings window, or brings the open one to the
+    /// front (there is only ever one). If it cannot open, a notification
+    /// says why and the settings file opens instead, so the settings are
+    /// never out of reach.
+    fn open_settings_window(&mut self) {
+        if let Some(window) = self.window.as_mut() {
+            // The window sees the new number in its state file (written
+            // after this event) and comes to the front.
+            window.extras.raise += 1;
+            self.log.write("settings window: brought to the front");
+            return;
+        }
+        let Some(dir) = self.paths.runtime_dir.clone() else {
+            return self.window_failed("there is no folder for its files (HOME is not set)");
+        };
+        if let Err(error) = fs::create_dir_all(&dir) {
+            return self.window_failed(&format!("{}: {error}", dir.display()));
+        }
+        self.windows_opened += 1;
+        let mut window = OpenWindow {
+            start: Start::in_dir(self.windows_opened, &dir),
+            stop: Stop::none(),
+            extras: Extras::default(),
+            written: String::new(),
+        };
+        // The window reads its first state as it starts.
+        if let Err(problem) = self.write_window_state(&mut window) {
+            return self.window_failed(&problem);
+        }
+        match (self.open_window)(&window.start, self.events.clone()) {
+            Ok(stop) => {
+                window.stop = stop;
+                self.window = Some(window);
+                self.log.write("opening the settings window");
+            }
+            Err(problem) => {
+                remove_window_files(&window.start);
+                self.window_failed(&problem);
+            }
+        }
+    }
+
+    /// The settings window did not open: say why, and open the settings
+    /// file instead.
+    fn window_failed(&mut self, problem: &str) {
+        self.log
+            .write(&format!("the settings window did not open: {problem}"));
+        (self.notify)(
+            "Settings window did not open",
+            &format!(
+                "{problem}\n\nThe settings file opens instead. The tray reads it again a \
+                 second or two after you save it."
+            ),
+            "fah-tray-error",
+        );
+        self.open_settings_file();
+    }
+
+    /// What the settings window said.
+    fn on_window(&mut self, id: u64, what: WindowEvent) {
+        // Only the open window counts (not a late line from a closed one).
+        let Some(window) = self.window.as_mut().filter(|window| window.start.id == id) else {
+            return;
+        };
+        match what {
+            WindowEvent::Opened => self.log.write("settings window open"),
+            WindowEvent::Message(line) => {
+                window.extras.handled += 1;
+                let message = settings_window::read_message(&line.0, &self.fan_view);
+                match message.result {
+                    Ok(action) => {
+                        window.extras.problems.remove(&message.field);
+                        self.log
+                            .write(&format!("you chose {action:?} in the settings window"));
+                        self.carry_out_action(action);
+                    }
+                    Err(why) => {
+                        self.log.write(&format!(
+                            "not changed in the settings window ({}): {why}",
+                            message.field
+                        ));
+                        window.extras.problems.insert(message.field, why);
+                    }
+                }
+            }
+            WindowEvent::Closed(problem) => {
+                if let Some(window) = self.window.take() {
+                    remove_window_files(&window.start);
+                }
+                match problem {
+                    None => self.log.write("settings window closed"),
+                    Some(problem) => self.window_failed(&problem),
+                }
+            }
+        }
+    }
+
+    /// Writes the open window's state file again if what it shows changed.
+    fn update_window(&mut self) {
+        if let Some(mut window) = self.window.take() {
+            if let Err(problem) = self.write_window_state(&mut window) {
+                self.log
+                    .write(&format!("settings window not updated: {problem}"));
+            }
+            self.window = Some(window);
+        }
+    }
+
+    /// Writes `window`'s state file (settings_window::state_json) if it
+    /// changed: to a temporary file first, then renamed, so the window
+    /// never reads half a file.
+    fn write_window_state(&self, window: &mut OpenWindow) -> Result<(), String> {
+        let state_dir = self.paths.state_dir.as_deref();
+        window.extras.log_exists = state_dir.is_some_and(debuglog::exists);
+        window.extras.token_saved = self
+            .paths
+            .coolercontrol_token
+            .as_deref()
+            .is_some_and(Path::exists);
+        let text = settings_window::state_json(&self.settings_view(), &window.extras);
+        if text == window.written {
+            return Ok(());
+        }
+        let path = &window.start.state_file;
+        let temporary = path.with_extension("json.tmp");
+        fs::write(&temporary, &text)
+            .and_then(|()| fs::rename(&temporary, path))
+            .map_err(|error| format!("{}: {error}", path.display()))?;
+        window.written = text;
+        Ok(())
+    }
+
+    // --- Fans ---------------------------------------------------------------
+
+    /// "Measure now…" (after the warning) and "Stop measuring".
+    fn on_fan_menu(&mut self, action: MenuAction) {
+        let message = match action {
+            MenuAction::MeasureFans => ToFans::Measure,
+            _ => ToFans::StopMeasuring,
+        };
+        self.log.write(&format!("fans: {action:?}"));
+        if let Some(fans) = &self.fans {
+            let _ = fans.send(message);
+        }
+    }
+
+    /// Tells the fan thread what the client does and which window is open,
+    /// once a second (or at once when that changed).
+    fn feed_fans(&mut self) {
+        let Some(fans) = &self.fans else { return };
+        let window = if self.schedule_problem.is_some() {
+            None
+        } else {
+            let (zone, now) = self.schedule_time();
+            timetable::wanted_at(&self.schedules, &*zone, now).map(|folding| WindowNow {
+                fans: folding.fans,
+                until: folding.fans_until,
+                schedule: folding.fans_schedule,
+            })
+        };
+        let input = FanInput {
+            doing: self.client_now().map(|client| client.doing),
+            window,
+            active: self.schedule_lock.is_some(),
+        };
+        let changed = self
+            .fan_input_sent
+            .as_ref()
+            .is_none_or(|(sent, _)| *sent != input);
+        let due = changed
+            || self
+                .fan_input_sent
+                .as_ref()
+                .is_some_and(|(_, at)| self.now.duration_since(*at) >= Duration::from_secs(1));
+        if changed {
+            let clock = &self.clock;
+            let time = |moment: i64| {
+                let (_, minute) = localtime::local_day_and_minute(&LocalZone::now(), moment);
+                clock.show(minute)
+            };
+            self.log.write(&format!(
+                "fans: the tray tells the fan thread: {}",
+                input.words(&time)
+            ));
+        }
+        if due {
+            let _ = fans.send(ToFans::Input(input.clone()));
+            self.fan_input_sent = Some((input, self.now));
+        }
+    }
+
+    /// What the fan thread reported.
+    fn on_fan_report(&mut self, report: FanReport) {
+        for line in &report.log {
+            self.log.write(&format!("fans: {line}"));
+        }
+        if let Some(notice) = &report.notice {
+            (self.notify)(&notice.title, &notice.body, "fah-tray-error");
+        }
+        if report.ask_measure && !self.asked_to_measure {
+            self.asked_to_measure = true;
+            (self.confirm)(
+                format!(
+                    "The fans should go to a speed in RPM, but this laptop's fan speeds were \
+                     not measured yet, so the tray does not know which level gives which \
+                     speed.\n\n{}",
+                    MEASURE_WARNING.trim_start_matches("Measure the fan speeds now?\n\n")
+                ),
+                "Measure",
+                MenuAction::MeasureFans,
+                self.events.clone(),
+            );
+        }
+        self.fan_view = report.view;
+        self.fan_line = report.line;
+    }
+
     // --- Settings ---------------------------------------------------------
 
-    /// A setting was changed in the Settings menu (or a dialog): use it now
-    /// and save it.
+    /// A setting was changed in the settings window: use it now and save it.
     fn change_setting(&mut self, change: Change) {
         // These two are not kept in the settings file: they always work.
         match change {
@@ -973,31 +1355,75 @@ impl App {
             }
             _ => {}
         }
+        // Kept in a file of its own, never in the settings file.
+        if let Change::CoolerControlToken(token) = &change {
+            return self.save_coolercontrol_token(&token.0);
+        }
         // With a broken settings file, saving would throw away what is in
-        // it. Only "Reset to defaults" may replace it (the menu greys out
+        // it. Only "Reset to defaults" may replace it (the window greys out
         // everything else, so this is just a safety net).
         if self.config_problem.is_some() && change != Change::ResetToDefaults {
             self.log
                 .write("not changed: the settings file has a mistake; fix or reset it first");
             return;
         }
-        let mut config = self.config.clone();
-        match change {
-            Change::Switch(switch, on) => switch.set(&mut config, on),
-            Change::Number(number, value) => number.set(&mut config, value),
-            Change::AddIgnored(name) => {
-                if !config.ignore.contains(&name) {
-                    config.ignore.push(name);
-                }
-            }
-            Change::RemoveIgnored(name) => config.ignore.retain(|ignored| *ignored != name),
-            Change::ResetToDefaults => {
-                config = Config::default();
-                self.config_problem = None;
-            }
+        if change == Change::ResetToDefaults {
+            self.config_problem = None;
         }
+        let mut config = self.config.clone();
+        settings::apply(&mut config, &change);
         self.use_config(config);
         self.save_config();
+    }
+
+    /// Reads the settings file again if it was saved by hand (or by another
+    /// program) since the tray last read or wrote it, and uses it. A file
+    /// with a mistake is not used: the defaults are, as at start-up, and
+    /// nothing is saved over it until it is fixed or reset.
+    fn reload_config_if_edited(&mut self) {
+        let Some(path) = self.paths.config_file.clone() else {
+            return;
+        };
+        let modified = file_stamp(&path);
+        if modified.is_none() || modified == self.config_modified {
+            return;
+        }
+        self.config_modified = modified;
+        // A file that cannot be read (not UTF-8 text, say) counts as a
+        // mistake too: nothing is saved over it until it is fixed or reset.
+        let (config, problem) = match fs::read_to_string(&path) {
+            Ok(text) => match config::parse(&text) {
+                Ok(config) => (config, None),
+                Err(error) => (Config::default(), Some(config::short_problem(&error))),
+            },
+            Err(error) => (Config::default(), Some(config::read_problem(&error))),
+        };
+        if problem.is_none() && self.config_problem.is_none() && config == self.config {
+            return;
+        }
+        self.config_problem = problem.clone();
+        self.use_config(config);
+        self.log.write(&match problem {
+            Some(problem) => {
+                format!("the settings file has a mistake, so the defaults are in use: {problem}")
+            }
+            None => "the settings file was changed: read again".to_string(),
+        });
+    }
+
+    /// Saves CoolerControl's access token where only you can read it.
+    fn save_coolercontrol_token(&mut self, token: &str) {
+        let Some(path) = self.paths.coolercontrol_token.clone() else {
+            return;
+        };
+        match crate::fans::coolercontrol::save_token(&path, token) {
+            Ok(()) => self.log.write("CoolerControl access token saved"),
+            Err(error) => (self.notify)(
+                "Access token not saved",
+                &format!("{}: {error}", path.display()),
+                "fah-tray-error",
+            ),
+        }
     }
 
     /// Starts using `config`. Only what changed takes effect, and a pause
@@ -1040,17 +1466,36 @@ impl App {
         };
 
         if old.debug != self.config.debug {
+            // Said in the log that stops, or in the one that starts.
+            if !self.config.debug {
+                self.log.write("debug log turned off");
+            }
             self.log = DebugLog::new(self.paths.state_dir.clone(), self.config.debug);
-            self.log.write("debug log turned on");
+            if self.config.debug {
+                self.log.write("debug log turned on");
+            }
+        }
+        if old.fan_settings() != self.config.fan_settings()
+            && let Some(fans) = &self.fans
+        {
+            let settings = self.config.fan_settings();
+            self.log.write(&format!(
+                "fans: the tray tells the fan thread: {}",
+                settings.words()
+            ));
+            let _ = fans.send(ToFans::Settings(settings));
         }
     }
 
     /// Writes the settings file. A failure is shown as a notification.
     fn save_config(&mut self) {
-        let Some(path) = &self.paths.config_file else {
+        let Some(path) = self.paths.config_file.clone() else {
             return;
         };
-        match config::save(&self.config, path) {
+        let saved = config::save(&self.config, &path);
+        // The tray's own change is not an edit by hand.
+        self.config_modified = file_stamp(&path);
+        match saved {
             Ok(()) => self.log.write("settings saved"),
             Err(error) => {
                 self.log
@@ -1083,7 +1528,7 @@ impl App {
         ));
     }
 
-    /// What the Settings submenu shows.
+    /// What the settings window shows.
     fn settings_view(&self) -> SettingsView {
         // The programs in the last reading that auto-pause does not ignore
         // yet, busiest first, each name once.
@@ -1111,6 +1556,7 @@ impl App {
             using_gpu,
             autostart: self.autostart,
             boot_start: self.boot_start.clone(),
+            fans: self.fan_view.clone(),
         }
     }
 
@@ -1241,6 +1687,11 @@ impl App {
             clock: self.clock.clone(),
             today,
             now_minute,
+            fans: editor::EditorFans {
+                general: self.config.fans_while_folding,
+                top_rpm: self.fan_view.top_rpm,
+                percent_only: self.fan_view.no_rpm.is_some(),
+            },
         };
         self.log.write("opening the schedule editor");
         self.editor_open = true;
@@ -1665,6 +2116,7 @@ impl App {
                     Some(cause) => format!("Cause: {}", causes::friendly_name(cause)),
                     None => "Cause: your usual one".to_string(),
                 },
+                fans: schedule.fans.words(self.config.fans_while_folding),
             })
             .collect();
         let presets = [Preset::EveryDay, Preset::Weekdays]
@@ -1736,6 +2188,12 @@ impl App {
         let mut view = self.client_view();
         let (schedule_line, next) = self.describe_schedules();
         view.lines.extend(schedule_line);
+        let clock = &self.clock;
+        let time = |moment: i64| {
+            let (_, minute) = localtime::local_day_and_minute(&LocalZone::now(), moment);
+            clock.show(minute)
+        };
+        view.lines.extend(self.fan_line.text(&time));
         if let Some((note, at)) = &self.note
             && self.now.duration_since(*at) < NOTE_TIME
         {
@@ -1745,7 +2203,7 @@ impl App {
             view.lines
                 .push(format!("Settings not used, defaults instead ({problem})"));
         }
-        view.settings = self.settings_view();
+        view.measuring = self.fan_view.measuring.is_some();
         view.schedules = self.schedule_view(next);
         view
     }
@@ -1765,7 +2223,7 @@ impl App {
             return View {
                 status: Status::NotRunning,
                 lines,
-                settings: SettingsView::default(),
+                measuring: false,
                 schedules: ScheduleView::default(),
             };
         };
@@ -1821,7 +2279,7 @@ impl App {
         View {
             status: summary.status,
             lines,
-            settings: SettingsView::default(),
+            measuring: false,
             schedules: ScheduleView::default(),
         }
     }
@@ -1830,6 +2288,24 @@ impl App {
 /// Reads the schedule file, creating it (with no schedules) if it does not
 /// exist yet, so "Open schedule file" has something to open. On a mistake
 /// no schedule is used, and the mistake is returned for the menu.
+/// When a file was last changed, its size and its inode number. File times
+/// only move every few milliseconds, so a file saved twice in a row can
+/// keep its time; the size or the inode (a new one for each file an editor
+/// writes and renames into place) then still shows the change.
+type FileStamp = (SystemTime, u64, u64);
+
+fn file_stamp(path: &Path) -> Option<FileStamp> {
+    use std::os::unix::fs::MetadataExt;
+    let data = fs::metadata(path).ok()?;
+    Some((data.modified().ok()?, data.len(), data.ino()))
+}
+
+/// Deletes the settings window's two files once it is closed.
+fn remove_window_files(start: &Start) {
+    let _ = fs::remove_file(&start.state_file);
+    let _ = fs::remove_file(&start.qml_file);
+}
+
 fn load_schedules(path: Option<&Path>, causes: &[String]) -> (Schedules, Option<String>) {
     let Some(path) = path else {
         return (Schedules::default(), None);
@@ -1887,6 +2363,7 @@ fn preset_schedule(preset: Preset) -> Schedule {
         }],
         end_action: EndAction::Finish,
         cause: None,
+        fans: crate::fans::ScheduleFans::General,
     }
 }
 
@@ -2009,8 +2486,22 @@ mod tests {
     /// A notification function that shows nothing.
     fn no_notification(_title: &str, _body: &str, _icon: &str) {}
 
-    /// A dialog function that shows nothing.
-    fn no_dialog(_dialog: Dialog, _events: Sender<Event>) {}
+    thread_local! {
+        /// The settings windows opened by `record_window_open`, and the
+        /// files and web pages opened by `record_browser`.
+        static WINDOWS: std::cell::RefCell<Vec<Start>> = const { std::cell::RefCell::new(Vec::new()) };
+        static BROWSED: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// Instead of running qml6: notes which window would open.
+    fn record_window_open(start: &Start, _events: Sender<Event>) -> Result<Stop, String> {
+        WINDOWS.with(|windows| windows.borrow_mut().push(start.clone()));
+        Ok(Stop::none())
+    }
+
+    fn record_browser(url: &str) {
+        BROWSED.with(|browsed| browsed.borrow_mut().push(url.to_string()));
+    }
 
     /// Instead of asking systemd: notes that it was asked.
     fn record_boot_read(_events: Sender<Event>) {
@@ -2132,7 +2623,7 @@ mod tests {
         let (events, event_receiver) = mpsc::channel();
         let mut app = App::new(config, commands, events, gpu, paths);
         app.notify = no_notification;
-        app.ask = no_dialog;
+        app.open_window = record_window_open;
         app.read_boot = record_boot_read;
         app.change_boot = record_boot_change;
         app.open_editor = record_editor;
@@ -2144,10 +2635,40 @@ mod tests {
         app.read_gpu = no_gpu_in_use;
         app.open_url = no_browser;
         app.run_service = no_systemctl;
+        app.start_fans = record_fans_start;
+        app.fan_quit_wait = Duration::ZERO;
         // An empty path never exists: never "stopped on battery", whatever
         // the machine running the tests is doing.
         app.battery_marker = PathBuf::new();
         (app, command_receiver, event_receiver)
+    }
+
+    thread_local! {
+        /// What the App sent to the fan thread (which tests never start).
+        static FAN_MESSAGES: std::cell::RefCell<Option<Receiver<ToFans>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// Instead of starting the fan thread: keeps what would reach it.
+    fn record_fans_start(
+        _places: Places,
+        _settings: FanSettings,
+        _events: Sender<Event>,
+    ) -> Option<Sender<ToFans>> {
+        let (sender, receiver) = mpsc::channel();
+        FAN_MESSAGES.with(|messages| *messages.borrow_mut() = Some(receiver));
+        Some(sender)
+    }
+
+    /// The messages sent to the fan thread since the last call.
+    fn fan_messages() -> Vec<ToFans> {
+        FAN_MESSAGES.with(|messages| {
+            messages
+                .borrow()
+                .as_ref()
+                .map(|receiver| receiver.try_iter().collect())
+                .unwrap_or_default()
+        })
     }
 
     /// Instead of reading the GPU: nothing uses it.
@@ -2864,6 +3385,31 @@ mod tests {
     }
 
     #[test]
+    fn the_coolercontrol_token_never_reaches_the_debug_log() {
+        let dir = TempDir::new("token-log");
+        let config = Config {
+            debug: true,
+            ..Config::default()
+        };
+        let (mut app, _commands, _events) = new_app_with(config, paths_in(&dir));
+        let token = "cc-token-1234567890abcdef";
+        // As the settings window sends it.
+        app.handle(Event::Menu(MenuAction::OpenSettingsWindow));
+        let id = WINDOWS.with(|windows| windows.take())[0].id;
+        app.handle(window_line(
+            id,
+            &format!(r#"{{"coolercontrol_token":"{token}"}}"#),
+        ));
+        app.finish();
+        let saved = std::fs::read_to_string(dir.0.join("config/fah-tray/coolercontrol-token"));
+        assert_eq!(saved.unwrap().trim(), token);
+        let log = std::fs::read_to_string(dir.0.join("state/debug.log")).unwrap();
+        assert!(log.contains("CoolerControl access token saved"), "{log}");
+        assert!(log.contains("<hidden>"), "{log}");
+        assert!(!log.contains(token), "{log}");
+    }
+
+    #[test]
     fn the_debug_log_tells_the_story() {
         let dir = TempDir::new("debug");
         let config = Config {
@@ -2931,7 +3477,7 @@ mod tests {
         );
     }
 
-    // --- The Settings menu ---------------------------------------------------
+    // --- Settings ----------------------------------------------------------
 
     /// Every file in `dir`: the settings file, the state directory (pause
     /// file, debug log) and the autostart file.
@@ -2942,6 +3488,8 @@ mod tests {
             autostart_file: Some(dir.0.join("config/autostart/fah-tray.desktop")),
             schedule_file: Some(dir.0.join("config/fah-tray/schedule.toml")),
             cause_cache: Some(dir.0.join("cache/fah-tray/causes.json")),
+            coolercontrol_token: Some(dir.0.join("config/fah-tray/coolercontrol-token")),
+            runtime_dir: Some(dir.0.join("run")),
         }
     }
 
@@ -2958,7 +3506,8 @@ mod tests {
         (app, commands, control)
     }
 
-    /// A settings change, as the menu or a dialog sends it.
+    /// A settings change, as the main loop gets it from the settings window
+    /// once checked.
     fn setting(change: Change) -> Event {
         Event::Menu(MenuAction::Change(change))
     }
@@ -2974,17 +3523,11 @@ mod tests {
         /// and what they said.
         static SHOWN: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
         static BODIES: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
-        /// The dialogs asked by `record_dialog`.
-        static ASKED: std::cell::RefCell<Vec<Dialog>> = const { std::cell::RefCell::new(Vec::new()) };
     }
 
     fn record_notification(title: &str, body: &str, _icon: &str) {
         SHOWN.with(|shown| shown.borrow_mut().push(title.to_string()));
         BODIES.with(|bodies| bodies.borrow_mut().push(body.to_string()));
-    }
-
-    fn record_dialog(dialog: Dialog, _events: Sender<Event>) {
-        ASKED.with(|asked| asked.borrow_mut().push(dialog));
     }
 
     /// The notifications shown since the last call.
@@ -3018,7 +3561,7 @@ mod tests {
         app.handle(gpu(&[("steam", 50)]));
         assert_eq!(sent(&commands), vec![command(FoldState::Fold, "")]);
         assert_eq!(saved_config(&dir).gpu_threshold_percent, 60);
-        assert_eq!(app.view().settings.config.gpu_threshold_percent, 60);
+        assert_eq!(app.settings_view().config.gpu_threshold_percent, 60);
     }
 
     #[test]
@@ -3029,11 +3572,11 @@ mod tests {
         pause_takes_effect(&mut app);
         // "Add a program using the GPU now" lists the last reading.
         assert_eq!(
-            app.view().settings.using_gpu,
+            app.settings_view().using_gpu,
             vec![("steam".to_string(), 50), ("vlc".to_string(), 3)]
         );
         app.handle(setting(Change::AddIgnored("steam".to_string())));
-        assert_eq!(app.view().settings.using_gpu, vec![("vlc".to_string(), 3)]);
+        assert_eq!(app.settings_view().using_gpu, vec![("vlc".to_string(), 3)]);
         app.handle(gpu(&[("steam", 50)]));
         assert_eq!(
             sent(&commands),
@@ -3151,9 +3694,9 @@ mod tests {
         );
         assert!(saved_config(&dir).debug);
 
-        assert!(app.view().settings.autostart);
+        assert!(app.settings_view().autostart);
         app.handle(setting(Change::Switch(Switch::Autostart, false)));
-        assert!(!app.view().settings.autostart);
+        assert!(!app.settings_view().autostart);
         let autostart = paths_in(&dir).autostart_file.unwrap();
         assert!(
             std::fs::read_to_string(&autostart)
@@ -3161,8 +3704,35 @@ mod tests {
                 .contains("Hidden=true")
         );
         app.handle(setting(Change::Switch(Switch::Autostart, true)));
-        assert!(app.view().settings.autostart);
+        assert!(app.settings_view().autostart);
         assert!(!autostart.exists());
+    }
+
+    #[test]
+    fn the_debug_log_says_when_it_is_turned_off_and_on() {
+        let dir = TempDir::new("debug-off-on");
+        let config = Config {
+            debug: true,
+            ..quick_config()
+        };
+        let (mut app, _commands, _control) = app_with_files(config, &dir);
+        let log = dir.0.join("state/debug.log");
+        let text = || std::fs::read_to_string(&log).unwrap();
+        // Off: its last line says so, then nothing more is written.
+        app.handle(setting(Change::Switch(Switch::Debug, false)));
+        let last = text().lines().last().unwrap().to_string();
+        assert!(last.ends_with("  debug log turned off"), "{last}");
+        let length = text().len();
+        app.handle(setting(Change::Switch(Switch::Notifications, false)));
+        assert_eq!(text().len(), length);
+        // On again: "turned on" once, after "turned off".
+        app.handle(setting(Change::Switch(Switch::Debug, true)));
+        let turned: Vec<String> = text()
+            .lines()
+            .filter(|line| line.contains("debug log turned"))
+            .map(|line| line.split("  ").last().unwrap().to_string())
+            .collect();
+        assert_eq!(turned, ["debug log turned off", "debug log turned on"]);
     }
 
     #[test]
@@ -3171,16 +3741,17 @@ mod tests {
         let (mut app, _commands, _control) = app_with_files(quick_config(), &dir);
         let file = paths_in(&dir).config_file.unwrap();
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        // Broken while the tray runs: read at the next event, the defaults
+        // are used, as at start-up.
         std::fs::write(&file, "gpu_threshold_percent = 8.5\n").unwrap();
-        app.set_config_problem(Some("line 1: invalid type".to_string()));
-        assert_eq!(
-            app.view().settings.file_problem,
-            Some("line 1: invalid type".to_string())
-        );
+        app.handle(Event::Tick);
+        let problem = "line 1: invalid type: floating point `8.5`, expected u32";
+        assert_eq!(app.settings_view().file_problem, Some(problem.to_string()));
+        assert_eq!(app.settings_view().config, Config::default());
 
         // Starting at login is not kept in that file: it still changes.
         app.handle(setting(Change::Switch(Switch::Autostart, false)));
-        assert!(!app.view().settings.autostart);
+        assert!(!app.settings_view().autostart);
 
         // Other changes would throw the file away: refused.
         app.handle(setting(Change::Number(Number::Sustain, 10)));
@@ -3188,12 +3759,12 @@ mod tests {
             std::fs::read_to_string(&file).unwrap(),
             "gpu_threshold_percent = 8.5\n"
         );
-        assert_eq!(app.view().settings.config.sustain_seconds, 0);
+        assert_eq!(app.settings_view().config.sustain_seconds, 5);
 
         app.handle(setting(Change::ResetToDefaults));
         assert_eq!(saved_config(&dir), Config::default());
-        assert_eq!(app.view().settings.config, Config::default());
-        assert_eq!(app.view().settings.file_problem, None);
+        assert_eq!(app.settings_view().config, Config::default());
+        assert_eq!(app.settings_view().file_problem, None);
         assert!(
             !app.view()
                 .lines
@@ -3202,22 +3773,370 @@ mod tests {
         );
     }
 
+    /// A line the settings window printed (after FAH-TRAY-CHANGE).
+    fn window_line(id: u64, text: &str) -> Event {
+        Event::SettingsWindow {
+            id,
+            what: WindowEvent::Message(settings_window::RawLine(text.to_string())),
+        }
+    }
+
+    /// What the open settings window's state file says.
+    fn window_state(app: &App) -> serde_json::Value {
+        let window = app.window.as_ref().expect("the window is open");
+        let text = std::fs::read_to_string(&window.start.state_file).unwrap();
+        serde_json::from_str(&text).unwrap()
+    }
+
     #[test]
-    fn dialogs_are_asked_with_the_current_value() {
-        let (mut app, _commands) = app_after(1);
-        app.ask = record_dialog;
-        app.handle(Event::Menu(MenuAction::AskNumber(Number::ResumeDelay)));
-        app.handle(Event::Menu(MenuAction::AskProgramName));
-        app.handle(Event::Menu(MenuAction::AskReset));
-        let asked = ASKED.with(|asked| asked.take());
+    fn the_settings_window_opens_once_and_comes_to_the_front() {
+        let dir = TempDir::new("window-once");
+        let (mut app, _commands, _control) = app_with_files(quick_config(), &dir);
+        WINDOWS.with(|windows| windows.take());
+        app.handle(Event::Menu(MenuAction::OpenSettingsWindow));
+        let opened = WINDOWS.with(|windows| windows.take());
+        assert_eq!(opened, [Start::in_dir(1, &dir.0.join("run"))]);
+        // Its state file is there before it starts, with the settings.
+        let state = window_state(&app);
+        assert_eq!(state["raise"], 0);
+        assert_eq!(state["auto_pause"]["numbers"][1]["value"], "0");
+
+        // "Settings…" again: no second window, the open one comes forward.
+        app.handle(Event::Menu(MenuAction::OpenSettingsWindow));
+        assert!(WINDOWS.with(|windows| windows.take()).is_empty());
+        assert_eq!(window_state(&app)["raise"], 1);
+
+        // Closed: its files go; the next one is a new window.
+        app.handle(Event::SettingsWindow {
+            id: 1,
+            what: WindowEvent::Closed(None),
+        });
+        assert!(app.window.is_none());
+        assert!(!opened[0].state_file.exists());
+        app.handle(Event::Menu(MenuAction::OpenSettingsWindow));
+        assert_eq!(WINDOWS.with(|windows| windows.take())[0].id, 2);
+        // A late line from the first window changes nothing.
+        app.handle(window_line(1, r#"{"switch":"notifications","on":false}"#));
+        assert!(app.settings_view().config.notifications);
+
+        // Quitting the tray closes it.
+        let state_file = app.window.as_ref().unwrap().start.state_file.clone();
+        app.finish();
+        assert!(app.window.is_none());
+        assert!(!state_file.exists());
+    }
+
+    #[test]
+    fn the_window_s_changes_are_checked_used_and_saved() {
+        let dir = TempDir::new("window-changes");
+        let (mut app, _commands, _control) = app_with_files(quick_config(), &dir);
+        app.handle(Event::Menu(MenuAction::OpenSettingsWindow));
+        let id = WINDOWS.with(|windows| windows.take())[0].id;
+        app.handle(Event::SettingsWindow {
+            id,
+            what: WindowEvent::Opened,
+        });
+
+        app.handle(window_line(
+            id,
+            r#"{"choose":"gpu_threshold_percent","value":"15"}"#,
+        ));
+        assert_eq!(saved_config(&dir).gpu_threshold_percent, 15);
+        let state = window_state(&app);
+        assert_eq!(state["handled"], 1);
+        assert_eq!(state["auto_pause"]["numbers"][0]["value"], "15");
+
+        // Not accepted: the window shows why under the field; nothing saved.
+        app.handle(window_line(
+            id,
+            r#"{"custom":"gpu_threshold_percent","text":"101"}"#,
+        ));
+        let state = window_state(&app);
+        assert_eq!(state["handled"], 2);
         assert_eq!(
-            asked,
-            [
-                Dialog::Number(Number::ResumeDelay, 0),
-                Dialog::ProgramName,
-                Dialog::Reset
-            ]
+            state["problems"]["gpu_threshold_percent"],
+            "101 is out of range. Enter a whole number from 1 to 100."
         );
+        assert_eq!(saved_config(&dir).gpu_threshold_percent, 15);
+        // Fixed: the problem goes.
+        app.handle(window_line(
+            id,
+            r#"{"custom":"gpu_threshold_percent","text":"12"}"#,
+        ));
+        let state = window_state(&app);
+        assert_eq!(state["problems"], serde_json::json!({}));
+        assert_eq!(saved_config(&dir).gpu_threshold_percent, 12);
+
+        // The ignore list, a fan setting and a switch, the same way.
+        app.handle(window_line(id, r#"{"ignore_add":"blender"}"#));
+        app.handle(window_line(
+            id,
+            r#"{"choose":"fans_after_folding","value":"auto"}"#,
+        ));
+        app.handle(window_line(id, r#"{"switch":"notifications","on":false}"#));
+        let saved = saved_config(&dir);
+        assert_eq!(saved.ignore, ["blender"]);
+        assert_eq!(saved.fans_after_folding, crate::fans::AfterFolding::Auto);
+        assert!(!saved.notifications);
+        // Starting at login is not in the settings file, but changes too.
+        app.handle(window_line(id, r#"{"switch":"autostart","on":false}"#));
+        assert!(!app.settings_view().autostart);
+        // Reset, after the window asked.
+        app.handle(window_line(id, r#"{"action":"reset"}"#));
+        assert_eq!(saved_config(&dir), Config::default());
+    }
+
+    #[test]
+    fn a_window_that_cannot_open_says_why_and_opens_the_settings_file() {
+        let dir = TempDir::new("window-fails");
+        let (mut app, _commands, _control) = app_with_files(quick_config(), &dir);
+        app.notify = record_notification;
+        app.open_url = record_browser;
+        shown();
+        BROWSED.with(|browsed| browsed.take());
+        fn no_qml6(_start: &Start, _events: Sender<Event>) -> Result<Stop, String> {
+            Err(
+                "cannot run qml6 (No such file or directory (os error 2)); install the \
+                 qt6-declarative package"
+                    .to_string(),
+            )
+        }
+        app.open_window = no_qml6;
+        app.handle(Event::Menu(MenuAction::OpenSettingsWindow));
+        assert!(app.window.is_none());
+        let settings_file = paths_in(&dir).config_file.unwrap().display().to_string();
+        assert_eq!(
+            BROWSED.with(|browsed| browsed.take()),
+            [settings_file.as_str()]
+        );
+        let said = bodies();
+        assert!(said[0].starts_with("cannot run qml6"), "{said:?}");
+        assert!(said[0].contains("The settings file opens instead."));
+        assert!(!dir.0.join("run").join(settings_window::STATE_FILE).exists());
+
+        // It started, but closed before it was open (a QML error, say).
+        app.open_window = record_window_open;
+        app.handle(Event::Menu(MenuAction::OpenSettingsWindow));
+        let id = WINDOWS.with(|windows| windows.take())[0].id;
+        app.handle(Event::SettingsWindow {
+            id,
+            what: WindowEvent::Closed(Some(
+                "the settings window did not open: module \"QtQuick.Controls\" is not installed"
+                    .to_string(),
+            )),
+        });
+        assert_eq!(shown(), ["Settings window did not open"]);
+        assert_eq!(
+            BROWSED.with(|browsed| browsed.take()),
+            [settings_file.as_str()]
+        );
+        assert!(app.window.is_none());
+    }
+
+    #[test]
+    fn a_settings_file_that_is_not_text_is_not_overwritten() {
+        let dir = TempDir::new("not-text");
+        let (mut app, _commands, _control) = app_with_files(quick_config(), &dir);
+        app.handle(Event::Menu(MenuAction::OpenSettingsWindow));
+        let id = WINDOWS.with(|windows| windows.take())[0].id;
+        app.handle(window_line(
+            id,
+            r#"{"choose":"gpu_threshold_percent","value":"15"}"#,
+        ));
+        // Saved by hand with bytes that are not UTF-8 text.
+        let file = paths_in(&dir).config_file.unwrap();
+        let mut bytes = std::fs::read(&file).unwrap();
+        bytes.extend_from_slice(b"# caf\xe9\n");
+        std::fs::write(&file, &bytes).unwrap();
+        app.handle(Event::Tick);
+        let problem = app.settings_view().file_problem.unwrap_or_default();
+        assert!(problem.contains("not valid UTF-8"), "{problem}");
+        // A change in the window does not write over it.
+        app.handle(window_line(
+            id,
+            r#"{"choose":"sustain_seconds","value":"3"}"#,
+        ));
+        assert_eq!(std::fs::read(&file).unwrap(), bytes);
+    }
+
+    #[test]
+    fn a_settings_file_saved_by_hand_is_read_again_and_not_overwritten() {
+        let dir = TempDir::new("hand-edit");
+        let (mut app, _commands, _control) = app_with_files(quick_config(), &dir);
+        app.handle(Event::Menu(MenuAction::OpenSettingsWindow));
+        let id = WINDOWS.with(|windows| windows.take())[0].id;
+        app.handle(window_line(
+            id,
+            r#"{"choose":"gpu_threshold_percent","value":"15"}"#,
+        ));
+
+        // Saved by hand while the window is open: read at the next event,
+        // and the window shows it.
+        let file = paths_in(&dir).config_file.unwrap();
+        let mut edited = saved_config(&dir);
+        edited.sustain_seconds = 10;
+        std::fs::write(&file, settings::file_text(&edited) + "# edited by hand\n").unwrap();
+        app.handle(Event::Tick);
+        assert_eq!(app.settings_view().config.sustain_seconds, 10);
+        assert_eq!(
+            window_state(&app)["auto_pause"]["numbers"][1]["value"],
+            "10"
+        );
+
+        // The next change in the window keeps the hand-made one.
+        app.handle(window_line(
+            id,
+            r#"{"choose":"resume_delay_seconds","value":"60"}"#,
+        ));
+        let saved = saved_config(&dir);
+        assert_eq!(saved.sustain_seconds, 10);
+        assert_eq!(saved.resume_delay_seconds, 60);
+        assert_eq!(saved.gpu_threshold_percent, 15);
+
+        // A change in the same moment as the edit: the file is read first.
+        let mut edited = saved_config(&dir);
+        edited.ignore = vec!["obs*".to_string()];
+        std::fs::write(&file, settings::file_text(&edited)).unwrap();
+        app.handle(window_line(id, r#"{"switch":"debug","on":true}"#));
+        let saved = saved_config(&dir);
+        assert_eq!(saved.ignore, ["obs*"]);
+        assert!(saved.debug);
+
+        // A mistake: the defaults, the window says why and greys out what
+        // would be saved over the file.
+        std::fs::write(&file, "sustain_seconds = \"ten\"\n").unwrap();
+        app.handle(Event::Tick);
+        let state = window_state(&app);
+        assert!(
+            state["file_problem"]
+                .as_str()
+                .unwrap()
+                .starts_with("line 1: invalid type"),
+            "{state}"
+        );
+        assert_eq!(app.settings_view().config, Config::default());
+        app.handle(window_line(
+            id,
+            r#"{"choose":"sustain_seconds","value":"3"}"#,
+        ));
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "sustain_seconds = \"ten\"\n"
+        );
+    }
+
+    /// The files in the state directory now, by name.
+    fn state_files(dir: &TempDir) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir.0.join("state"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().to_string())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn open_debug_log_opens_the_older_copy_when_it_is_the_only_one() {
+        let dir = TempDir::new("open-old-log");
+        let (mut app, _commands, _control) = app_with_files(quick_config(), &dir);
+        app.open_url = record_browser;
+        BROWSED.with(|browsed| browsed.take());
+        let state_dir = dir.0.join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::write(state_dir.join("debug.log.old"), "older lines\n").unwrap();
+        app.handle(Event::Menu(MenuAction::OpenSettingsWindow));
+        let id = WINDOWS.with(|windows| windows.take())[0].id;
+        app.handle(window_line(id, r#"{"action":"open_debug_log"}"#));
+        let old = state_dir.join("debug.log.old").display().to_string();
+        assert_eq!(BROWSED.with(|browsed| browsed.take()), [old.as_str()]);
+        // With the current log there, that one.
+        std::fs::write(state_dir.join("debug.log"), "new lines\n").unwrap();
+        app.handle(window_line(id, r#"{"action":"open_debug_log"}"#));
+        let log = state_dir.join("debug.log").display().to_string();
+        assert_eq!(BROWSED.with(|browsed| browsed.take()), [log.as_str()]);
+    }
+
+    #[test]
+    fn a_partly_deleted_debug_log_is_said_so() {
+        let dir = TempDir::new("delete-log-partly");
+        let (mut app, _commands, _control) = app_with_files(quick_config(), &dir);
+        app.notify = record_notification;
+        shown();
+        let state_dir = dir.0.join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::write(state_dir.join("debug.log"), "lines\n").unwrap();
+        // The older copy cannot be deleted (here: it is a folder).
+        std::fs::create_dir(state_dir.join("debug.log.old")).unwrap();
+        app.handle(Event::Menu(MenuAction::DeleteDebugLog));
+        assert!(!state_dir.join("debug.log").exists());
+        let said = SHOWN.with(|shown| shown.take());
+        let bodies = BODIES.with(|bodies| bodies.take());
+        assert_eq!(said, ["Debug log partly deleted"], "{bodies:?}");
+        assert!(
+            bodies[0].starts_with("Deleted debug.log, but not debug.log.old:"),
+            "{bodies:?}"
+        );
+    }
+
+    #[test]
+    fn deleting_the_debug_log_after_the_window_asked() {
+        let dir = TempDir::new("delete-log");
+        let config = Config {
+            debug: true,
+            ..quick_config()
+        };
+        let (mut app, _commands, _control) = app_with_files(config, &dir);
+        app.notify = record_notification;
+        shown();
+        let state_dir = dir.0.join("state");
+        std::fs::write(state_dir.join("debug.log.old"), "older lines\n").unwrap();
+        std::fs::write(state_dir.join("notes.txt"), "not the tray's\n").unwrap();
+        app.handle(Event::Menu(MenuAction::OpenSettingsWindow));
+        let id = WINDOWS.with(|windows| windows.take())[0].id;
+        let state = window_state(&app);
+        assert_eq!(state["debug_log"]["exists"], true);
+        assert!(
+            state["debug_log"]["question"]
+                .as_str()
+                .unwrap()
+                .ends_with("Debug log is on, so a new log starts right away.")
+        );
+        // Asking (and Cancel) happen in the window: until it sends the
+        // change, nothing is deleted.
+        app.handle(Event::Tick);
+        assert!(state_files(&dir).contains(&"debug.log.old".to_string()));
+
+        let before = state_files(&dir);
+        app.handle(window_line(id, r#"{"action":"delete_debug_log"}"#));
+        // Only the older copy is gone (and the log, started again below);
+        // every other file is still there.
+        let mut expected = before.clone();
+        expected.retain(|name| name != "debug.log.old");
+        assert_eq!(state_files(&dir), expected);
+        assert!(expected.contains(&"notes.txt".to_string()));
+        // A new log, started right away.
+        let log = std::fs::read_to_string(state_dir.join("debug.log")).unwrap();
+        assert_eq!(log.lines().count(), 1, "{log}");
+        assert!(log.ends_with("the debug log was deleted; a new log starts here\n"));
+        assert_eq!(shown(), ["Debug log deleted"]);
+
+        // With the debug log off, nothing new is written.
+        app.handle(window_line(id, r#"{"switch":"debug","on":false}"#));
+        app.handle(window_line(id, r#"{"action":"delete_debug_log"}"#));
+        assert!(!state_dir.join("debug.log").exists());
+        let said = bodies();
+        assert_eq!(said.len(), 1);
+        assert!(said[0].starts_with("Deleted debug.log in "), "{said:?}");
+        assert!(!said[0].contains("new log"));
+        assert_eq!(window_state(&app)["debug_log"]["exists"], false);
+        app.handle(window_line(id, r#"{"action":"delete_debug_log"}"#));
+        assert_eq!(bodies(), ["There was no debug log to delete."]);
+
+        // It cannot be deleted (here: it is a folder): the notification says why.
+        std::fs::create_dir(state_dir.join("debug.log")).unwrap();
+        app.handle(window_line(id, r#"{"action":"delete_debug_log"}"#));
+        assert_eq!(shown(), ["Debug log not deleted"]);
+        assert!(state_files(&dir).contains(&"notes.txt".to_string()));
     }
 
     #[test]
@@ -3225,7 +4144,7 @@ mod tests {
         let (mut app, _commands, _events) =
             test_app(Config::default(), GpuMonitor::NoNvidiaGpu, Paths::default());
         app.handle(Event::ClientDisconnected);
-        let settings = app.view().settings;
+        let settings = app.settings_view();
         assert_eq!(settings.config, Config::default());
         assert_eq!(
             settings.auto_pause_unavailable,
@@ -3233,7 +4152,7 @@ mod tests {
         );
         // Settings that do not need the GPU still change.
         app.handle(setting(Change::Switch(Switch::Notifications, false)));
-        assert!(!app.view().settings.config.notifications);
+        assert!(!app.settings_view().config.notifications);
     }
 
     #[test]
@@ -3242,9 +4161,9 @@ mod tests {
         let (mut app, _commands) = app_after(1);
         // Asked once at start-up, not again for a minute.
         assert_eq!(boot_calls(), ["read"]);
-        assert_eq!(app.view().settings.boot_start, BootStart::Unknown);
+        assert_eq!(app.settings_view().boot_start, BootStart::Unknown);
         app.handle_at(Event::BootStart(BootStart::On), t);
-        assert_eq!(app.view().settings.boot_start, BootStart::On);
+        assert_eq!(app.settings_view().boot_start, BootStart::On);
         app.handle_at(Event::Tick, t + secs(30));
         assert!(boot_calls().is_empty());
         app.handle_at(Event::Tick, t + secs(61));
@@ -3257,9 +4176,9 @@ mod tests {
             t + secs(62),
         );
         assert_eq!(boot_calls(), ["disable"]);
-        assert_eq!(app.view().settings.boot_start, BootStart::On);
+        assert_eq!(app.settings_view().boot_start, BootStart::On);
         app.handle_at(Event::BootStart(BootStart::Off), t + secs(63));
-        assert_eq!(app.view().settings.boot_start, BootStart::Off);
+        assert_eq!(app.settings_view().boot_start, BootStart::Off);
         app.handle_at(
             setting(Change::Switch(Switch::BootStart, true)),
             t + secs(64),
@@ -3898,6 +4817,231 @@ mod tests {
             now: LoggedOut::Off,
         }));
         assert_eq!(shown(), ["Run schedules when logged out: not changed"]);
+    }
+
+    // --- Fans ----------------------------------------------------------------
+
+    /// The inputs sent to the fan thread since the last call.
+    fn fan_inputs() -> Vec<FanInput> {
+        fan_messages()
+            .into_iter()
+            .filter_map(|message| match message {
+                ToFans::Input(input) => Some(input),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_fan_thread_hears_what_the_client_does_and_which_window_is_open() {
+        use crate::fans::{Goal, ScheduleFans};
+        let dir = TempDir::new("fan-input");
+        let mut work = repeating("Work", &Weekday::ALL, &[window("08:00", "17:00")]);
+        work.fans = ScheduleFans::Goal(Goal::Max);
+        let schedules = Schedules {
+            list: vec![work],
+            ..Schedules::default()
+        };
+        let (mut app, _commands) = scheduled_app(&dir, &schedules, monday(9, 0), FOLDING);
+        tick_at(&mut app, monday(9, 0) + 1);
+        let input = fan_inputs().pop().expect("an input");
+        assert_eq!(input.doing, Some(Doing::Folding));
+        assert!(input.active, "the tray acts on schedules");
+        let window = input.window.expect("the window");
+        assert_eq!(window.fans, ScheduleFans::Goal(Goal::Max));
+        assert_eq!(window.until, Some(monday(17, 0)));
+        assert_eq!(window.schedule, "Work");
+
+        // After the window: none, and the client still reported.
+        tick_at(&mut app, monday(17, 30));
+        let input = fan_inputs().pop().expect("an input");
+        assert_eq!(input.window, None);
+        assert_eq!(input.doing, Some(Doing::Folding));
+    }
+
+    #[test]
+    fn fan_settings_and_measuring_reach_the_fan_thread() {
+        use crate::fans::Goal;
+        let dir = TempDir::new("fan-settings");
+        let (mut app, _commands) =
+            scheduled_app(&dir, &Schedules::default(), monday(9, 0), FOLDING);
+        fan_messages();
+        app.handle(Event::Menu(MenuAction::Change(Change::Fans(Some(
+            Goal::Rpm(5000),
+        )))));
+        let settings: Vec<FanSettings> = fan_messages()
+            .into_iter()
+            .filter_map(|message| match message {
+                ToFans::Settings(settings) => Some(settings),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(settings.len(), 1);
+        assert_eq!(settings[0].general, Some(Goal::Rpm(5000)));
+        // Saved in the settings file.
+        let (saved, _) = config::load(paths_in(&dir).config_file.as_deref());
+        assert_eq!(saved.fans_while_folding, Some(Goal::Rpm(5000)));
+
+        // "Measure now…" in the window (which warned first), "Stop
+        // measuring fans" in the tray menu.
+        app.handle(Event::Menu(MenuAction::OpenSettingsWindow));
+        let id = WINDOWS.with(|windows| windows.take())[0].id;
+        app.handle(window_line(id, r#"{"action":"measure"}"#));
+        app.handle(Event::Menu(MenuAction::StopMeasuringFans));
+        let kinds: Vec<&str> = fan_messages()
+            .iter()
+            .filter_map(|message| match message {
+                ToFans::Measure => Some("measure"),
+                ToFans::StopMeasuring => Some("stop"),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(kinds, ["measure", "stop"]);
+    }
+
+    #[test]
+    fn what_the_fan_thread_reports_is_shown() {
+        use crate::fans::Goal;
+        use crate::fans::plan::Notice;
+        let dir = TempDir::new("fan-report");
+        let (mut app, _commands) =
+            scheduled_app(&dir, &Schedules::default(), monday(9, 0), FOLDING);
+        shown();
+        let report = FanReport {
+            view: FanView {
+                app: Some("DAMX".to_string()),
+                ..FanView::default()
+            },
+            line: FanLine::Up {
+                goal: Goal::Max,
+                app: "DAMX".to_string(),
+                until: None,
+            },
+            notice: Some(Notice {
+                title: "Fans not put back".to_string(),
+                body: "…".to_string(),
+            }),
+            ask_measure: true,
+            log: Vec::new(),
+        };
+        app.handle(Event::Fans(report.clone()));
+        let view = app.view();
+        assert!(
+            view.lines
+                .contains(&"Fans: Max (DAMX) while folding".to_string()),
+            "{:?}",
+            view.lines
+        );
+        assert_eq!(app.settings_view().fans.app.as_deref(), Some("DAMX"));
+        assert_eq!(shown(), ["Fans not put back"]);
+        // Asked once whether to measure, not every time.
+        app.handle(Event::Fans(report));
+        let confirms = CONFIRMS.with(|list| list.take());
+        assert_eq!(confirms.len(), 1);
+        assert!(confirms[0].0.contains("not measured yet"));
+    }
+
+    #[test]
+    fn quitting_lets_the_fan_thread_put_the_fans_back() {
+        let dir = TempDir::new("fan-quit");
+        let (mut app, _commands) =
+            scheduled_app(&dir, &Schedules::default(), monday(9, 0), FOLDING);
+        fan_messages();
+        app.finish();
+        assert!(
+            fan_messages()
+                .iter()
+                .any(|message| matches!(message, ToFans::Quit(_)))
+        );
+    }
+
+    /// Instead of the fan thread: answers Quit as it does after putting
+    /// the fans back.
+    fn answering_fans_start(
+        _places: Places,
+        _settings: FanSettings,
+        _events: Sender<Event>,
+    ) -> Option<Sender<ToFans>> {
+        let (sender, receiver) = mpsc::channel();
+        std::thread::spawn(move || {
+            for message in receiver {
+                if let ToFans::Quit(done) = message {
+                    let _ = done.send(vec![
+                        "quitting: putting the fans back first".to_string(),
+                        "fans put back (Auto)".to_string(),
+                    ]);
+                    return;
+                }
+            }
+        });
+        Some(sender)
+    }
+
+    #[test]
+    fn what_the_tray_tells_the_fan_thread_is_logged_when_it_changes() {
+        use crate::fans::Goal;
+        let dir = TempDir::new("fan-input-log");
+        let config = Config {
+            debug: true,
+            ..Config::default()
+        };
+        let (mut app, _commands, _control) = new_app_with(config, paths_in(&dir));
+        let mut state: serde_json::Value = serde_json::from_str(RECORDING).unwrap();
+        state["initial"]["groups"][""]["config"]["paused"] = json!(false);
+        connect(&mut app, state["initial"].clone());
+        // Sent again every second, but logged only when it changes.
+        for _ in 0..3 {
+            app.handle(Event::Tick);
+        }
+        change(&mut app, json!(["groups", "", "config", "paused", true]));
+        app.handle(Event::Tick);
+        app.handle(Event::Menu(MenuAction::Change(Change::Fans(Some(
+            Goal::Max,
+        )))));
+        let log = std::fs::read_to_string(dir.0.join("state/debug.log")).unwrap();
+        let inputs: Vec<&str> = log
+            .lines()
+            .filter_map(|line| line.split_once("fans: the tray tells the fan thread: the client"))
+            .map(|(_, rest)| rest)
+            .collect();
+        // Before connecting, folding, paused: once each.
+        assert_eq!(inputs.len(), 3, "{log}");
+        assert!(
+            inputs[0].starts_with(" is not running; no schedule window"),
+            "{log}"
+        );
+        assert!(inputs[1].starts_with(" folds; no schedule window"), "{log}");
+        assert!(
+            inputs[2].starts_with(" is paused; no schedule window"),
+            "{log}"
+        );
+        assert!(
+            log.contains(
+                "fans: the tray tells the fan thread: Fans while folding Max; after folding \
+                 back to how they were; fan app Auto-detect"
+            ),
+            "{log}"
+        );
+    }
+
+    #[test]
+    fn what_the_fans_did_at_quit_reaches_the_debug_log() {
+        let dir = TempDir::new("fan-quit-log");
+        let config = Config {
+            debug: true,
+            ..Config::default()
+        };
+        let (mut app, _commands, _control) = new_app_with(config, paths_in(&dir));
+        app.start_fans = answering_fans_start;
+        app.fan_quit_wait = Duration::from_secs(5);
+        app.handle(Event::Tick);
+        app.finish();
+        let log = std::fs::read_to_string(dir.0.join("state/debug.log")).unwrap();
+        assert!(
+            log.contains("fans: quitting: putting the fans back first")
+                && log.contains("fans: fans put back (Auto)"),
+            "{log}"
+        );
     }
 
     #[test]

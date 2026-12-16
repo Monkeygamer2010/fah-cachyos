@@ -11,6 +11,95 @@ What changed in each version of the two packages, newest first.
 
 To update, see [Updating](docs/INSTALL.md#8-updating).
 
+## 2026-12-15: tray 0.5.0
+
+### Tray 0.5.0
+
+- **A settings window instead of the Settings menu.** On Plasma a tray menu
+  closes after every click, and a tray app cannot keep it open (Plasma
+  shows it as a plain Qt menu, which closes when an item is chosen), so
+  changing several settings meant opening the menu again each time. Now
+  **Settings…** in the tray menu opens one window with every setting and
+  action the menu had, in the same groups (Auto-pause, Fans, General) and
+  with the same one-line descriptions. It stays open until you close it,
+  and each change applies at once, as in the menu. Typed values (Custom…,
+  program names, commands, the CoolerControl token) apply when you press
+  Set, Add or Save token, and the window says in red why one was not
+  accepted. **Settings…** again brings the open window to the front. If it
+  cannot open, a notification says why and the settings file opens
+  instead. The kdialog dialogs for settings are gone; kdialog still asks
+  before a schedule is deleted. See
+  [tray/README.md](tray/README.md#the-settings-window).
+- **The settings file is read again after a hand edit**, within a second
+  or two, so a restart is no longer needed, and the settings window never
+  writes an old value over it: it only sends what you just changed.
+- **Delete debug log…** next to the Debug log setting: asks first, then
+  deletes `debug.log` and `debug.log.old` (nothing else) and says so in a
+  notification; with the debug log on, a new log starts right away.
+- **Stop measuring fans** in the tray menu while the fan speeds are being
+  measured, so measuring can be stopped without the window. **Measure
+  now…** is greyed out, with the reason, while measuring cannot start (on
+  battery, for example).
+- **Fans while folding**: the tray can turn the laptop's fans up while the
+  client folds, and put them back afterwards. New in the settings window,
+  all under **Fans**: **Fans while folding** (off, Max, or a speed in RPM),
+  **After folding, fans go** (back to how they were, or to auto), **Fan
+  app** and **Measure fan speeds** (Measure now…). The tooltip says what
+  the fans do, for example "Fans: 6,000 RPM (DAMX) until 5:00 PM", or "Fans: Max (DAMX)
+  in a few seconds" while the tray waits after it starts, the laptop
+  wakes or the charger changes. The debug log has a "fans:" line for
+  each change and why, for measuring step by step, for what the tray
+  tells the fan thread, and for the put-back when the tray quits. See
+  [docs/INSTALL.md](docs/INSTALL.md#11-fans-while-folding).
+- **Through a fan-control app** that already runs as a system service and
+  needs no password: **DAMX** (tested with DAMX 1.0.2-h1 on an Acer Nitro
+  ANV15-51 with the Linuwu-Sense driver), **NBFC-Linux**, **asusctl** and
+  **CoolerControl** (built from their source and tested only against
+  stand-ins, so marked untested), or **custom commands** of your own
+  (untested too). Auto-detect picks the one
+  that answers. The tray never writes to the fans itself and adds no
+  password rule.
+- **Speeds in RPM**: **Measure now…** (on AC power, after a
+  warning; two or three minutes) finds out which RPM each fan level gives
+  on your laptop. The tray then sets the level for the speed you chose,
+  checks the real speed and corrects it a few times at most. Where the
+  speed cannot be read, the settings window offers levels in percent
+  instead.
+- **Schedules** choose for each window: the general setting, Max, a speed,
+  or leave the fans alone. A window's fans go back at its end time, even
+  while Finish keeps folding.
+- **Your own changes win**: if you change the fans yourself, the tray
+  leaves them alone until nothing wants them up any more. Never on
+  battery: the fans go back at once when you unplug, and up again when you
+  plug in. DAMX's Quiet and Low-power profiles keep the fans quiet.
+- **Safety**: the fans are put back when the tray quits (also when you log
+  out or it is stopped with a signal). What the tray changed is remembered
+  in `~/.local/state/fah-tray/fan-state.json` until it was put back, so
+  after a crash or a reboot the tray, or the logged-out schedule runner,
+  puts the fans back. A put-back that fails (DAMX's "Invalid argument" bug)
+  is tried again, and you are told.
+- **The schedule editor** has a Fans choice.
+- The debug log now says "debug log turned off" as its last line when you
+  turn it off, and "debug log turned on" only when it starts.
+- A settings file that cannot be read (not UTF-8 text) is no longer
+  replaced by the defaults at start-up: it counts as a mistake, like one
+  with a typo, and is left for you to fix.
+- **Docs:** why the laptop does not sleep while the client folds on AC
+  power (the client's own Keep Awake setting, and where to turn it off);
+  see [docs/INSTALL.md](docs/INSTALL.md#the-laptop-wont-sleep-while-folding).
+- The tray now quits cleanly on SIGTERM, SIGINT and SIGHUP, like the
+  menu's Quit (through a signal handler: programs the tray starts, such
+  as the browser or kdialog, still get these signals as usual).
+- A schedule's `fans` is written to `schedule.toml` only when it is not
+  the general setting. Going back to tray 0.4.0 keeps your schedules only
+  if no schedule has a `fans` key (0.4.0 refuses the whole file
+  otherwise): set every schedule's Fans to the general setting in the
+  editor (saving rewrites the file without the key; a hand-written
+  `fans = "general"` must go too). And 0.4.0 does not put fans back: turn
+  **Fans while folding** off first, then check in your fan app that the
+  fans are back as they were (while a put-back still waits, the tooltip
+  says it could not be put back yet), then go back.
+
 ## 2026-12-10: documentation, issue form
 
 - **Docs:** the README says which systems the packages are for

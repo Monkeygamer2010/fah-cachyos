@@ -10,7 +10,9 @@
 //!   gpu.rs     (GPU monitor) +--> Event channel --> main loop (app.rs) --> tray (tray.rs)
 //!   tray.rs    (menu clicks) +                         |  |
 //!   desktop.rs (systemctl)   +                         |  +--> Command channel --> client.rs
-//!   editor.rs  (schedules)  -+                         |
+//!   editor.rs  (schedules)   +                         |  |
+//!   settings_window.rs       +                         |  +--> fan channel (ToFans) --> fans/worker.rs
+//!   fans/worker.rs (fans)   -+                         |  +--> state file --> settings_window.rs
 //!                                                      +-----> GPU control (on/off) --> gpu.rs
 //! ```
 
@@ -23,13 +25,16 @@ mod debuglog;
 mod desktop;
 mod editor;
 mod event;
+mod fans;
 mod gpu;
 mod localtime;
 mod pause_file;
+mod quit_signals;
 mod runner;
 mod schedule;
 mod scheduler;
 mod settings;
+mod settings_window;
 mod state;
 mod timetable;
 mod tray;
@@ -81,8 +86,14 @@ fn main() {
     let sender = event_sender.clone();
     thread::spawn(move || client::run(sender, command_receiver));
 
+    // Quit cleanly on SIGTERM (logout, shutdown), SIGINT and SIGHUP, so the
+    // fans are put back first: they become "Close tray" (quit_signals.rs).
+    if let Err(error) = quit_signals::close_on_quit_signals(event_sender.clone()) {
+        eprintln!("fah-tray: cannot handle quit signals: {error}");
+    }
+
     // The GPU monitor thread is started by the main loop (App::new, or when
-    // auto-pause is turned on in the Settings menu), and only if there is an
+    // auto-pause is turned on in the settings window), and only if there is an
     // NVIDIA GPU to watch.
     let gpu = if gpu::nvidia_gpu_present() {
         GpuMonitor::NotStarted
