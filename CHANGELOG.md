@@ -11,7 +11,7 @@ What changed in each version of the two packages, newest first.
 
 To update, see [Updating](docs/INSTALL.md#8-updating).
 
-## 2026-12-14: tray 0.5.0
+## 2026-12-15: tray 0.5.0
 
 ### Tray 0.5.0
 
