@@ -1448,8 +1448,14 @@ impl App {
         };
 
         if old.debug != self.config.debug {
+            // Said in the log that stops, or in the one that starts.
+            if !self.config.debug {
+                self.log.write("debug log turned off");
+            }
             self.log = DebugLog::new(self.paths.state_dir.clone(), self.config.debug);
-            self.log.write("debug log turned on");
+            if self.config.debug {
+                self.log.write("debug log turned on");
+            }
         }
         if old.fan_settings() != self.config.fan_settings()
             && let Some(fans) = &self.fans
@@ -3682,6 +3688,33 @@ mod tests {
         app.handle(setting(Change::Switch(Switch::Autostart, true)));
         assert!(app.settings_view().autostart);
         assert!(!autostart.exists());
+    }
+
+    #[test]
+    fn the_debug_log_says_when_it_is_turned_off_and_on() {
+        let dir = TempDir::new("debug-off-on");
+        let config = Config {
+            debug: true,
+            ..quick_config()
+        };
+        let (mut app, _commands, _control) = app_with_files(config, &dir);
+        let log = dir.0.join("state/debug.log");
+        let text = || std::fs::read_to_string(&log).unwrap();
+        // Off: its last line says so, then nothing more is written.
+        app.handle(setting(Change::Switch(Switch::Debug, false)));
+        let last = text().lines().last().unwrap().to_string();
+        assert!(last.ends_with("  debug log turned off"), "{last}");
+        let length = text().len();
+        app.handle(setting(Change::Switch(Switch::Notifications, false)));
+        assert_eq!(text().len(), length);
+        // On again: "turned on" once, after "turned off".
+        app.handle(setting(Change::Switch(Switch::Debug, true)));
+        let turned: Vec<String> = text()
+            .lines()
+            .filter(|line| line.contains("debug log turned"))
+            .map(|line| line.split("  ").last().unwrap().to_string())
+            .collect();
+        assert_eq!(turned, ["debug log turned off", "debug log turned on"]);
     }
 
     #[test]
