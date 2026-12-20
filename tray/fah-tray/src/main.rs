@@ -66,6 +66,12 @@ fn main() {
         std::process::exit(runner::run());
     }
 
+    // `fah-tray --read-gpu`: one reading of the GPU, by the tray's helper
+    // process (gpu.rs), so that NVIDIA's library never runs in the tray.
+    if std::env::args().nth(1).as_deref() == Some(gpu::HELPER_ARG) {
+        std::process::exit(gpu::helper_main());
+    }
+
     // Keep the lock alive (by holding `_lock`) until main returns.
     let Some(_lock) = single_instance_lock() else {
         eprintln!("fah-tray is already running");
