@@ -111,7 +111,9 @@ skip the password.
 
 On by default. It works for GPU folding on an NVIDIA GPU: every 2 seconds,
 while it matters, the tray asks NVIDIA's NVML library (`libnvidia-ml.so` from
-`nvidia-utils`) which processes use the GPU and how busy each keeps it.
+`nvidia-utils`) which processes use the GPU and how busy each keeps it. It
+asks through a small helper process, so NVIDIA's library never runs inside
+the tray (see [A helper process for each reading](#a-helper-process-for-each-reading)).
 
 **When it asks.** Only while a work unit is running on an NVIDIA GPU (a game
 could start), or while auto-pause holds a pause and waits for the GPU to be
@@ -195,6 +197,34 @@ tray does not call NVML at all.
 The folding client itself is a bigger factor: while it runs, even paused, it
 keeps the GPU's device files open, so the GPU cannot sleep. That is why the
 tray package can stop the client on battery (see [On battery](#on-battery)).
+
+### A helper process for each reading
+
+NVIDIA's library is not part of the tray, and anything it forgets to give
+back stays in the program that loaded it. With driver 620.85.02, the
+readings left open files ("eventfds") behind in the tray, about a thousand
+in a few hours of folding, until it could not open any more: Settings…
+failed with "Too many open files".
+
+So the tray never loads NVIDIA's library itself. For each reading it starts
+its own program again as `fah-tray --read-gpu` (a hidden option, not meant to
+be typed), which asks NVML once, prints the answer and exits. Whatever the
+library left behind ends with it. The power-state check above still comes
+first, in the tray, so while the GPU sleeps no helper is started at all.
+
+The helper may take 10 seconds. If it fails, crashes or takes longer (it is
+then stopped), that reading counts as failed, as a failed NVML call always
+did: the tooltip says "Auto-pause off: reading the GPU failed: …" until a
+reading works again. Starting and ending the helper costs about 2 ms of
+processor time per reading, on top of NVML's own work. To see what one
+reading costs on your computer, time 20 of them (fish and bash):
+
+```bash
+bash -c 'time (for i in $(seq 20); do fah-tray --read-gpu >/dev/null; done)'
+```
+
+Divide the times by 20. Each run prints the programs using the GPU as one
+line of JSON; drop `>/dev/null` to see it.
 
 ## Schedules
 
@@ -704,7 +734,8 @@ window (Settings… in the tray menu). The tray then writes one line per event t
   starting, restarting (and which program restarted it) and running out
 - Pause and Fold sent, the client confirming them, retries
 - the pause file written, deleted, found and taken over (or not)
-- GPU readings switched on and off, the client coming and going
+- GPU readings switched on and off, the client coming and going, a
+  reading that failed ("cannot read the GPU: …", once until it changes)
 - settings changed in the settings window (and the settings file read
   again after you saved it by hand), the window opened and closed
 - schedules: each change made (Fold, Finish, Pause, the cause), missed
@@ -715,6 +746,11 @@ window (Settings… in the tray menu). The tray then writes one line per event t
   new fan setting), each change of the fans and why, measuring step by
   step (each level and every fan's speed, the result, the put-back and
   what the app shows after it), and the put-back when the tray quits
+- how many files the tray has open, of how many it may have ("open files:
+  41 of 1024"): when the tray starts, every 10 minutes, and whenever the
+  number has grown by 100 since the last such line. It should stay about
+  the same however long the tray runs; see
+  ["The tray is leaking open files"](#the-tray-is-leaking-open-files)
 
 To read the last lines (fish and bash):
 
@@ -1046,10 +1082,27 @@ show once they are installed under `/usr/share/icons` (or copied to
   `HTTP_SERVICE_UNAVAILABLE ... Please wait (503)`: a Folding@home server is
   busy and asks the client to try again later. The client does that by
   itself; nothing is wrong on your computer.
-- **"Settings window did not open"**: the notification says why (most
-  often "cannot run qml6": install the `qt6-declarative` package, which the
-  tray package depends on), and the settings file opens instead. Change it
-  there and save; the tray reads it again within a second or two.
+- **"Settings window did not open"**: the notification says why, and the
+  settings file opens instead. Change it there and save; the tray reads it
+  again within a second or two. "qml6 is not installed": install the
+  `qt6-declarative` package, which the tray package depends on. "The tray
+  has too many files open": restart the tray (Close tray only in the tray
+  menu, then start Folding@home Tray again from the application launcher),
+  and see the next entry.
+- <a id="the-tray-is-leaking-open-files"></a>**"Folding@home tray is leaking
+  open files"**: a notification shown once when the tray has used up 80% of
+  the files it may have open. Something in it does not give them back, and
+  after a while windows and helpers can no longer start. Restarting the
+  tray clears it (Close tray only, then start Folding@home Tray again from
+  the application launcher). Please [report
+  it](https://github.com/Monkeygamer2010/fah-cachyos/issues) with the debug
+  log: turn on Debug log first if it was off, and the "open files" lines
+  show how fast the number grows. To count them yourself (fish and bash;
+  `pgrep -o -x` picks the tray, not a GPU helper of the moment):
+
+  ```bash
+  ls /proc/$(pgrep -o -x fah-tray)/fd | wc -l
+  ```
 - **A game does not pause folding:** check that it runs on the NVIDIA GPU
   (see "Which GPU a game uses" above), then turn on the debug log and look
   for "GPU above" lines while you play. A quiet game may need a lower GPU

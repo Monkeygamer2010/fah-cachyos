@@ -260,11 +260,27 @@ holds real states of the client at those moments.
 
 ## 5. `src/gpu.rs`: asking the NVIDIA driver
 
-**The boundary.** All calls to NVIDIA's library are in one function,
+**The boundary.** The tray reads the GPU with one function,
 `gpu_processes()`, which returns a plain `Vec<GpuProcess>`. Everything that
 *decides* something (autopause.rs) only ever sees such lists, so it can be
 tested without a GPU. Keeping "talk to the outside world" separate from
 "decide" is the most useful design habit in this program.
+
+**A helper process.** All calls to NVIDIA's library are in `read_here`, and
+that never runs in the tray. `gpu_processes()` starts the tray's own program
+again (`/proc/self/exe`, which still works after an update replaced the file
+on disk) with the hidden argument `--read-gpu`. main.rs sees that argument
+first and calls `helper_main()`, which reads the GPU once, prints the answer
+as one line of JSON and exits. Why the detour: a library can forget to give
+something back (NVIDIA's left open files behind with driver 620.85.02),
+and in a program that runs for days that adds up until nothing can be
+opened. A process that exits gives *everything* back. The helper runs
+through the fan code's `RealCommands` (section 23) with a 10-second limit, so
+a helper that hangs is stopped, and any trouble (it would not start, crashed,
+took too long, printed no answer) becomes an `Err` with a short reason, like
+any other failed reading. The answer is the enum `Answer`, `Ok(list)` or
+`Error(text)`; with `#[serde(rename_all = "lowercase")]` serde writes it as
+`{"ok":[...]}` or `{"error":"..."}`, and reads it back the same way.
 
 **HashMap.** `busy: HashMap<u32, u32>` maps a process id to its busiest
 reading. `busy.entry(pid).or_insert(0)` gets the entry, creating it with 0 if
@@ -289,7 +305,8 @@ little as possible:
 1. Only when the answer can change what auto-pause does. That rule is the
    small function `should_read_gpu` in autopause.rs (section 6).
 2. Before every NVML call, it reads the GPU's power state from `/sys`, which
-   does *not* wake it. If the GPU is asleep, it skips NVML altogether.
+   does *not* wake it. If the GPU is asleep, it skips NVML altogether, and
+   does not even start the helper (which checks again before it asks).
 
 **Switching a thread on and off with a channel.** `monitor()` runs on its own
 thread for the whole program, but it only reads the GPU while the main loop
@@ -311,8 +328,9 @@ GPU.
 thread stops. Here that would end the GPU monitor for good, and a pause of
 ours would never end. `std::panic::catch_unwind(read)` runs `read` and turns
 a panic into an `Err`, so the thread carries on. This is not for ordinary
-errors (those are `Result`s); it is a safety net around code we do not
-control, here NVIDIA's library.
+errors (those are `Result`s); it is a safety net around a reading that went
+wrong in a way nobody thought of. (NVIDIA's library itself now runs in the
+helper, where a crash only ends the helper.)
 [Unrecoverable Errors with
 panic!](https://doc.rust-lang.org/book/ch09-01-unrecoverable-errors-with-panic.html)
 
@@ -590,6 +608,26 @@ window's start does not fold (auto-pause folds when the game is done), and
 a Finish waits for that resume. The tests set the time with `test_time`
 and a UTC zone, so "Monday 18:00" is just a number there, not the real
 clock.
+
+**Counting open files.** Every file, pipe and socket a program has open
+uses one numbered "file descriptor", and a process may only have so many
+(usually 1024). Linux lists them as the entries of `/proc/self/fd`, so
+`open_descriptors()` counts those, and `descriptor_limit()` asks for the
+limit with `libc::getrlimit`. That is a C function, so the call is in an
+`unsafe` block: Rust cannot check what C code does with the pointer it is
+given, and the `SAFETY:` comment above it says why this call is fine.
+`watch_descriptors` runs after every event but looks at most once a second.
+It writes the count to the debug log at start-up, every 10 minutes and
+whenever it grew by 100, and past 80% of the limit it shows one
+notification. Its tests give the app made-up counts (`count_descriptors` is
+a function pointer, like `notify`). Another test,
+`every_regular_path_keeps_its_open_files_flat`, does each regular job many
+times (a GPU reading through a stand-in helper, DAMX and fan speed reads,
+the command runner, the settings file watcher, opening and closing the
+settings window) and checks that `/proc/self/fd` holds as many entries
+afterwards as before. It runs those in a separate copy of the test program
+with one thread, because other tests running at the same time open files
+too.
 
 **Macros you have already used.** `format!`, `println!`, `eprintln!`,
 `assert_eq!`, `matches!` and `env!` end in `!` because they are macros,

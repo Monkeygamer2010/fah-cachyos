@@ -729,16 +729,22 @@ tooltip says "Auto-pause could not restart folding", choose
   see its messages. "fah-tray is already running" means one is running
   already.
 
-### The settings window or the schedule editor does not open ("cannot run qml6")
+### The settings window or the schedule editor does not open ("qml6 is not installed")
 
 When the settings window cannot open, a notification ("Settings window did
 not open") says why, and the settings file opens in your text editor
 instead: change it there and save, and the tray reads it again within a
-second or two. Both windows need Qt's `qml6` and Plasma's QML style:
+second or two. If it says "qml6 is not installed": both windows need Qt's
+`qml6` and Plasma's QML style:
 
 ```bash
 sudo pacman -S --needed qt6-declarative qqc2-desktop-style
 ```
+
+If it says "the tray has too many files open", nothing is missing: restart
+the tray (Close tray only in the tray menu, then start Folding@home Tray
+again from the application launcher) and see ["The tray is leaking open
+files"](../tray/README.md#the-tray-is-leaking-open-files).
 
 ### "Cannot ask first: kdialog is not installed"
 

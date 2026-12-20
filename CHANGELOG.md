@@ -11,6 +11,35 @@ What changed in each version of the two packages, newest first.
 
 To update, see [Updating](docs/INSTALL.md#8-updating).
 
+## 2026-12-20: tray 0.5.1
+
+### Tray 0.5.1
+
+- **Fixed: after a few hours of folding the tray ran out of open files.**
+  With NVIDIA driver 620.85.02, the GPU readings for auto-pause left open
+  files ("eventfds") behind in NVIDIA's NVML library, about a thousand in a
+  few hours, until the tray reached its limit of 1024 and Settings… failed
+  with "Too many open files". The tray no longer loads NVIDIA's library at all: each reading is
+  done by a short-lived helper, the tray's own program started as
+  `fah-tray --read-gpu`, which prints the answer and exits, taking anything
+  the library left behind with it. The GPU's power state is still checked
+  first, from `/sys`, so no helper starts while the GPU sleeps. A helper
+  that fails, crashes or takes more than 10 seconds (it is then stopped)
+  counts as a failed reading, as before. Starting and ending the helper
+  costs about 2 ms of processor time per reading. See
+  [tray/README.md](tray/README.md#a-helper-process-for-each-reading).
+- **A safety net for open files.** The debug log says how many files the
+  tray has open, of how many it may have ("open files: 41 of 1024"): at
+  start-up, every 10 minutes, and whenever the number has grown by 100. If
+  it passes 80% of the limit, one notification says the tray is leaking
+  open files, that restarting the tray clears it, and asks for a report
+  with the debug log.
+- **"Settings window did not open" says what went wrong.** Only a missing
+  `qml6` suggests installing `qt6-declarative` ("qml6 is not installed").
+  "Too many open files" now says to restart the tray, and any other problem
+  is given as it is ("qml6 could not be started: …"). The schedule editor
+  uses the same words.
+
 ## 2026-12-15: tray 0.5.0
 
 ### Tray 0.5.0
