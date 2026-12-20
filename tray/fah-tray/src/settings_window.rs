@@ -575,8 +575,8 @@ impl Stop {
 /// file, in KDE's style. The window reads the state file with an
 /// XMLHttpRequest, which Qt allows for local files only when
 /// QML_XHR_ALLOW_FILE_READ is set.
-fn command(qml_file: &Path, state_file: &Path) -> Command {
-    let mut command = Command::new("qml6");
+fn command(program: &str, qml_file: &Path, state_file: &Path) -> Command {
+    let mut command = Command::new(program);
     command
         .arg(qml_file)
         .arg("--")
@@ -594,16 +594,24 @@ fn command(qml_file: &Path, state_file: &Path) -> Command {
 /// Writes the window's QML file and starts it; a thread of its own then
 /// reads what it says (`watch`). The state file must be written first.
 pub fn open(start: &Start, events: Sender<Event>) -> Result<Stop, String> {
-    fs::write(&start.qml_file, WINDOW_QML)
-        .map_err(|error| format!("{}: {error}", start.qml_file.display()))?;
-    let mut child = command(&start.qml_file, &start.state_file)
+    open_with("qml6", start, events)
+}
+
+/// `open` with another program in qml6's place (a stand-in in the tests).
+pub fn open_with(program: &str, start: &Start, events: Sender<Event>) -> Result<Stop, String> {
+    fs::write(&start.qml_file, WINDOW_QML).map_err(|error| {
+        if error.raw_os_error() == Some(libc::EMFILE) {
+            crate::editor::qml6_problem(&error)
+        } else {
+            format!("{}: {error}", start.qml_file.display())
+        }
+    })?;
+    let mut child = command(program, &start.qml_file, &start.state_file)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|error| {
-            format!("cannot run qml6 ({error}); install the qt6-declarative package")
-        })?;
+        .map_err(|error| crate::editor::qml6_problem(&error))?;
     // Without its output (or a thread to read it), the window would run
     // untracked: it is ended at once instead.
     let end = |mut child: Child, problem: String| {
@@ -1201,7 +1209,7 @@ mod tests {
         };
         fs::write(&start.state_file, state_json(view, &extras)).unwrap();
         fs::write(&start.qml_file, WINDOW_QML).unwrap();
-        let child = command(&start.qml_file, &start.state_file)
+        let child = command("qml6", &start.qml_file, &start.state_file)
             .arg("selftest")
             .env("QT_QPA_PLATFORM", "offscreen")
             .stdin(Stdio::null())

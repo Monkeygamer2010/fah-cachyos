@@ -198,6 +198,24 @@ pub fn read_result(output: &str, causes: &[String]) -> Result<Option<Schedule>, 
     Ok(check.list.into_iter().next())
 }
 
+/// Why `qml6` could not be started, in plain words. Only a missing program
+/// is about installing anything; "Too many open files" means the tray has
+/// run out of them, which restarting it clears.
+pub fn qml6_problem(error: &std::io::Error) -> String {
+    if error.kind() == std::io::ErrorKind::NotFound {
+        "qml6 is not installed (install the qt6-declarative package)".to_string()
+    } else if error.raw_os_error() == Some(libc::EMFILE)
+        || error.raw_os_error() == Some(libc::ENFILE)
+    {
+        format!(
+            "the tray has too many files open ({error}); restart the tray: choose Close tray \
+             only, then start Folding@home Tray again from the application launcher"
+        )
+    } else {
+        format!("qml6 could not be started: {error}")
+    }
+}
+
 /// The style that makes the form (and the settings window) look like KDE:
 /// Plasma's own, if its QML module is installed (qqc2-desktop-style),
 /// otherwise Qt's Fusion.
@@ -266,9 +284,7 @@ fn run_form(
         .env("QT_MESSAGE_PATTERN", "%{message}")
         .env("QT_FORCE_STDERR_LOGGING", "1")
         .output()
-        .map_err(|error| {
-            format!("cannot run qml6 ({error}); install the qt6-declarative package")
-        })?;
+        .map_err(|error| qml6_problem(&error))?;
     let _ = fs::remove_file(&file);
     let text = String::from_utf8_lossy(&output.stderr);
     let result = read_result(&text, causes);
@@ -310,6 +326,29 @@ mod tests {
                 percent_only: false,
             },
         }
+    }
+
+    #[test]
+    fn why_qml6_did_not_start_in_plain_words() {
+        use std::io::{Error, ErrorKind};
+        // Only a missing qml6 is about installing anything.
+        assert_eq!(
+            qml6_problem(&Error::from(ErrorKind::NotFound)),
+            "qml6 is not installed (install the qt6-declarative package)"
+        );
+        let too_many = qml6_problem(&Error::from_raw_os_error(libc::EMFILE));
+        assert!(
+            too_many.starts_with("the tray has too many files open"),
+            "{too_many}"
+        );
+        assert!(too_many.contains("restart the tray"), "{too_many}");
+        assert!(!too_many.contains("qt6-declarative"), "{too_many}");
+        let denied = qml6_problem(&Error::from_raw_os_error(libc::EACCES));
+        assert!(
+            denied.starts_with("qml6 could not be started: Permission denied"),
+            "{denied}"
+        );
+        assert!(!denied.contains("qt6-declarative"), "{denied}");
     }
 
     #[test]

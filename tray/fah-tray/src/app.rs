@@ -61,6 +61,50 @@ const MEMORY_SAVE_INTERVAL: Duration = Duration::from_secs(60);
 /// fans back.
 const FAN_QUIT_WAIT: Duration = Duration::from_secs(15);
 
+/// The tray's count of open files (descriptors) goes to the debug log this
+/// often, and whenever it grew by DESCRIPTOR_JUMP since the last such line.
+/// Past DESCRIPTOR_WARN_PERCENT of the limit, a notification says so once:
+/// something leaks them, and at the limit nothing can be opened any more
+/// (no settings window, no files).
+const DESCRIPTOR_LOG_EVERY: Duration = Duration::from_secs(600);
+const DESCRIPTOR_JUMP: usize = 100;
+const DESCRIPTOR_WARN_PERCENT: usize = 80;
+
+/// The safety net's memory (see DESCRIPTOR_LOG_EVERY).
+#[derive(Debug, Default)]
+struct DescriptorWatch {
+    /// When the count was last looked at (at most once a second).
+    checked_at: Option<Instant>,
+    /// The count in the last debug log line, and when it was written.
+    logged: Option<(usize, Instant)>,
+    /// The notification was shown.
+    warned: bool,
+}
+
+/// How many files (descriptors) this process has open, from /proc/self/fd.
+pub fn open_descriptors() -> Option<usize> {
+    // The folder's own descriptor, open while it is read, is not counted.
+    Some(
+        std::fs::read_dir("/proc/self/fd")
+            .ok()?
+            .count()
+            .saturating_sub(1),
+    )
+}
+
+/// How many files this process may have open (its soft limit).
+pub fn descriptor_limit() -> Option<usize> {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: getrlimit only fills in `limit`, which lives for the call.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
+        return None;
+    }
+    usize::try_from(limit.rlim_cur).ok()
+}
+
 /// Starts the fan thread (fans/worker.rs) and returns its channel.
 pub fn start_fans(
     places: Places,
@@ -208,6 +252,11 @@ pub struct App {
     window: Option<OpenWindow>,
     windows_opened: u64,
     open_window: fn(&Start, Sender<Event>) -> Result<Stop, String>,
+    /// The safety net for open files, and how the count and the limit are
+    /// read (open_descriptors, descriptor_limit); swapped in tests.
+    descriptors: DescriptorWatch,
+    count_descriptors: fn() -> Option<usize>,
+    descriptor_limit: fn() -> Option<usize>,
     /// Asks systemd whether the client starts at boot, and changes it
     /// (desktop.rs); swapped in tests too.
     read_boot: fn(Sender<Event>),
@@ -353,6 +402,9 @@ impl App {
             window: None,
             windows_opened: 0,
             open_window: settings_window::open,
+            descriptors: DescriptorWatch::default(),
+            count_descriptors: open_descriptors,
+            descriptor_limit,
             read_boot: desktop::read_boot_start,
             change_boot: desktop::change_boot_start,
             schedules,
@@ -539,7 +591,56 @@ impl App {
         self.check_schedules();
         self.feed_fans();
         self.update_window();
+        self.watch_descriptors();
         flow
+    }
+
+    /// The safety net for open files (see DESCRIPTOR_LOG_EVERY): looks at
+    /// most once a second.
+    fn watch_descriptors(&mut self) {
+        let watch = &mut self.descriptors;
+        if watch
+            .checked_at
+            .is_some_and(|at| self.now.duration_since(at) < Duration::from_secs(1))
+        {
+            return;
+        }
+        watch.checked_at = Some(self.now);
+        let Some(count) = (self.count_descriptors)() else {
+            return;
+        };
+        let limit = (self.descriptor_limit)();
+        let due = match watch.logged {
+            None => true,
+            Some((logged, at)) => {
+                count >= logged + DESCRIPTOR_JUMP
+                    || self.now.duration_since(at) >= DESCRIPTOR_LOG_EVERY
+            }
+        };
+        if due {
+            watch.logged = Some((count, self.now));
+            let of = limit.map_or(String::new(), |limit| format!(" of {limit}"));
+            self.log.write(&format!("open files: {count}{of}"));
+        }
+        let Some(limit) = limit.filter(|limit| *limit > 0) else {
+            return;
+        };
+        if !self.descriptors.warned && count * 100 > limit * DESCRIPTOR_WARN_PERCENT {
+            self.descriptors.warned = true;
+            self.log.write(&format!(
+                "open files: {count} of {limit}: something in the tray is leaking them"
+            ));
+            (self.notify)(
+                "Folding@home tray is leaking open files",
+                &format!(
+                    "It has {count} files open, of the {limit} it may have. Restarting the tray \
+                     clears this: choose Close tray only, then start Folding@home Tray again \
+                     from the application launcher. Please report it, with the debug log \
+                     (Settings…, Debug log), at github.com/Monkeygamer2010/fah-cachyos/issues."
+                ),
+                "fah-tray-error",
+            );
+        }
     }
 
     /// Call when the main loop ends: closes the settings window, saves what
@@ -2624,6 +2725,8 @@ mod tests {
         let mut app = App::new(config, commands, events, gpu, paths);
         app.notify = no_notification;
         app.open_window = record_window_open;
+        app.count_descriptors = || Some(20);
+        app.descriptor_limit = || Some(1024);
         app.read_boot = record_boot_read;
         app.change_boot = record_boot_change;
         app.open_editor = record_editor;
@@ -3895,11 +3998,7 @@ mod tests {
         shown();
         BROWSED.with(|browsed| browsed.take());
         fn no_qml6(_start: &Start, _events: Sender<Event>) -> Result<Stop, String> {
-            Err(
-                "cannot run qml6 (No such file or directory (os error 2)); install the \
-                 qt6-declarative package"
-                    .to_string(),
-            )
+            Err("qml6 is not installed (install the qt6-declarative package)".to_string())
         }
         app.open_window = no_qml6;
         app.handle(Event::Menu(MenuAction::OpenSettingsWindow));
@@ -3910,7 +4009,7 @@ mod tests {
             [settings_file.as_str()]
         );
         let said = bodies();
-        assert!(said[0].starts_with("cannot run qml6"), "{said:?}");
+        assert!(said[0].starts_with("qml6 is not installed"), "{said:?}");
         assert!(said[0].contains("The settings file opens instead."));
         assert!(!dir.0.join("run").join(settings_window::STATE_FILE).exists());
 
@@ -4137,6 +4236,264 @@ mod tests {
         app.handle(window_line(id, r#"{"action":"delete_debug_log"}"#));
         assert_eq!(shown(), ["Debug log not deleted"]);
         assert!(state_files(&dir).contains(&"notes.txt".to_string()));
+    }
+
+    thread_local! {
+        /// What `counted_descriptors` answers.
+        static DESCRIPTORS: std::cell::Cell<usize> = const { std::cell::Cell::new(20) };
+    }
+
+    fn counted_descriptors() -> Option<usize> {
+        Some(DESCRIPTORS.with(std::cell::Cell::get))
+    }
+
+    #[test]
+    fn the_open_files_go_to_the_debug_log_and_a_leak_is_told_once() {
+        let dir = TempDir::new("open-files-log");
+        let config = Config {
+            debug: true,
+            ..quick_config()
+        };
+        let (mut app, _commands, _control) = app_with_files(config, &dir);
+        app.notify = record_notification;
+        app.count_descriptors = counted_descriptors;
+        shown();
+        let log = || {
+            std::fs::read_to_string(dir.0.join("state/debug.log"))
+                .unwrap()
+                .lines()
+                .filter(|line| line.contains("open files"))
+                .map(|line| line.split("  ").last().unwrap().to_string())
+                .collect::<Vec<_>>()
+        };
+        // The first event wrote the count (20 in the test App).
+        assert_eq!(log(), ["open files: 20 of 1024"]);
+        let start = Instant::now() + secs(5);
+        let at = |seconds: u64| start + secs(seconds);
+        let lines = log().len();
+        // A little more, a few minutes later: no new line.
+        DESCRIPTORS.with(|count| count.set(60));
+        app.handle_at(Event::Tick, at(120));
+        assert_eq!(log().len(), lines);
+        // Ten minutes after the last line: a new one.
+        app.handle_at(Event::Tick, at(601));
+        assert_eq!(log().last().unwrap(), "open files: 60 of 1024");
+        // 100 more than the last line: at once.
+        DESCRIPTORS.with(|count| count.set(160));
+        app.handle_at(Event::Tick, at(605));
+        assert_eq!(log().last().unwrap(), "open files: 160 of 1024");
+        assert!(shown().is_empty());
+        // Past 80% of the limit: told once, with how to clear it.
+        DESCRIPTORS.with(|count| count.set(830));
+        app.handle_at(Event::Tick, at(610));
+        DESCRIPTORS.with(|count| count.set(940));
+        app.handle_at(Event::Tick, at(620));
+        let said = BODIES.with(|bodies| bodies.take());
+        assert_eq!(
+            SHOWN.with(|shown| shown.take()),
+            ["Folding@home tray is leaking open files"]
+        );
+        assert!(
+            said[0].starts_with("It has 830 files open, of the 1024"),
+            "{said:?}"
+        );
+        assert!(
+            said[0].contains("Restarting the tray clears this"),
+            "{said:?}"
+        );
+        assert!(said[0].contains("debug log"), "{said:?}");
+        assert!(log().contains(
+            &"open files: 830 of 1024: something in the tray is leaking them".to_string()
+        ));
+    }
+
+    // --- Open files ----------------------------------------------------------
+
+    /// Set for the second run of this test program, which counts its open
+    /// files in a process of its own (other tests open and close files at
+    /// the same time in this one).
+    const OPEN_FILES_HELPER: &str = "FAH_TRAY_OPEN_FILES_HELPER";
+
+    /// The open files now, once threads that are ending have closed theirs
+    /// (a fake DAMX daemon's, say): waits up to 3 s for at most `target`.
+    fn open_files_settled(target: Option<usize>) -> usize {
+        let deadline = Instant::now() + secs(3);
+        loop {
+            let now = open_descriptors().unwrap();
+            if target.is_none_or(|target| now <= target) || Instant::now() > deadline {
+                return now;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Runs `each` a few times to warm up, then `runs` times, and prints the
+    /// open files before and after for the parent test.
+    fn count_open_files(name: &str, runs: usize, mut each: impl FnMut()) {
+        for _ in 0..3 {
+            each();
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        let before = open_files_settled(None);
+        for _ in 0..runs {
+            each();
+        }
+        let after = open_files_settled(Some(before));
+        println!("OPEN-FILES {name}: {before} {after}");
+    }
+
+    /// The stand-in for qml6 in the open-files test: says it is open, then
+    /// closes at once, as if you closed the window.
+    static FAKE_QML6: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+    fn open_fake_window(start: &Start, events: Sender<Event>) -> Result<Stop, String> {
+        settings_window::open_with(FAKE_QML6.get().unwrap(), start, events)
+    }
+
+    /// Run by `every_regular_path_keeps_its_open_files_flat` in a process
+    /// of its own; does nothing in a normal run of the ignored tests.
+    #[test]
+    #[ignore = "runs only as a helper of every_regular_path_keeps_its_open_files_flat"]
+    fn open_files_helper() {
+        use crate::fans::FanApp;
+        use crate::fans::commands::{Commands, RealCommands};
+        if std::env::var_os(OPEN_FILES_HELPER).is_none() {
+            return;
+        }
+        let dir = TempDir::new("open-files");
+
+        // The control: a leak in the tray's own process adds up. (This is
+        // what NVIDIA's library did when NVML ran in the tray.)
+        count_open_files("a leak in the tray itself", 10, || {
+            gpu::tests::leak_eventfds(5)
+        });
+
+        // The GPU check, through a helper that leaks just as much.
+        let sysfs = gpu::tests::fake_sysfs("open-files", &[("0x10de", "0x030000", "active")]);
+        let helper = gpu::Helper {
+            program: std::env::current_exe().unwrap().display().to_string(),
+            args: [
+                "--exact",
+                "gpu::tests::leaky_helper",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ]
+            .map(String::from)
+            .to_vec(),
+            limit: secs(30),
+        };
+        count_open_files("the GPU check through its helper", 20, || {
+            let reading = gpu::read_with(&sysfs, &helper).unwrap();
+            assert_eq!(reading[0].name, "game");
+        });
+
+        // DAMX reads, from a fake daemon.
+        let daemon = crate::fans::damx::tests::FakeDaemon::start();
+        let mut damx = crate::fans::damx::Damx::new(daemon.socket.clone());
+        count_open_files("DAMX reads", 50, || {
+            damx.read().unwrap();
+        });
+
+        // Fan speed (hwmon) reads.
+        let hwmon = dir.0.join("hwmon");
+        crate::fans::rpm::tests::fake_hwmon(&hwmon, &[("acer", &[(1, 2000), (2, 1900)])]);
+        count_open_files("fan speed (hwmon) reads", 200, || {
+            let sensors = crate::fans::rpm::find_sensors(&hwmon);
+            assert_eq!(crate::fans::rpm::read_rpm(&hwmon, &sensors).len(), 2);
+        });
+
+        // The command runner: a program that prints, and one stopped for
+        // taking too long.
+        count_open_files("the command runner", 50, || {
+            let args = ["-c", "echo out; echo err >&2"].map(String::from);
+            RealCommands::default()
+                .run("sh", &args, Some("in"))
+                .unwrap();
+        });
+        count_open_files("the command runner, stopped programs", 5, || {
+            let runner = RealCommands {
+                limit: Duration::from_millis(200),
+            };
+            assert!(runner.run("sleep", &["30".to_string()], None).is_err());
+        });
+
+        // The settings file watcher: the file saved by hand, then read again.
+        let (mut app, _commands, events) =
+            test_app(quick_config(), GpuMonitor::NoNvidiaGpu, paths_in(&dir));
+        app.handle(Event::Tick);
+        let file = paths_in(&dir).config_file.unwrap();
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let mut sustain = 5;
+        count_open_files("the settings file watcher", 50, || {
+            sustain = if sustain == 5 { 10 } else { 5 };
+            std::fs::write(&file, format!("sustain_seconds = {sustain}\n")).unwrap();
+            app.handle(Event::Tick);
+            assert_eq!(app.settings_view().config.sustain_seconds, sustain);
+        });
+
+        // Opening and closing the settings window, with a stand-in for qml6.
+        let fake = dir.0.join("fake-qml6");
+        std::fs::write(&fake, "#!/bin/sh\necho FAH-TRAY-READY >&2\nsleep 0.05\n").unwrap();
+        std::fs::set_permissions(&fake, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+        FAKE_QML6.set(fake.display().to_string()).unwrap();
+        app.open_window = open_fake_window;
+        count_open_files("opening and closing the settings window", 30, || {
+            app.handle(Event::Menu(MenuAction::OpenSettingsWindow));
+            loop {
+                let event = events.recv_timeout(secs(10)).unwrap();
+                let closed = matches!(
+                    event,
+                    Event::SettingsWindow {
+                        what: WindowEvent::Closed(_),
+                        ..
+                    }
+                );
+                app.handle(event);
+                if closed {
+                    break;
+                }
+            }
+            assert!(app.window.is_none());
+        });
+        println!("OPEN-FILES done");
+    }
+
+    #[test]
+    fn every_regular_path_keeps_its_open_files_flat() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "app::tests::open_files_helper",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(OPEN_FILES_HELPER, "1")
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&output.stdout).to_string()
+            + &String::from_utf8_lossy(&output.stderr);
+        assert!(text.contains("OPEN-FILES done"), "{text}");
+        let counts: Vec<(String, usize, usize)> = text
+            .lines()
+            .filter_map(|line| line.split_once("OPEN-FILES ").map(|(_, rest)| rest))
+            .filter_map(|rest| {
+                let (name, numbers) = rest.rsplit_once(": ")?;
+                let (before, after) = numbers.split_once(' ')?;
+                Some((name.to_string(), before.parse().ok()?, after.parse().ok()?))
+            })
+            .collect();
+        assert_eq!(counts.len(), 8, "{text}");
+        for (name, before, after) in counts {
+            if name == "a leak in the tray itself" {
+                // The test sees a leak where there is one.
+                assert_eq!(after, before + 50, "{name}");
+            } else {
+                assert_eq!(after, before, "{name} left files open");
+            }
+        }
     }
 
     #[test]
