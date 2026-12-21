@@ -39,9 +39,11 @@ makedepends=(cargo git)
 optdepends=('nvidia-utils: auto-pause when another program uses the NVIDIA GPU (libnvidia-ml.so)')
 # The repository root, one level above this directory. namcap reports this
 # as "File referenced in $startdir"; it is unavoidable for a PKGBUILD that
-# builds the repository it lives in (see README.md).
-source=("fah-cachyos::git+file://${startdir%/*}")
-# A local repository has no fixed commit to check against.
+# builds the repository it lives in (see README.md). The commit is named,
+# because makepkg would otherwise keep building the branch of the first
+# build after you switched to another one.
+source=("fah-cachyos::git+file://${startdir%/*}#commit=$(git -C "$startdir" rev-parse HEAD)")
+# It changes with every commit, so there is nothing fixed to check against.
 sha256sums=('SKIP')
 
 prepare() {
