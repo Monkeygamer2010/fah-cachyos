@@ -1539,9 +1539,17 @@ impl Worker {
         }
     }
 
-    /// Writes the memory file when it changed.
+    /// Writes the memory file when it changed. In the tray the two times
+    /// that move at every check are not worth a write (and a sync to disk)
+    /// every 2 seconds; the logged-out runner starts anew each minute and
+    /// needs them.
     fn save(&mut self) {
-        let _ = self.save_now();
+        let mut without_the_times = self.memory.clone();
+        without_the_times.last_check = self.saved.last_check;
+        without_the_times.folding_seen = self.saved.folding_seen;
+        if self.runs == Runs::LoggedOut || without_the_times != self.saved {
+            let _ = self.save_now();
+        }
     }
 
     /// Writes the memory file when it changed, and says why it could not.
@@ -1647,6 +1655,7 @@ impl Worker {
             self.put_back_now(now, Instant::now() + PUT_BACK_NOW_FOR, &mut log);
         } else {
             log.push("quitting: nothing to put back".to_string());
+            let _ = self.save_now();
         }
         log
     }
@@ -2880,6 +2889,30 @@ mod tests {
 
     fn memory_file(rig: &Rig) -> std::path::PathBuf {
         rig.dir.path().join("state").join(plan::MEMORY_FILE)
+    }
+
+    #[test]
+    fn the_memory_file_is_not_written_at_every_check() {
+        let mut rig = Rig::new(Some(Goal::Max));
+        let file = memory_file(&rig);
+        let writes = |rig: &mut Rig| {
+            // A write replaces the file: a new one with another number.
+            use std::os::unix::fs::MetadataExt;
+            let number = || std::fs::metadata(&file).unwrap().ino();
+            let mut count = 0;
+            for _ in 0..30 {
+                let before = number();
+                rig.run_for(2);
+                count += u32::from(number() != before);
+            }
+            count
+        };
+        rig.run_for(60);
+        assert_eq!(writes(&mut rig), 0, "nothing folds");
+        rig.doing(Doing::Folding);
+        rig.run_for(60);
+        assert_eq!(rig.setting(), Setting::Max);
+        assert_eq!(writes(&mut rig), 0, "the fans are up");
     }
 
     /// A schedule window from `T` for `minutes`, with the fans at `goal`.
