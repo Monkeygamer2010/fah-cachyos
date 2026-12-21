@@ -61,10 +61,8 @@ fn all(dir: &Path) -> Vec<PathBuf> {
 
 /// The first power supply of `kind`, in directory order like the client.
 fn find(dir: &Path, kind: &str) -> Option<PathBuf> {
-    fs::read_dir(dir)
-        .ok()?
-        .flatten()
-        .map(|entry| entry.path())
+    all(dir)
+        .into_iter()
         .find(|path| read(&path.join("type")).as_deref() == Some(kind))
 }
 

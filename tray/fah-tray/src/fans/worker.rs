@@ -1690,14 +1690,11 @@ impl Worker {
         self.ensure_app(now, &mut log);
         let tell = |worker: &Worker, problem: String, log: Vec<String>| {
             let _ = events.send(Event::Fans(FanReport {
-                view: worker.view(),
-                line: worker.line.clone(),
                 notice: Some(Notice {
                     title: "Fan speeds not measured".to_string(),
                     body: problem,
                 }),
-                log,
-                ..FanReport::default()
+                ..worker.log_report(log)
             }));
         };
         let problem = self.measure_problem(power::fans_on_battery(&self.places.power));
@@ -1915,11 +1912,8 @@ impl Worker {
         self.asked_to_measure = false;
         self.blocked = None;
         let _ = events.send(Event::Fans(FanReport {
-            view: self.view(),
-            line: self.line.clone(),
             notice: Some(notice),
-            log,
-            ..FanReport::default()
+            ..self.log_report(log)
         }));
     }
 }
@@ -2794,26 +2788,9 @@ mod tests {
     #[test]
     fn measuring_through_the_worker_and_putting_the_fans_back() {
         let mut rig = Rig::new(None);
-        {
-            let mut state = rig.state.lock().unwrap();
-            state.setting = Setting::Levels(vec![25, 25]);
-            // The fans follow the level at once: 500 + 50 RPM per percent.
-            state.follow_in = Some(rig.dir.path().join("hwmon"));
-        }
-        let (_control_sender, control) = mpsc::channel();
-        let (events, receiver) = mpsc::channel();
-        rig.worker.places.second = Duration::from_millis(5);
-        rig.worker.ensure_app(rig.now, &mut Vec::new());
-        let mut later = VecDeque::new();
-        rig.worker.measure(rig.now, &control, &events, &mut later);
+        rig.state.lock().unwrap().setting = Setting::Levels(vec![25, 25]);
+        let notices = measure_notices(&mut rig, |_| {});
         assert_eq!(rig.setting(), Setting::Levels(vec![25, 25]), "put back");
-        let notices: Vec<Notice> = receiver
-            .try_iter()
-            .filter_map(|event| match event {
-                Event::Fans(report) => report.notice,
-                _ => None,
-            })
-            .collect();
         let view = rig.worker.view();
         assert_eq!(view.table.len(), 2, "{view:?} {notices:?}");
         assert!(view.top_rpm.unwrap() >= 5900);
@@ -3829,6 +3806,16 @@ mod tests {
         rig: &mut Rig,
         watch: impl Fn(&mut Fake) + Send + 'static,
     ) -> (Vec<String>, Vec<String>) {
+        let (notices, log) = measure_all(rig, watch);
+        let titles = notices.into_iter().map(|notice| notice.title).collect();
+        (titles, log)
+    }
+
+    /// Measures, and returns the notices in full and the debug log's lines.
+    fn measure_all(
+        rig: &mut Rig,
+        watch: impl Fn(&mut Fake) + Send + 'static,
+    ) -> (Vec<Notice>, Vec<String>) {
         {
             let mut state = rig.state.lock().unwrap();
             state.follow_in = Some(rig.dir.path().join("hwmon"));
@@ -3844,7 +3831,7 @@ mod tests {
         let mut log = Vec::new();
         for event in receiver.try_iter() {
             if let Event::Fans(report) = event {
-                notices.extend(report.notice.map(|notice| notice.title));
+                notices.extend(report.notice);
                 log.extend(report.log);
             }
         }
@@ -3853,24 +3840,7 @@ mod tests {
 
     /// Measures as measure_with, and returns the notices in full.
     fn measure_notices(rig: &mut Rig, watch: impl Fn(&mut Fake) + Send + 'static) -> Vec<Notice> {
-        {
-            let mut state = rig.state.lock().unwrap();
-            state.follow_in = Some(rig.dir.path().join("hwmon"));
-            state.on_set = Some(Box::new(watch));
-        }
-        let (_control_sender, control) = mpsc::channel();
-        let (events, receiver) = mpsc::channel();
-        rig.worker.places.second = Duration::from_millis(5);
-        rig.worker.ensure_app(rig.now, &mut Vec::new());
-        rig.worker
-            .measure(rig.now, &control, &events, &mut VecDeque::new());
-        receiver
-            .try_iter()
-            .filter_map(|event| match event {
-                Event::Fans(report) => report.notice,
-                _ => None,
-            })
-            .collect()
+        measure_all(rig, watch).0
     }
 
     const QUIET: &str = "DAMX is in its Quiet profile, which keeps the fans quiet";

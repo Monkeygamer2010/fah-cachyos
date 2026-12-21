@@ -45,8 +45,8 @@ pub struct Sensor {
     pub label: String,
 }
 
-/// The fan sensors on this computer, the "acer" device's first.
-pub fn find_sensors(hwmon: &Path) -> Vec<Sensor> {
+/// Every hwmon device's name and folder, in name order.
+fn devices(hwmon: &Path) -> Vec<(String, PathBuf)> {
     let mut devices: Vec<(String, PathBuf)> = fs::read_dir(hwmon)
         .into_iter()
         .flatten()
@@ -57,6 +57,12 @@ pub fn find_sensors(hwmon: &Path) -> Vec<Sensor> {
         })
         .collect();
     devices.sort();
+    devices
+}
+
+/// The fan sensors on this computer, the "acer" device's first.
+pub fn find_sensors(hwmon: &Path) -> Vec<Sensor> {
+    let devices = devices(hwmon);
     let acer: Vec<&(String, PathBuf)> = devices.iter().filter(|(name, _)| name == "acer").collect();
     let chosen: Vec<&(String, PathBuf)> = if acer.is_empty() {
         devices
@@ -122,19 +128,8 @@ fn fan_number(file: &str) -> u32 {
 
 /// Reads each sensor's RPM now (`None` for one that cannot be read).
 pub fn read_rpm(hwmon: &Path, sensors: &[Sensor]) -> Vec<Option<u32>> {
-    // The device folders, found again each time (cheap: a few files), in
-    // the same order as `find_sensors`: of two with the same name, the
-    // first is the one it chose.
-    let mut devices: Vec<(String, PathBuf)> = fs::read_dir(hwmon)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|entry| {
-            let name = fs::read_to_string(entry.path().join("name")).ok()?;
-            Some((name.trim().to_string(), entry.path()))
-        })
-        .collect();
-    devices.sort();
+    // The device folders, found again each time (cheap: a few files).
+    let devices = devices(hwmon);
     sensors
         .iter()
         .map(|sensor| {
