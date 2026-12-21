@@ -712,17 +712,6 @@ impl Worker {
             notice = Some(unreadable);
         }
         self.ensure_app(now, &mut log);
-        // A table measured with other sensors than the ones found now (they
-        // were not there yet when the app was found), or a sensor that does
-        // not answer any more: look for them again.
-        if self.table.is_some()
-            && (!self.table_fits()
-                || rpm::read_rpm(&self.places.hwmon, &self.sensors)
-                    .iter()
-                    .any(Option::is_none))
-        {
-            self.sensors = rpm::find_sensors(&self.places.hwmon);
-        }
         self.adopt_others(self.own_kind(), now, &mut log);
         self.retry_others(now, &mut log, &mut notice);
         let on_battery = power::fans_on_battery(&self.places.power);
@@ -757,6 +746,22 @@ impl Worker {
             situation.disturbed = true;
         }
         let want = plan::wanted(&self.memory, &situation);
+        // A table measured with other sensors than the ones found now (they
+        // were not there yet when the app was found), or, before the fans go
+        // to a speed in RPM, a sensor that does not answer any more: look for
+        // them again. (Reading them asks the fans' own chip each time.)
+        let to_set = want.as_ref().map(|want| want.goal);
+        let goes_to_rpm = matches!(to_set, Some(Goal::Rpm(_)))
+            && to_set != self.memory.held.as_ref().map(|held| held.goal);
+        if self.table.is_some()
+            && (!self.table_fits()
+                || goes_to_rpm
+                    && rpm::read_rpm(&self.places.hwmon, &self.sensors)
+                        .iter()
+                        .any(Option::is_none))
+        {
+            self.sensors = rpm::find_sensors(&self.places.hwmon);
+        }
 
         if self.app.is_none() {
             let waiting = self.memory.restore.is_some() || !self.memory.others.is_empty();
@@ -2913,6 +2918,20 @@ mod tests {
         rig.run_for(60);
         assert_eq!(rig.setting(), Setting::Max);
         assert_eq!(writes(&mut rig), 0, "the fans are up");
+    }
+
+    #[test]
+    fn the_fan_sensors_are_left_alone_until_a_speed_is_set() {
+        for general in [None, Some(Goal::Rpm(3500))] {
+            let mut rig = Rig::new(general);
+            rig.measured();
+            rig.run_for(30);
+            assert_eq!(rig.worker.sensors.len(), 2);
+            // A look at the sensors would find them gone.
+            std::fs::remove_dir_all(rig.dir.path().join("hwmon")).unwrap();
+            rig.run_for(30);
+            assert_eq!(rig.worker.sensors.len(), 2, "{general:?}: not looked at");
+        }
     }
 
     /// A schedule window from `T` for `minutes`, with the fans at `goal`.
