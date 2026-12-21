@@ -277,7 +277,8 @@ pub fn answer(
 /// `old` to `new`. Edits take effect at once when they change what is
 /// wanted now: a window that now covers the present starts folding (and
 /// sets its cause), and a cause that is no longer wanted is switched back.
-/// Folding is never stopped by an edit; Pause and Finish do that.
+/// Folding is never stopped by an edit; Pause and Finish do that. An end
+/// that still waits (for the client) is dropped with its schedule.
 pub fn schedules_edited(
     memory: &mut Memory,
     old: &Schedules,
@@ -285,6 +286,14 @@ pub fn schedules_edited(
     zone: &dyn Zone,
     now: i64,
 ) {
+    if let Some(pending) = memory.pending.as_mut() {
+        let name = &pending.change.schedule;
+        let on = |all: &Schedules| all.on && all.list.iter().any(|s| s.on && s.name == *name);
+        if on(old) && !on(new) {
+            // Only the cause still has to be switched back.
+            pending.change.kind = ChangeKind::Released;
+        }
+    }
     let before = timetable::wanted_at(old, zone, now);
     let after = timetable::wanted_at(new, zone, now);
     let change = match (&before, &after) {
@@ -1011,6 +1020,35 @@ mod tests {
         assert_eq!(test.check(monday(5, 0)).steps, vec![]);
         // The 6:00 start comes again and is made again.
         assert_eq!(test.check(monday(6, 0)).steps, vec![Step::Do(Act::Fold)]);
+    }
+
+    #[test]
+    fn an_end_that_waits_for_the_client_goes_with_its_schedule() {
+        for edit in ["all off", "deleted", "another renamed"] {
+            let mut test = Test::every_day();
+            let other = repeating("Other", &[Weekday::Sun], &[window("06:00", "07:00")]);
+            test.schedules.list.push(other);
+            // The client is stopped (on battery) when the window ends.
+            test.check(monday(22, 59));
+            let client = test.client.take();
+            test.check(monday(23, 0));
+            let old = test.schedules.clone();
+            match edit {
+                "all off" => test.schedules.on = false,
+                "deleted" => drop(test.schedules.list.remove(0)),
+                _ => test.schedules.list[1].name = "Sundays".to_string(),
+            }
+            let new = test.schedules.clone();
+            schedules_edited(&mut test.memory, &old, &new, &test.zone, monday(23, 30));
+            // It starts again, folding.
+            test.client = client;
+            test.doing(Doing::Folding);
+            let expected = match edit {
+                "another renamed" => vec![Step::Do(Act::Finish)],
+                _ => vec![],
+            };
+            assert_eq!(test.check(monday(23, 45)).steps, expected, "{edit}");
+        }
     }
 
     #[test]
