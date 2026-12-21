@@ -1631,7 +1631,8 @@ impl App {
     /// What the settings window shows.
     fn settings_view(&self) -> SettingsView {
         // The programs in the last reading that auto-pause does not ignore
-        // yet, busiest first, each name once.
+        // yet, each name once, by name: a row must not change places under
+        // the mouse.
         let mut using_gpu: Vec<(String, u32)> = Vec::new();
         for process in &self.last_reading {
             if autopause::is_ignored(&process.name, &self.config.ignore) {
@@ -1642,8 +1643,7 @@ impl App {
                 None => using_gpu.push((process.name.clone(), process.percent)),
             }
         }
-        // `Reverse` sorts from the biggest percentage down.
-        using_gpu.sort_by_key(|(_, percent)| std::cmp::Reverse(*percent));
+        using_gpu.sort();
 
         let auto_pause_unavailable = match self.gpu {
             GpuMonitor::NoNvidiaGpu => Some("no NVIDIA GPU found".to_string()),
@@ -3734,15 +3734,15 @@ mod tests {
     fn ignoring_the_program_that_holds_the_pause() {
         let dir = TempDir::new("ignore");
         let (mut app, commands, _control) = app_with_files(quick_config(), &dir);
-        app.handle(gpu(&[("steam", 50), ("vlc", 3)]));
+        app.handle(gpu(&[("steam", 50), ("mpv", 3)]));
         pause_takes_effect(&mut app);
-        // "Add a program using the GPU now" lists the last reading.
+        // "Programs using the GPU now" lists the last reading, by name.
         assert_eq!(
             app.settings_view().using_gpu,
-            vec![("steam".to_string(), 50), ("vlc".to_string(), 3)]
+            vec![("mpv".to_string(), 3), ("steam".to_string(), 50)]
         );
         app.handle(setting(Change::AddIgnored("steam".to_string())));
-        assert_eq!(app.settings_view().using_gpu, vec![("vlc".to_string(), 3)]);
+        assert_eq!(app.settings_view().using_gpu, vec![("mpv".to_string(), 3)]);
         app.handle(gpu(&[("steam", 50)]));
         assert_eq!(
             sent(&commands),

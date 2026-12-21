@@ -1311,6 +1311,7 @@ mod tests {
             ]
         );
         let has = |wanted: &str| lines.iter().any(|line| line.starts_with(wanted));
+        assert!(has("FAH-TRAY-SELFTEST program rows kept: true"));
         assert!(has("FAH-TRAY-SELFTEST measure question shown: true"));
         assert!(has("FAH-TRAY-SELFTEST reset question shown: true"));
         let delete = format!(

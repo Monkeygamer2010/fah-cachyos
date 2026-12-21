@@ -543,15 +543,21 @@ ApplicationWindow {
                     Layout.topMargin: 6
                     text: "Programs using the GPU now:"
                 }
+                // The number of rows is the model, not the list itself: new
+                // percentages (every 2 seconds) would make every row anew, and
+                // a click on the old one would get lost.
                 Repeater {
-                    model: root.s ? root.s.auto_pause.ignore.using_gpu : []
+                    id: programList
+                    model: root.s ? root.s.auto_pause.ignore.using_gpu.length : 0
                     delegate: RowLayout {
-                        required property var modelData
+                        required property int index
+                        readonly property var program: root.s.auto_pause.ignore.using_gpu[index]
+                                                       || { name: "", text: "" }
                         spacing: 8
-                        Label { text: modelData.text; Layout.preferredWidth: 220 }
+                        Label { text: parent.program.text; Layout.preferredWidth: 220 }
                         Button {
                             text: "Ignore"
-                            onClicked: root.send({ ignore_add: modelData.name })
+                            onClicked: root.send({ ignore_add: parent.program.name })
                         }
                     }
                 }
@@ -773,6 +779,13 @@ ApplicationWindow {
 
     function runSelfTest() {
         console.log("FAH-TRAY-SELFTEST start")
+        // New percentages must not make the programs' rows anew.
+        const row = programList.itemAt(0)
+        const news = JSON.parse(lastText)
+        for (const program of news.auto_pause.ignore.using_gpu)
+            program.text = program.name + " (99%)"
+        s = news
+        console.log("FAH-TRAY-SELFTEST program rows kept: " + (row === programList.itemAt(0)))
         selfTestNow()
         if (ignoreList.count > 0 && ignoreSection.enabled) {
             const last = ignoreList.itemAt(ignoreList.count - 1)
