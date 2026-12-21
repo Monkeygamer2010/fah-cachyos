@@ -716,7 +716,9 @@ impl Worker {
         self.retry_others(now, &mut log, &mut notice);
         let on_battery = power::fans_on_battery(&self.places.power);
         let mut disturbed = false;
-        if !self.started {
+        // The start counts from when the fan app answers: after a reboot its
+        // service may come up later than the tray.
+        if !self.started && self.app.is_some() {
             self.started = true;
             disturbed = self.runs == Runs::Tray;
         }
@@ -3012,6 +3014,26 @@ mod tests {
         rig.doing(Doing::Folding);
         let count = reads(&mut rig);
         assert!(count <= 21, "asked {count} times in 10 minutes");
+    }
+
+    #[test]
+    fn a_fan_app_that_comes_up_late_after_a_crash_is_not_your_change() {
+        let mut rig = Rig::new(Some(Goal::Max));
+        rig.run_for(30);
+        rig.doing(Doing::Folding);
+        rig.run_for(10);
+        assert_eq!(rig.setting(), Setting::Max);
+        // A power cut: the laptop starts with automatic fans, and DAMX's
+        // service answers only a minute after the tray's first check.
+        rig.state.lock().unwrap().setting = Setting::Auto;
+        rig.worker = Rig::worker(&rig.dir, Some(Goal::Max));
+        let state = NEXT.with(|next| next.borrow_mut().take());
+        rig.now += 120;
+        rig.doing(Doing::Folding);
+        rig.run_for(10);
+        NEXT.with(|next| *next.borrow_mut() = state);
+        rig.run_for(120);
+        assert_eq!(rig.setting(), Setting::Max, "{:?}", rig.line());
     }
 
     /// A schedule window from `T` for `minutes`, with the fans at `goal`.
