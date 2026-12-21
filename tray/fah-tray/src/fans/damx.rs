@@ -272,8 +272,8 @@ impl FanApp for Damx {
             .map(|_| ())
     }
 
-    fn fan_names(&self) -> Vec<String> {
-        vec!["CPU fan".to_string(), "GPU fan".to_string()]
+    fn fan_count(&self) -> usize {
+        2
     }
 
     fn top_level(&self) -> u8 {

@@ -872,7 +872,7 @@ impl Worker {
     /// itself. `None` for a speed in RPM without a measured table.
     fn target_for(&self, goal: Goal) -> Option<(Setting, Option<u32>)> {
         let app = self.app.as_ref()?;
-        let fans = app.fan_names().len().max(1);
+        let fans = app.fan_count().max(1);
         // Levels stop at the app's top level (99 for DAMX): only Goal::Max
         // gives the app's own Max mode.
         let top = app.top_level();
@@ -1757,7 +1757,7 @@ impl Worker {
             self.app = Some(app);
             return tell(self, format!("{problem}; the fans were not changed"), log);
         }
-        let app_fans = app.fan_names().len().max(1);
+        let app_fans = app.fan_count().max(1);
         let top_level = app.top_level();
         self.measuring = Some("Measuring fan speeds…".to_string());
         let name = kind.name();
@@ -2338,8 +2338,8 @@ mod tests {
                 Setting::Auto
             }
         }
-        fn fan_names(&self) -> Vec<String> {
-            vec!["CPU fan".to_string(), "GPU fan".to_string()]
+        fn fan_count(&self) -> usize {
+            2
         }
         fn takes_rpm(&self) -> bool {
             self.takes_rpm
