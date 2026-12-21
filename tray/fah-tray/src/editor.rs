@@ -19,7 +19,7 @@ use std::time::Duration;
 use crate::causes;
 use crate::event::Event;
 use crate::fans::Goal;
-use crate::localtime::{Clock, DAY, Date};
+use crate::localtime::{Clock, Date};
 use crate::schedule::{self, EndAction, Schedule, Schedules, TimeOfDay, Window};
 
 /// The form, built into the program and written to a file when needed.
@@ -294,12 +294,6 @@ fn run_form(
         return Err(format!("the editor did not open: {}", why.join(" ")));
     }
     result
-}
-
-/// The local day and minute now, for a `Request`.
-pub fn today_and_minute(zone: &dyn crate::localtime::Zone, now: i64) -> (i64, u32) {
-    let local = crate::localtime::to_local(zone, now);
-    (local.div_euclid(DAY), (local.rem_euclid(DAY) / 60) as u32)
 }
 
 #[cfg(test)]

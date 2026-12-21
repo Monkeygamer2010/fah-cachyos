@@ -59,6 +59,17 @@ struct Block {
     runs: Vec<Run>,
 }
 
+impl Block {
+    /// The moments after `after`, inside the block, where a run starts or
+    /// ends, in time order.
+    fn moments_after(&self, after: i64) -> Vec<i64> {
+        let ends = self.runs.iter().flat_map(|run| [run.start, run.end]);
+        let mut moments: Vec<i64> = ends.filter(|at| *at > after && *at < self.end).collect();
+        moments.sort();
+        moments
+    }
+}
+
 /// What a change does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -161,15 +172,7 @@ impl<'a> Timetable<'a> {
             schedule: self.name(run_at(block, block.start)),
         }];
         // The cause can only change where a run starts or ends.
-        let mut moments: Vec<i64> = block
-            .runs
-            .iter()
-            .flat_map(|run| [run.start, run.end])
-            .filter(|moment| *moment > block.start && *moment < block.end)
-            .collect();
-        moments.sort();
-        moments.dedup();
-        for moment in moments {
+        for moment in block.moments_after(block.start) {
             let now = cause_at(block, moment);
             if now != cause {
                 changes.push(Change {
@@ -215,14 +218,8 @@ impl<'a> Timetable<'a> {
         // can share a name.
         let choice = |at: i64| fans_run_at(block, at).map(|run| (run.fans, run.schedule));
         let now = choice(moment);
-        let mut changes: Vec<i64> = block
-            .runs
-            .iter()
-            .flat_map(|run| [run.start, run.end])
-            .filter(|at| *at > moment && *at < block.end)
-            .collect();
-        changes.sort_unstable();
-        let fans_end = changes
+        let fans_end = block
+            .moments_after(moment)
             .into_iter()
             .find(|at| choice(*at) != now)
             .unwrap_or(block.end);
@@ -311,52 +308,32 @@ fn merge(runs: Vec<Run>) -> Vec<Block> {
     blocks
 }
 
-/// The run that decides the cause at `moment`: of the runs going on then
-/// that ask for a cause, the one that started last (the one listed first if
-/// they started together). `None` if no run going on asks for a cause.
+/// Of the runs going on at `moment` that `counts` accepts, the one that
+/// started last (the one listed first if they started together).
+fn latest_run(block: &Block, moment: i64, counts: fn(&Run) -> bool) -> Option<&Run> {
+    let going_on = |run: &&Run| run.start <= moment && moment < run.end && counts(run);
+    let runs = block.runs.iter().filter(going_on);
+    runs.max_by_key(|run| (run.start, Reverse(run.listed())))
+}
+
+/// The run that decides the cause at `moment`: of those that ask for one.
 fn deciding_run(block: &Block, moment: i64) -> Option<&Run> {
-    block
-        .runs
-        .iter()
-        .filter(|run| run.start <= moment && moment < run.end && run.cause.is_some())
-        .max_by_key(|run| (run.start, Reverse(run.listed())))
+    latest_run(block, moment, |run| run.cause.is_some())
 }
 
 /// The run that speaks for `block` at `moment`, for messages: the one that
 /// decides the cause, or else the one going on then that started last.
 fn run_at(block: &Block, moment: i64) -> &Run {
     deciding_run(block, moment)
-        .or_else(|| {
-            block
-                .runs
-                .iter()
-                .filter(|run| run.start <= moment && moment < run.end)
-                .max_by_key(|run| (run.start, Reverse(run.listed())))
-        })
+        .or_else(|| latest_run(block, moment, |_| true))
         .unwrap_or(&block.runs[0])
 }
 
-/// The run that decides the fans at `moment`, like the cause: of the runs
-/// going on then that make a choice of their own (not "the general
-/// setting"), the one that started last. `None` if none does.
-fn fans_run(block: &Block, moment: i64) -> Option<&Run> {
-    block
-        .runs
-        .iter()
-        .filter(|run| run.start <= moment && moment < run.end && run.fans != ScheduleFans::General)
-        .max_by_key(|run| (run.start, Reverse(run.listed())))
-}
-
-/// The run whose fan choice counts at `moment`: `fans_run`, or else the
-/// run going on then (whose choice is the general setting).
+/// The run whose fan choice counts at `moment`: like the cause, of those
+/// that make a choice of their own; or else (the general setting) of all.
 fn fans_run_at(block: &Block, moment: i64) -> Option<&Run> {
-    fans_run(block, moment).or_else(|| {
-        block
-            .runs
-            .iter()
-            .filter(|run| run.start <= moment && moment < run.end)
-            .max_by_key(|run| (run.start, Reverse(run.listed())))
-    })
+    latest_run(block, moment, |run| run.fans != ScheduleFans::General)
+        .or_else(|| latest_run(block, moment, |_| true))
 }
 
 /// The cause wanted at `moment` in `block`; `None` for the usual cause.

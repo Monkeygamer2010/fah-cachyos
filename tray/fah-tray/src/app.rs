@@ -21,7 +21,7 @@ use crate::gpu::{self, GpuProcess};
 use crate::localtime::{self, Clock, LocalZone, Utc, Weekday, Zone};
 use crate::pause_file::{self, SavedGroup, SavedPause, SavedUnit};
 use crate::runner::{self, LoggedOut, ScheduleLock, Switched};
-use crate::schedule::{self, EndAction, Schedule, Schedules, TimeOfDay, Window};
+use crate::schedule::{self, Schedule, Schedules};
 use crate::scheduler::{
     self, Act, ClientNow, Doing, MEMORY_FILE, Memory, Outcome, Question, Situation, Step,
 };
@@ -1776,7 +1776,7 @@ impl App {
             .map(|(_, other)| other.clone())
             .collect();
         let (zone, now) = self.schedule_time();
-        let (today, now_minute) = editor::today_and_minute(&*zone, now);
+        let (today, now_minute) = localtime::local_day_and_minute(&*zone, now);
         let request = Request {
             target,
             schedule,
@@ -2466,16 +2466,8 @@ fn preset_schedule(preset: Preset) -> Schedule {
     };
     Schedule {
         name: name.to_string(),
-        on: true,
         days: days.to_vec(),
-        date: None,
-        windows: vec![Window {
-            start: TimeOfDay(6 * 60),
-            end: TimeOfDay(23 * 60),
-        }],
-        end_action: EndAction::Finish,
-        cause: None,
-        fans: crate::fans::ScheduleFans::General,
+        ..editor::new_schedule()
     }
 }
 
@@ -4615,8 +4607,8 @@ mod tests {
     // --- Schedules -------------------------------------------------------------
 
     use crate::localtime::{Date, utc_of};
-    use crate::schedule::IfMissed;
     use crate::schedule::tests::{once, repeating, window};
+    use crate::schedule::{EndAction, IfMissed};
 
     thread_local! {
         /// What `record_question`, `record_editor` and `record_confirm` were
