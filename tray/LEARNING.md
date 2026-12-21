@@ -98,7 +98,7 @@ That rule is what makes sharing data between threads safe: a thread either
 owns its data or receives it through a channel.
 [What is Ownership?](https://doc.rust-lang.org/book/ch04-01-what-is-ownership.html)
 
-**`let ... else`.** `let Some(_lock) = single_instance_lock() else { ...;
+**`let ... else`.** `let Some(_lock) = single_instance_lock(...) else { ...;
 return; };` means: if the function returned `Some(value)`, call the value
 `_lock` and go on; otherwise run the `else` block, which must leave the
 function. [if let and
@@ -119,10 +119,10 @@ view)`, but only if it differs from the one shown (`shown`), so Plasma is
 not asked to redraw for nothing.
 
 `single_instance_lock` shows **`Option`**: a function that may have nothing
-to return gives `Option<T>`, either `Some(value)` or `None`. `.ok()?` turns
-an error into `None` and returns it early (more on `?` in section 3). Its
-`for _ in 0..20` loop tries again 20 times, 100 ms apart: `0..20` is a
-*range*, and `_` says the loop does not need the number.
+to return gives `Option<T>`, either `Some(value)` or `None`. Its `loop` tries
+again every 100 ms until it gets the lock or 20 seconds have passed. An
+`Instant` is a moment on a clock that only goes forward, so waiting works
+also when somebody sets the computer's clock.
 
 ## 2. `src/event.rs`: the messages
 
