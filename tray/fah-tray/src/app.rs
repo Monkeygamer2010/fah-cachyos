@@ -216,8 +216,6 @@ pub struct App {
     log: DebugLog,
     /// Where the tray keeps its files.
     paths: Paths,
-    /// The tray starts at login (desktop::autostart_enabled).
-    autostart: bool,
     /// The client starts at boot, as systemd last said.
     boot_start: BootStart,
     /// When we last asked systemd about that.
@@ -354,10 +352,6 @@ impl App {
                 ),
             }
         ));
-        let autostart = paths
-            .autostart_file
-            .as_deref()
-            .is_some_and(desktop::autostart_enabled);
         let causes = causes::known(paths.cause_cache.as_deref());
         let (schedules, schedule_problem) = load_schedules(paths.schedule_file.as_deref(), &causes);
         let schedule_modified = paths.schedule_file.as_deref().and_then(schedule::modified);
@@ -384,7 +378,6 @@ impl App {
             now: Instant::now(),
             log,
             paths,
-            autostart,
             boot_start: BootStart::Unknown,
             boot_checked_at: None,
             fan_view: FanView::default(),
@@ -1621,10 +1614,13 @@ impl App {
                 "fah-tray-error",
             );
         }
-        self.autostart = desktop::autostart_enabled(path);
         self.log.write(&format!(
             "start at login: {}",
-            if self.autostart { "on" } else { "off" }
+            if desktop::autostart_enabled(path) {
+                "on"
+            } else {
+                "off"
+            }
         ));
     }
 
@@ -1654,7 +1650,8 @@ impl App {
             auto_pause_unavailable,
             file_problem: self.config_problem.clone(),
             using_gpu,
-            autostart: self.autostart,
+            autostart: (self.paths.autostart_file.as_deref())
+                .is_some_and(desktop::autostart_enabled),
             boot_start: self.boot_start.clone(),
             fans: self.fan_view.clone(),
         }
@@ -3872,6 +3869,9 @@ mod tests {
         app.handle(setting(Change::Switch(Switch::Autostart, true)));
         assert!(app.settings_view().autostart);
         assert!(!autostart.exists());
+        // Turned off in System Settings meanwhile: the window says so too.
+        std::fs::write(&autostart, "[Desktop Entry]\nHidden=true\n").unwrap();
+        assert!(!app.settings_view().autostart);
     }
 
     #[test]
