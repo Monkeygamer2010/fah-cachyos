@@ -15,6 +15,7 @@ use nvml_wrapper::Nvml;
 use nvml_wrapper::error::NvmlError;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::ffi::CStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
@@ -28,6 +29,11 @@ pub const POLL_INTERVAL: Duration = Duration::from_secs(2);
 
 /// The hidden argument that makes `fah-tray` the GPU reading helper.
 pub const HELPER_ARG: &str = "--read-gpu";
+
+/// What the helper is called in `ps`, a system monitor and messages. Not
+/// "fah-tray": `pkill -x fah-tray` must find only the tray. (Linux keeps at
+/// most 15 characters.)
+pub const HELPER_NAME: &CStr = c"fah-tray-gpu";
 
 /// A reading that takes longer than this is stopped and counts as failed
 /// (it normally takes a fraction of a second).
@@ -67,10 +73,11 @@ pub fn monitor(
         if !reading {
             continue;
         }
-        // A bug in NVML or in the library around it can "panic" (crash this
-        // thread). catch_unwind turns that into an error, so this thread
-        // keeps running and auto-pause keeps working; otherwise readings
-        // would stop for good, and a pause of ours would never end.
+        // A bug here can "panic" (crash this thread). catch_unwind turns
+        // that into an error, so this thread keeps running and auto-pause
+        // keeps working; otherwise readings would stop for good, and a pause
+        // of ours would never end. (NVIDIA's library runs in the helper: a
+        // crash there ends only the helper.)
         let result = std::panic::catch_unwind(read)
             .unwrap_or_else(|_| Err("reading the GPU failed unexpectedly".to_string()));
         if events.send(Event::Gpu(result)).is_err() {
@@ -105,15 +112,6 @@ impl Helper {
     }
 }
 
-/// What the helper prints: `{"ok":[{"name":"steam","percent":12}]}`, or
-/// `{"error":"the NVIDIA driver is not loaded"}`.
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-enum Answer {
-    Ok(Vec<GpuProcess>),
-    Error(String),
-}
-
 /// Lists every process using an NVIDIA GPU with its busy percentage (the
 /// tray's side: the helper does the reading).
 ///
@@ -135,29 +133,14 @@ pub(crate) fn read_with(devices_dir: &Path, helper: &Helper) -> Result<Vec<GpuPr
     // stopped after the time limit.
     let runner = RealCommands {
         limit: helper.limit,
+        shown_as: HELPER_NAME.to_str().ok(),
     };
     let output = runner
         .run(&helper.program, &helper.args, None)
-        .map_err(|problem| {
-            // The runner names the program first ("/proc/self/exe did not
-            // finish …"): "the helper" says more.
-            let problem = match problem.strip_prefix(helper.program.as_str()) {
-                Some(rest) => format!("the helper{rest}"),
-                None => {
-                    problem.replacen(&format!("start {}", helper.program), "start the helper", 1)
-                }
-            };
-            format!("reading the GPU failed: {problem}")
-        })?;
-    // The answer is the last line that ends in JSON (the stand-in helper
-    // in the tests prints it after other words on the same line).
-    let answer = output.stdout.lines().rev().find_map(|line| {
-        let json = &line[line.find('{')?..];
-        serde_json::from_str::<Answer>(json.trim()).ok()
-    });
-    match answer {
-        Some(Answer::Ok(list)) => Ok(list),
-        Some(Answer::Error(problem)) => Err(problem),
+        .map_err(|problem| format!("reading the GPU failed: {problem}"))?;
+    let mut lines = output.stdout.lines();
+    match lines.find_map(|line| serde_json::from_str(line).ok()) {
+        Some(answer) => answer,
         None if output.success => {
             Err("reading the GPU failed: the helper gave no answer".to_string())
         }
@@ -168,18 +151,12 @@ pub(crate) fn read_with(devices_dir: &Path, helper: &Helper) -> Result<Vec<GpuPr
     }
 }
 
-/// `fah-tray --read-gpu`: reads the GPU once, prints the answer as one line
-/// of JSON and exits (with 0, also when the answer is an error).
-pub fn helper_main() -> i32 {
-    let answer = match read_here(Path::new(PCI_DEVICES)) {
-        Ok(list) => Answer::Ok(list),
-        Err(problem) => Answer::Error(problem),
-    };
-    println!(
-        "{}",
-        serde_json::to_string(&answer).unwrap_or_else(|_| r#"{"error":"no answer"}"#.to_string())
-    );
-    0
+/// `fah-tray --read-gpu`: reads the GPU once and prints the answer as one
+/// line of JSON: `{"Ok":[{"name":"steam","percent":12}]}`, or
+/// `{"Err":"the NVIDIA driver is not loaded"}`.
+pub fn helper_main() {
+    let answer = read_here(Path::new(PCI_DEVICES));
+    println!("{}", serde_json::json!(answer));
 }
 
 /// The reading itself, with NVML, in the helper. The GPU is checked in
@@ -470,7 +447,7 @@ pub mod tests {
         // The helper names its own process ID: the reading was not made in
         // the tray's process.
         let helper = shell(
-            r#"echo "some other line"; echo "{\"ok\":[{\"name\":\"pid $$\",\"percent\":34}]}""#,
+            r#"echo "some other line"; echo "{\"Ok\":[{\"name\":\"pid $$\",\"percent\":34}]}""#,
             HELPER_LIMIT,
         );
         let list = read_with(&sysfs, &helper).unwrap();
@@ -479,7 +456,7 @@ pub mod tests {
         assert_ne!(list[0].name, format!("pid {}", std::process::id()));
         // NVML's own problems come back as the reading's problem.
         let helper = shell(
-            r#"echo '{"error":"the NVIDIA driver is not loaded"}'"#,
+            r#"echo '{"Err":"the NVIDIA driver is not loaded"}'"#,
             HELPER_LIMIT,
         );
         assert_eq!(
@@ -510,7 +487,7 @@ pub mod tests {
         );
         assert_eq!(
             slow,
-            "reading the GPU failed: the helper did not finish within 1 seconds"
+            "reading the GPU failed: fah-tray-gpu did not finish within 1 seconds"
         );
         let missing = Helper {
             program: "/nonexistent/fah-tray".to_string(),
@@ -520,24 +497,26 @@ pub mod tests {
         let missing = read_with(&sysfs, &missing).unwrap_err();
         assert_eq!(
             missing,
-            "reading the GPU failed: the helper is not installed"
+            "reading the GPU failed: fah-tray-gpu is not installed"
         );
     }
 
     #[test]
-    fn the_helper_answers_in_one_line_of_json() {
-        let answer = Answer::Ok(vec![GpuProcess {
-            name: "steam".to_string(),
-            percent: 12,
-        }]);
-        assert_eq!(
-            serde_json::to_string(&answer).unwrap(),
-            r#"{"ok":[{"name":"steam","percent":12}]}"#
+    fn the_helper_is_this_program_under_a_name_of_its_own() {
+        // /proc/self/exe is the test program here. It does not know the
+        // argument and says so: this program was started, with it.
+        let sysfs = fake_sysfs("helper-self", &[("0x10de", "0x030000", "active")]);
+        let answer = read_with(&sysfs, &Helper::this_program()).unwrap_err();
+        assert!(
+            answer.contains("Unrecognized option: 'read-gpu'"),
+            "{answer}"
         );
-        assert_eq!(
-            serde_json::to_string(&Answer::Error("no NVIDIA GPU found".to_string())).unwrap(),
-            r#"{"error":"no NVIDIA GPU found"}"#
+        // Its command line in `ps` starts with its name.
+        let helper = shell(
+            r#"echo "{\"Err\":\"$(head -c 12 /proc/$$/cmdline)\"}""#,
+            HELPER_LIMIT,
         );
+        assert_eq!(read_with(&sysfs, &helper), Err("fah-tray-gpu".to_string()));
     }
 
     /// Opens `count` eventfds and never closes them, as NVIDIA's library did
@@ -558,6 +537,8 @@ pub mod tests {
     #[ignore = "runs only as a stand-in GPU helper of the open-files test (app.rs)"]
     fn leaky_helper() {
         leak_eventfds(5);
-        println!(r#"{{"ok":[{{"name":"game","percent":50}}]}}"#);
+        // On a line of its own: the test program wrote "test … " before it.
+        println!();
+        println!(r#"{{"Ok":[{{"name":"game","percent":50}}]}}"#);
     }
 }

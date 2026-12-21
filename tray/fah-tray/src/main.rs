@@ -41,6 +41,7 @@ mod tray;
 mod waits;
 
 use ksni::blocking::TrayMethods;
+use std::ffi::CStr;
 use std::os::unix::net::UnixListener;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
@@ -60,16 +61,21 @@ fn main() {
     // them at the same time.
     unsafe { libc::setlocale(libc::LC_TIME, c"".as_ptr()) };
 
-    // `fah-tray --run-schedule`: one check of the schedules, started every
-    // minute by a systemd timer while you are logged out (runner.rs).
-    if std::env::args().nth(1).as_deref() == Some("--run-schedule") {
-        std::process::exit(runner::run());
-    }
-
-    // `fah-tray --read-gpu`: one reading of the GPU, by the tray's helper
-    // process (gpu.rs), so that NVIDIA's library never runs in the tray.
-    if std::env::args().nth(1).as_deref() == Some(gpu::HELPER_ARG) {
-        std::process::exit(gpu::helper_main());
+    match std::env::args().nth(1).as_deref() {
+        // `fah-tray --run-schedule`: one check of the schedules, started
+        // every minute by a systemd timer while you are logged out
+        // (runner.rs).
+        Some("--run-schedule") => {
+            rename_this_process(c"fah-tray-sched");
+            std::process::exit(runner::run());
+        }
+        // `fah-tray --read-gpu`: one reading of the GPU, by the tray's helper
+        // process (gpu.rs), so that NVIDIA's library never runs in the tray.
+        Some(gpu::HELPER_ARG) => {
+            rename_this_process(gpu::HELPER_NAME);
+            return gpu::helper_main();
+        }
+        _ => {}
     }
 
     // Keep the lock alive (by holding `_lock`) until main returns.
@@ -143,6 +149,14 @@ fn main() {
     app.finish();
 
     handle.shutdown().wait();
+}
+
+/// Gives this process another name than "fah-tray", so that `pkill -x
+/// fah-tray` and `pgrep -x fah-tray` find only the tray.
+fn rename_this_process(name: &CStr) {
+    // SAFETY: PR_SET_NAME copies at most 16 bytes of `name`, which ends in a
+    // zero byte.
+    unsafe { libc::prctl(libc::PR_SET_NAME, name.as_ptr()) };
 }
 
 /// Makes sure only one fah-tray runs per user (autostart plus a click on

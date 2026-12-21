@@ -4412,9 +4412,7 @@ mod tests {
                 .unwrap();
         });
         count_open_files("the command runner, stopped programs", 5, || {
-            let runner = RealCommands {
-                limit: Duration::from_millis(200),
-            };
+            let runner = RealCommands::stopping_after(Duration::from_millis(200));
             assert!(runner.run("sleep", &["30".to_string()], None).is_err());
         });
 
