@@ -561,7 +561,7 @@ impl App {
                     choice.map_or("none (closed)", |choice| choice.name())
                 ));
                 let (zone, now) = self.schedule_time();
-                let client = self.client_now();
+                let client = self.client_for_schedules();
                 let situation = Situation {
                     zone: &*zone,
                     clock: &self.clock,
@@ -1862,7 +1862,7 @@ impl App {
             return;
         }
         let (zone, now) = self.schedule_time();
-        let client = self.client_now();
+        let client = self.client_for_schedules();
         let client_changed = client.is_some() != self.client_at_last_check;
         if self.memory.last_checked == Some(now) && !self.check_schedules_now && !client_changed {
             return;
@@ -2072,12 +2072,27 @@ impl App {
         }
     }
 
-    /// The client as the schedules see it; `None` while it is not running.
+    /// What the client does; `None` while it is not running.
     fn client_now(&self) -> Option<ClientNow> {
         self.summary().map(|summary| ClientNow {
             doing: Doing::of(&summary),
             cause: summary.cause.clone(),
         })
+    }
+
+    /// The client as the schedules see it. While auto-pause holds a pause it
+    /// counts as folding (or finishing): it goes on once the game is done.
+    fn client_for_schedules(&self) -> Option<ClientNow> {
+        let mut client = self.client_now()?;
+        let auto_pause = self.auto_pause.as_ref();
+        if auto_pause.is_some_and(AutoPause::holding_pause) {
+            client.doing = if self.paused_groups.iter().all(|group| group.finishing) {
+                Doing::Finishing
+            } else {
+                Doing::Folding
+            };
+        }
+        Some(client)
     }
 
     /// The time zone and time for schedules.
@@ -4762,6 +4777,42 @@ mod tests {
         app.handle(gpu(&[]));
         app.handle(gpu(&[]));
         assert_eq!(sent(&commands), vec![]);
+    }
+
+    #[test]
+    fn a_window_that_ends_while_you_play_and_the_laptop_sleeps_still_ends() {
+        for (end_action, if_missed) in [
+            (EndAction::Finish, IfMissed::Apply),
+            (EndAction::Finish, IfMissed::Ask),
+            (EndAction::Pause, IfMissed::Apply),
+        ] {
+            let dir = TempDir::new("asleep-in-a-game");
+            let mut schedules = only(evenings());
+            schedules.list[0].end_action = end_action;
+            schedules.if_missed = if_missed;
+            let (mut app, commands) = scheduled_app(&dir, &schedules, monday(22, 40), FOLDING);
+            app.handle(gpu(&[("steam", 50)]));
+            pause_takes_effect(&mut app);
+            sent(&commands);
+            // The lid was closed over 11 PM; the game is still open.
+            tick_at(&mut app, monday(23, 30));
+            for question in QUESTIONS.with(|list| list.take()) {
+                assert_eq!(if_missed, IfMissed::Ask);
+                app.handle(Event::MissedAnswer {
+                    at: question.at,
+                    choice: Some(IfMissed::Apply),
+                });
+            }
+            sent(&commands);
+            app.handle(gpu(&[]));
+            let expected = match end_action {
+                EndAction::Finish => {
+                    vec![command(FoldState::Fold, ""), command(FoldState::Finish, "")]
+                }
+                EndAction::Pause => vec![],
+            };
+            assert_eq!(sent(&commands), expected, "{end_action:?}, {if_missed:?}");
+        }
     }
 
     #[test]
