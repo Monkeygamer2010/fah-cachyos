@@ -11,7 +11,15 @@ What changed in each version of the two packages, newest first.
 
 To update, see [Updating](docs/INSTALL.md#8-updating).
 
-## 2026-12-20: tray 0.5.1
+## 2026-12-21: tray 0.5.1, client 8.5.6.1-2
+
+### Client 8.5.6.1-2
+
+- Only for moving from the AUR's `foldingathome`: the new `fah-client` user
+  gets the number (UID) of the old one, so the client can open the identity,
+  settings and work units it left behind. With another number it could not.
+  If you have 8.5.6.1-1 installed, nothing changes for you; there is no need
+  to rebuild.
 
 ### Tray 0.5.1
 
@@ -19,15 +27,48 @@ To update, see [Updating](docs/INSTALL.md#8-updating).
   With NVIDIA driver 620.85.02, the GPU readings for auto-pause left open
   files ("eventfds") behind in NVIDIA's NVML library, about a thousand in a
   few hours, until the tray reached its limit of 1024 and Settings… failed
-  with "Too many open files". The tray no longer loads NVIDIA's library at all: each reading is
-  done by a short-lived helper, the tray's own program started as
-  `fah-tray --read-gpu`, which prints the answer and exits, taking anything
-  the library left behind with it. The GPU's power state is still checked
-  first, from `/sys`, so no helper starts while the GPU sleeps. A helper
-  that fails, crashes or takes more than 10 seconds (it is then stopped)
-  counts as a failed reading, as before. Starting and ending the helper
-  costs about 2 ms of processor time per reading. See
+  with "Too many open files". The tray no longer loads NVIDIA's library at
+  all: each reading is done by a short-lived helper, the tray's own program
+  started as `fah-tray --read-gpu` (called `fah-tray-gpu` in `ps`), which
+  prints the answer and exits, taking anything the library left behind with
+  it. The GPU's power state is still checked first, from `/sys`, so no helper
+  starts while the GPU sleeps. A helper that fails, crashes or takes more
+  than 10 seconds (it is then stopped) counts as a failed reading, as before.
+  Starting and ending the helper costs about 2 ms of processor time per
+  reading. See
   [tray/README.md](tray/README.md#a-helper-process-for-each-reading).
+- **Security fix in the battery check.** It runs as root, but Python loaded
+  files from the home folder of the client's user, `/var/lib/fah-client`:
+  whatever controlled that user (which has no other rights) could have run
+  its own code as root. It now loads nothing from there.
+- **Folding no longer goes on all night after a game.** If a schedule's
+  window ended while you played and the laptop slept, the missed end was
+  taken as done, and folding started again after the game.
+- **Restarting the tray always leaves one running.** The new one gave up
+  after 2 seconds, while the old one may take up to 15 to put the fans back.
+- **The mouse wheel no longer changes settings** in the settings window and
+  the schedule form when the mouse is over a list: it scrolls.
+- **Less work when nothing happens.** The fans' memory file was written, and
+  synced to the disk, every 2 seconds, about 43,000 times a day, even with
+  the fans Off; now only when something changes. The fan sensors are read
+  only when a speed is set. DAMX is asked every 30 seconds, not every 2,
+  while putting the fans back waits for its Quiet profile to end.
+- **Auto-pause:** one failed GPU reading no longer ends your choice to fold
+  while a game runs, and old readings and messages go away when readings
+  stop. The rows under "Programs using the GPU now" keep their place, so a
+  click on Ignore no longer gets lost.
+- **Fans:** a clock that is set back no longer stops the checks (fans that
+  were up stayed up), and DAMX starting late after a power cut no longer
+  counts as "you changed them".
+- **Schedules:** a Finish that waits for the stopped client goes when you
+  switch the schedule off or delete it. Finish as the answer to a missed
+  start says that a paused client has nothing to finish.
+- Waking up from sleep no longer drops the connection to the client for a
+  second. "Start the tray at login" shows a change made in System Settings.
+  While you are logged out, the journal no longer gets the same line about
+  the fan app every minute.
+- **`makepkg` builds the branch you have checked out**, also after switching
+  branches; before, it could go on building the first one without a word.
 - **A safety net for open files.** The debug log says how many files the
   tray has open, of how many it may have ("open files: 41 of 1024"): at
   start-up, every 10 minutes, and whenever the number has grown by 100. If
