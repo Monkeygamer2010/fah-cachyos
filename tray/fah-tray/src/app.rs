@@ -229,8 +229,8 @@ pub struct App {
     /// The fan thread's channel, once started (with the first event).
     fans: Option<Sender<ToFans>>,
     fans_started: bool,
-    /// What was last sent to it, and when.
-    fan_input_sent: Option<(FanInput, Instant)>,
+    /// What was last sent to it.
+    fan_input_sent: Option<FanInput>,
     /// Asked once whether to measure the fan speeds.
     asked_to_measure: bool,
     /// Starts the fan thread (start_fans); swapped in tests, with how long
@@ -1379,7 +1379,7 @@ impl App {
     }
 
     /// Tells the fan thread what the client does and which window is open,
-    /// once a second (or at once when that changed).
+    /// when that changed.
     fn feed_fans(&mut self) {
         let Some(fans) = &self.fans else { return };
         let window = if self.schedule_problem.is_some() {
@@ -1397,30 +1397,20 @@ impl App {
             window,
             active: self.schedule_lock.is_some(),
         };
-        let changed = self
-            .fan_input_sent
-            .as_ref()
-            .is_none_or(|(sent, _)| *sent != input);
-        let due = changed
-            || self
-                .fan_input_sent
-                .as_ref()
-                .is_some_and(|(_, at)| self.now.duration_since(*at) >= Duration::from_secs(1));
-        if changed {
-            let clock = &self.clock;
-            let time = |moment: i64| {
-                let (_, minute) = localtime::local_day_and_minute(&LocalZone::now(), moment);
-                clock.show(minute)
-            };
-            self.log.write(&format!(
-                "fans: the tray tells the fan thread: {}",
-                input.words(&time)
-            ));
+        if self.fan_input_sent.as_ref() == Some(&input) {
+            return;
         }
-        if due {
-            let _ = fans.send(ToFans::Input(input.clone()));
-            self.fan_input_sent = Some((input, self.now));
-        }
+        let clock = &self.clock;
+        let time = |moment: i64| {
+            let (_, minute) = localtime::local_day_and_minute(&LocalZone::now(), moment);
+            clock.show(minute)
+        };
+        self.log.write(&format!(
+            "fans: the tray tells the fan thread: {}",
+            input.words(&time)
+        ));
+        let _ = fans.send(ToFans::Input(input.clone()));
+        self.fan_input_sent = Some(input);
     }
 
     /// What the fan thread reported.
@@ -5264,6 +5254,12 @@ mod tests {
         assert_eq!(window.fans, ScheduleFans::Goal(Goal::Max));
         assert_eq!(window.until, Some(monday(17, 0)));
         assert_eq!(window.schedule, "Work");
+
+        // Told once: nothing changes for a while.
+        for second in 2..6 {
+            tick_at(&mut app, monday(9, 0) + second);
+        }
+        assert_eq!(fan_inputs(), vec![]);
 
         // After the window: none, and the client still reported.
         tick_at(&mut app, monday(17, 30));

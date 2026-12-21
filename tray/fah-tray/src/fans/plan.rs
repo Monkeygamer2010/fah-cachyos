@@ -355,7 +355,8 @@ pub fn wanted(memory: &Memory, situation: &Situation) -> Option<Want> {
         || (memory.held.as_ref().is_some_and(|held| held.goal == goal)
             && memory
                 .folding_seen
-                .is_some_and(|seen| situation.now - seen < DELAY));
+                // (Not after the clock was set back.)
+                .is_some_and(|seen| (0..DELAY).contains(&(situation.now - seen))));
     up.then_some(Want { goal, until, by })
 }
 

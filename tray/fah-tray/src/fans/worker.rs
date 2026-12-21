@@ -2,7 +2,7 @@
 //! found in fans/mod.rs.
 //!
 //! The main loop (app.rs) sends it what the client does and which window
-//! is open about once a second; it checks every CHECK_EVERY seconds on its
+//! is open when that changes; it checks every CHECK_EVERY seconds on its
 //! own thread, so a fan app that is slow to answer never holds up the tray
 //! menu. It reports back what the settings window and the tooltip should
 //! show. The logged-out runner (runner.rs) uses the same `Worker` for one
@@ -44,7 +44,7 @@ pub const CHECK_EVERY: i64 = 2;
 /// While no fan app answers, look again this often.
 const LOOK_AGAIN: i64 = 60;
 
-/// What the main loop tells the fan thread about once a second.
+/// What the main loop tells the fan thread whenever it changes.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FanInput {
     /// What the client does; `None` while it is not running.
@@ -2010,17 +2010,29 @@ impl Probe for WorkerProbe<'_> {
 
 /// The fan thread's loop: checks every CHECK_EVERY seconds and handles
 /// messages, until told to quit (or the main loop is gone).
-pub fn run(mut worker: Worker, control: Receiver<ToFans>, events: Sender<Event>) {
-    let mut last_check = 0;
+pub fn run(worker: Worker, control: Receiver<ToFans>, events: Sender<Event>) {
+    run_by(now, worker, control, events);
+}
+
+/// `run` with a clock given (a stand-in in the tests). The clock only says
+/// what time it is; when to check goes by an `Instant`, which does not jump
+/// when the clock is set.
+fn run_by(
+    clock: fn() -> i64,
+    mut worker: Worker,
+    control: Receiver<ToFans>,
+    events: Sender<Event>,
+) {
+    let mut next_check = Instant::now();
     // Messages that came while measuring, oldest first.
     let mut later: VecDeque<ToFans> = VecDeque::new();
     loop {
         let message = if let Some(message) = later.pop_front() {
             Ok(message)
         } else {
-            control.recv_timeout(Duration::from_millis(500))
+            control.recv_timeout(next_check.saturating_duration_since(Instant::now()))
         };
-        let now = now();
+        let now = clock();
         match message {
             Ok(ToFans::Input(input)) => worker.set_input(input),
             Ok(ToFans::Settings(settings)) => {
@@ -2028,7 +2040,7 @@ pub fn run(mut worker: Worker, control: Receiver<ToFans>, events: Sender<Event>)
                 if !log.is_empty() {
                     let _ = events.send(Event::Fans(worker.log_report(log)));
                 }
-                last_check = 0;
+                next_check = Instant::now();
             }
             Ok(ToFans::Measure) => worker.measure(now, &control, &events, &mut later),
             Ok(ToFans::StopMeasuring) => {}
@@ -2046,8 +2058,8 @@ pub fn run(mut worker: Worker, control: Receiver<ToFans>, events: Sender<Event>)
         }
         // Not while messages from measuring wait: the newest settings and
         // input first.
-        if later.is_empty() && now - last_check >= CHECK_EVERY {
-            last_check = now;
+        if later.is_empty() && Instant::now() >= next_check {
+            next_check = Instant::now() + Duration::from_secs(CHECK_EVERY as u64);
             if let Some(report) = worker.check(now) {
                 let _ = events.send(Event::Fans(report));
             }
@@ -2932,6 +2944,48 @@ mod tests {
             rig.run_for(30);
             assert_eq!(rig.worker.sensors.len(), 2, "{general:?}: not looked at");
         }
+    }
+
+    #[test]
+    fn a_clock_set_back_does_not_stop_the_checks() {
+        use std::sync::atomic::{AtomicI64, Ordering};
+        static CLOCK: AtomicI64 = AtomicI64::new(T);
+        let rig = Rig::new(Some(Goal::Max));
+        let worker = Rig::worker(&rig.dir, Some(Goal::Max));
+        let (control, messages) = mpsc::channel();
+        let (events, _reports) = mpsc::channel();
+        let state = rig.state.clone();
+        let thread = thread::spawn(move || {
+            NEXT.with(|next| *next.borrow_mut() = Some(state));
+            run_by(|| CLOCK.load(Ordering::SeqCst), worker, messages, events);
+        });
+        let client = |doing: Doing| {
+            let input = FanInput {
+                doing: Some(doing),
+                window: None,
+                active: true,
+            };
+            control.send(ToFans::Input(input)).unwrap();
+        };
+        // Waits for the fans; the clock runs five times as fast meanwhile.
+        let set_to = |wanted: Setting| {
+            for _ in 0..75 {
+                if rig.setting() == wanted {
+                    return true;
+                }
+                thread::sleep(Duration::from_millis(200));
+                CLOCK.fetch_add(1, Ordering::SeqCst);
+            }
+            false
+        };
+        client(Doing::Folding);
+        assert!(set_to(Setting::Max), "the fans go up");
+        // Two hours back, as after another system had set the clock.
+        CLOCK.fetch_sub(7200, Ordering::SeqCst);
+        client(Doing::Paused);
+        assert!(set_to(Setting::Auto), "the fans go back");
+        drop(control);
+        thread.join().unwrap();
     }
 
     /// A schedule window from `T` for `minutes`, with the fans at `goal`.
