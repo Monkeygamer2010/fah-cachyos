@@ -59,7 +59,7 @@ const MEMORY_SAVE_INTERVAL: Duration = Duration::from_secs(60);
 
 /// How long to wait, when the tray quits, for the fan thread to put the
 /// fans back.
-const FAN_QUIT_WAIT: Duration = Duration::from_secs(15);
+pub const FAN_QUIT_WAIT: Duration = Duration::from_secs(15);
 
 /// The tray's count of open files (descriptors) goes to the debug log this
 /// often, and whenever it grew by DESCRIPTOR_JUMP since the last such line.

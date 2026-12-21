@@ -45,7 +45,7 @@ use std::ffi::CStr;
 use std::os::unix::net::UnixListener;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::app::{App, Flow, GpuMonitor};
 use crate::config::Paths;
@@ -79,7 +79,7 @@ fn main() {
     }
 
     // Keep the lock alive (by holding `_lock`) until main returns.
-    let Some(_lock) = single_instance_lock() else {
+    let Some(_lock) = single_instance_lock("fah-tray") else {
         eprintln!("fah-tray is already running");
         return;
     };
@@ -165,15 +165,32 @@ fn rename_this_process(name: &CStr) {
 /// It claims a name in Linux's "abstract" socket namespace, which needs no
 /// file and is released automatically when the process exits. Returns
 /// `None` if another fah-tray holds the name.
-fn single_instance_lock() -> Option<UnixListener> {
+fn single_instance_lock(name: &str) -> Option<UnixListener> {
     // A tray that was just told to quit (`pkill -x fah-tray` and a new one
-    // started right after) can hold the name a moment longer. Try for up to
-    // 2 seconds before deciding that another tray is running.
-    for _ in 0..20 {
-        if let Some(listener) = runner::claim("fah-tray") {
-            return Some(listener);
+    // started right after) keeps the name while it puts the fans back. Wait
+    // longer than that takes before deciding that another tray is running.
+    let give_up = Instant::now() + app::FAN_QUIT_WAIT + Duration::from_secs(5);
+    loop {
+        let lock = runner::claim(name);
+        if lock.is_some() || Instant::now() >= give_up {
+            return lock;
         }
         thread::sleep(Duration::from_millis(100));
     }
-    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_new_tray_waits_for_one_that_is_putting_the_fans_back() {
+        let name = format!("fah-tray-lock-test-{}", std::process::id());
+        let quitting = runner::claim(&name).unwrap();
+        thread::spawn(move || {
+            thread::sleep(Duration::from_secs(3));
+            drop(quitting);
+        });
+        assert!(single_instance_lock(&name).is_some());
+    }
 }
