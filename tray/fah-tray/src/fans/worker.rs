@@ -1473,11 +1473,7 @@ impl Worker {
         } else if self.app.is_none() {
             Some(self.no_app_words())
         } else if self.memory.restore.is_some() || !self.memory.others.is_empty() {
-            Some(
-                "the tray holds the fans up now, or still has to put them back; measure once they \
-                 are back"
-                    .to_string(),
-            )
+            Some("the tray still has to put the fans back; measure once they are back".to_string())
         } else if self.app.as_ref().is_some_and(|app| app.takes_rpm()) {
             Some(
                 "your custom command takes a speed in RPM itself, so there is nothing to measure"

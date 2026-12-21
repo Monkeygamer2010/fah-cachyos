@@ -33,7 +33,7 @@
 //!   Quiet or Low-power profile, where its own window hides Max and manual
 //!   control), the fans are not turned up. A switch to Quiet while the tray
 //!   has them up counts as your change.
-//! - **A put-back that fails** is tried again RETRIES_SOON times, RETRY_SOON
+//! - **A put-back that fails** is tried RETRIES_SOON times in all, RETRY_SOON
 //!   seconds apart; then you are told, and it is tried every RETRY_LATER
 //!   seconds. It stays remembered until it works, also across a crash,
 //!   logout or reboot.
@@ -63,7 +63,7 @@ pub const SETTLE: i64 = 20;
 /// applies again after this long.
 pub const AFTER_WINDOW: i64 = 60;
 
-/// A put-back that failed: tried again this many times, this far apart,
+/// A put-back that fails: tried this many times in all, this far apart,
 /// then you are told and it is tried every RETRY_LATER seconds.
 pub const RETRIES_SOON: u32 = 3;
 pub const RETRY_SOON: i64 = 5;

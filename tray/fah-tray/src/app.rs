@@ -2320,7 +2320,8 @@ impl App {
         view
     }
 
-    /// The view without the config problem line.
+    /// The view without the lines about the fans and the settings file, and
+    /// without the Schedule menu.
     fn client_view(&self) -> View {
         let Some(summary) = self.summary() else {
             // The client package stopped it because the laptop is on battery.
@@ -2397,9 +2398,6 @@ impl App {
     }
 }
 
-/// Reads the schedule file, creating it (with no schedules) if it does not
-/// exist yet, so "Open schedule file" has something to open. On a mistake
-/// no schedule is used, and the mistake is returned for the menu.
 /// When a file was last changed, its size and its inode number. File times
 /// only move every few milliseconds, so a file saved twice in a row can
 /// keep its time; the size or the inode (a new one for each file an editor
@@ -2418,6 +2416,9 @@ fn remove_window_files(start: &Start) {
     let _ = fs::remove_file(&start.qml_file);
 }
 
+/// Reads the schedule file, creating it (with no schedules) if it does not
+/// exist yet, so "Open schedule file" has something to open. On a mistake
+/// no schedule is used, and the mistake is returned for the menu.
 fn load_schedules(path: Option<&Path>, causes: &[String]) -> (Schedules, Option<String>) {
     let Some(path) = path else {
         return (Schedules::default(), None);

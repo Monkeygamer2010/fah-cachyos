@@ -1,6 +1,6 @@
 //! DAMX (Div Acer Manager Max), github.com/PXDiv/Div-Acer-Manager-Max, with
-//! its Div-Linuwu-Sense driver. Checked against DAMX 1.0.2-h1 and its main
-//! branch (both: daemon version 0.5.2).
+//! its Div-Linuwu-Sense driver. Checked against DAMX 1.0.2-h1 (daemon
+//! version 0.5.2).
 //!
 //! DAMX's daemon runs as root and listens on /var/run/DAMX.sock, which it
 //! makes writable for everyone (chmod 0666), so no password is needed. Its

@@ -30,7 +30,7 @@ pub struct Config {
     pub ignore: Vec<String>,
     /// Show a notification when auto-pause pauses or resumes folding.
     pub notifications: bool,
-    /// Write what auto-pause sees and does to a log file (debuglog.rs).
+    /// Write what the tray sees and does to a log file (debuglog.rs).
     pub debug: bool,
     /// "Fans while folding": `None` for off (fans/mod.rs).
     #[serde(deserialize_with = "read_fans")]
