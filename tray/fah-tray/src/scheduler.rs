@@ -387,9 +387,13 @@ fn resolve(
         Some(act) => {
             outcome.steps.push(Step::Do(act));
             set_cause(memory, client, cause, situation.causes, outcome);
+            let result = match act {
+                Act::Finish if client.doing == Doing::Paused => "paused, so nothing to finish",
+                _ => act.result(),
+            };
             outcome
                 .steps
-                .push(Step::Report(format!("{missed}: {}", act.result())));
+                .push(Step::Report(format!("{missed}: {result}")));
         }
         None => {
             // Skip: leave folding as it is. A missed one-time schedule is
@@ -739,7 +743,7 @@ mod tests {
             asleep(IfMissed::Finish, Doing::Paused, at_seven),
             [
                 Step::Do(Act::Finish),
-                report("Missed the 6:00 AM start: finishing the current work unit")
+                report("Missed the 6:00 AM start: paused, so nothing to finish")
             ]
         );
         assert_eq!(
