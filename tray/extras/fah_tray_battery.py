@@ -1,4 +1,4 @@
-#!/usr/bin/python3
+#!/usr/bin/python3 -I
 """Stop the Folding@home client on battery when its own setting says not to
 fold on battery, and start it again when the charger is plugged back in.
 
@@ -11,6 +11,10 @@ and run as root:
   starting  by fah-client.service just before the client starts, to notice
             that someone started it by hand
   status    by you, to see what it sees (no root needed)
+
+The -I in the first line matters: fah-client.service starts this script as
+root, but with the home folder of the fah-client user, and without -I Python
+would load (and run as root) whatever that user put there.
 
 The decisions are plain functions (on_battery, folding_allowed_on_battery,
 decide) so test_fah_tray_battery.py can check them without a laptop. It works
@@ -46,8 +50,8 @@ CLIENT_WAIT_SECONDS = 60
 
 def on_battery(power_supply_dir=POWER_SUPPLY_DIR):
     """True if the computer runs on battery, worked out exactly the way
-    fah-client does it (cbang's LinPowerManagement), so the two never
-    disagree: there must be a power supply of type "Battery", and the
+    fah-client does it (cbang's LinPowerManagement), so the two agree:
+    there must be a power supply of type "Battery", and the
     first power supply of type "Mains" must say online = 0. With no Mains
     supply (a desktop, or a laptop that only reports USB-C chargers) the
     client never thinks it is on battery, and neither do we."""
