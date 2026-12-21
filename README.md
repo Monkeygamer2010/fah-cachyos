@@ -124,10 +124,12 @@ passkeys first (see [`docs/images/README.md`](docs/images/README.md)).
 
 ## Quick start
 
-On Arch Linux or CachyOS with KDE Plasma, `base-devel` and `git` installed
-(these commands work in fish and bash):
+On an up-to-date Arch Linux or CachyOS with KDE Plasma (these commands work
+in fish and bash; leave out `opencl-nvidia ocl-icd` if you have no NVIDIA
+GPU):
 
 ```bash
+sudo pacman -S --needed base-devel git opencl-nvidia ocl-icd
 git clone https://github.com/Monkeygamer2010/fah-cachyos.git
 cd fah-cachyos/client
 makepkg -si

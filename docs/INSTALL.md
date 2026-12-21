@@ -20,6 +20,11 @@ Konsole).
 For the details behind each part, see [client/README.md](../client/README.md)
 and [tray/README.md](../tray/README.md).
 
+A few words you will meet: the **client** is the program that folds, in the
+background. A **work unit** is one piece of work it fetches, computes and
+sends back, usually within hours. **Web Control** is Folding@home's web page
+for its settings.
+
 **Two ways to install:**
 
 - **From this repository** (sections 2 to 4): you build the client
@@ -36,6 +41,14 @@ the network at boot.
 ## 1. What you need
 
 - **Arch Linux or CachyOS** on a 64-bit PC (x86_64).
+- **An up-to-date system.** Arch does not support installing new packages on
+  an old system, and pacman may not find them. Update first, and restart if
+  the kernel or the NVIDIA driver was updated:
+
+  ```bash
+  sudo pacman -Syu
+  ```
+
 - **The tools to build packages:**
 
   ```bash
@@ -97,15 +110,11 @@ What this does:
 
 - It downloads the source code of Folding@home's client and of cbang (the
   library it is built on) at exact commits, and checks them against
-  checksums. The version is 8.5.6.1: not an official release, but a
-  snapshot of Folding@home's development version, which already calls
-  itself 8.5.7 (Web Control shows 8.5.7). It has two fixes Folding@home
-  has not released yet: for a folding core that does not stop when the
-  client pauses it (which can leave a work unit in place after Dump), and
-  for Fold doing nothing while a GPU ticked in Web Control cannot be used.
-  See
-  [8.5.6.1: a snapshot of upstream master](../client/README.md#8561-a-snapshot-of-upstream-master)
-  for the details and how to go back to 8.5.6.
+  checksums. The version, 8.5.6.1, is a snapshot of Folding@home's next
+  version, so Web Control shows 8.5.7. It has two fixes that are not
+  released yet; see
+  [8.5.6.1: a snapshot of upstream master](../client/README.md#8561-a-snapshot-of-upstream-master),
+  which also says how to go back to 8.5.6.
 - `-s` installs what is needed to build (`scons`) and to run (for example
   `python-websocket-client` for the `fahctl` command).
 - It compiles the client (this takes a few minutes), runs a few checks, and
@@ -257,7 +266,7 @@ Click it (left or right) for the menu:
 - **Web Control** opens Web Control.
 - **Fold**, **Pause** and **Finish** (finish the current work, then stop).
 - **Schedule**: fold only at the times you choose (see below).
-- **Settings** (see below).
+- **Settings…** (see below).
 - **About** shows the versions.
 - **Quit and stop folding** stops the client (KDE asks for your password) and
   closes the tray. **Close tray only** closes just the tray.
@@ -265,8 +274,8 @@ Click it (left or right) for the menu:
 
 **Auto-pause:** when a game or any other program keeps the NVIDIA GPU busier
 than 8% for 5 seconds, folding pauses, and it resumes 30 seconds after the
-GPU is free again (these are the defaults; change them in Settings). It only undoes pauses it made itself; when you pause,
-folding stays paused.
+GPU is free again (these are the defaults; change them in **Settings…**). It
+only undoes pauses it made itself; when you pause, folding stays paused.
 
 **Schedules:** to fold only at certain times, open **Schedule** in the
 menu. The quickest way is one click on a ready-made schedule:
@@ -334,7 +343,8 @@ groups:
 - At the bottom: **Open settings file**, **Reset to defaults…** (asks
   first) and **Close**.
 
-Opening **Settings…** again brings the open window to the front. A typed
+Opening **Settings…** again brings the open window to the front (or, on
+Wayland, may only make its taskbar entry ask for attention). A typed
 value the tray does not accept is not used, and the window says why under
 the field. The settings file can also be edited by hand; the tray reads it
 again a second or two after you save it. Every setting is explained in the
@@ -378,7 +388,12 @@ see [The NVIDIA GPU never sleeps](#the-nvidia-gpu-never-sleeps).
 
 ## 8. Updating
 
-In the folder you cloned:
+Go to the folder you cloned (in your home folder, if you followed section 2)
+and fetch the changes:
+
+```bash
+cd ~/fah-cachyos
+```
 
 ```bash
 git pull
@@ -411,8 +426,10 @@ pkill -x fah-tray; setsid -f fah-tray >/dev/null 2>&1
 ```
 
 If makepkg says "A package has already been built, installing existing
-package", that package has not changed version, and installing it again is
-harmless. To build it again anyway, use `makepkg -sif`. See
+package", you have built this version before, and it installs that build
+again. After `git pull` that is fine: that package has not changed. To try
+out another branch or your own commits, use `makepkg -sif`, which always
+builds again: the version number may be the same. See
 [CHANGELOG.md](../CHANGELOG.md) for what changed.
 
 **Client 8.5.6.1** (a snapshot of Folding@home's next version, 8.5.7, see
@@ -421,10 +438,6 @@ such as https://v8-5.foldingathome.org/, or from the client's own port
 (`http://127.0.0.1:7396`). The tray and `fahctl` are not affected. Going back
 to 8.5.6 is safe; see
 [Going back to 8.5.6](../client/README.md#8561-a-snapshot-of-upstream-master).
-
-Update both packages: since tray 0.3.0 and client 8.5.6-5, the battery
-check lives in the tray package. With only one of them updated, both the old
-and the new battery check run for a while, which is harmless.
 
 Installed from the AUR? Your AUR helper updates both, e.g. `paru -Syu`.
 
@@ -734,7 +747,8 @@ tooltip says "Auto-pause could not restart folding", choose
 When the settings window cannot open, a notification ("Settings window did
 not open") says why, and the settings file opens in your text editor
 instead: change it there and save, and the tray reads it again within a
-second or two. If it says "qml6 is not installed": both windows need Qt's
+second or two. For the schedule editor the notification is called "Schedule
+not saved". If it says "qml6 is not installed": both windows need Qt's
 `qml6` and Plasma's QML style:
 
 ```bash
@@ -775,8 +789,8 @@ Control keeps showing "Paused" for a paused unit while the client dumps it.
 - **"…its folding core has not stopped yet"**: the client sends the dump
   only once the folding program has exited. It asks it to stop, and kills
   it a minute later. A program stuck in the GPU driver (this can happen
-  after the laptop wakes from sleep) may not even die then. Save the log
-  (see the next section), then restart the client:
+  after the laptop wakes from sleep) may not even die then.
+  [Save the log](#saving-the-clients-log), then restart the client:
 
   ```bash
   sudo systemctl restart fah-client
@@ -802,8 +816,8 @@ it is restarted.
 This package's client 8.5.6.1 (it reports 8.5.7) fixes this: it no longer
 waits for a GPU it cannot use, and folds on the CPU meanwhile. `fah-client
 --version` shows which one you have. The rest of this section is for 8.5.6,
-which the AUR's `foldingathome` still builds. On 8.5.6, save the log (next
-section), then:
+which the AUR's `foldingathome` still builds. On 8.5.6,
+[save the log](#saving-the-clients-log), then:
 
 ```bash
 sudo systemctl restart fah-client
@@ -825,11 +839,17 @@ tooltip names:
 Hover over the tray icon: a line starting with "Fans:" says why.
 
 - **"no fan app found"**: open **Settings… → Fans → Fan app**. Under it, the
-  window lists what was tried and why it cannot be used. For DAMX, check that its
-  daemon runs:
+  window lists what was tried and why it cannot be used. For DAMX, check that
+  its daemon runs (press `q` to leave):
 
   ```bash
   systemctl status damx-daemon
+  ```
+
+  If it does not, start it:
+
+  ```bash
+  sudo systemctl start damx-daemon
   ```
 
 - **"measure the fan speeds first"**: a speed in RPM needs the table from
@@ -847,7 +867,7 @@ Hover over the tray icon: a line starting with "Fans:" says why.
 To see the real fan speeds (what the tray measures):
 
 ```bash
-find -L /sys/class/hwmon -maxdepth 2 -name 'fan*_input' -exec grep -H . {} +
+find /sys/class/hwmon/*/ -maxdepth 1 -name 'fan*_input' -exec grep -H . {} +
 ```
 
 No output means this computer has no fan speed sensor that Linux can read;
@@ -858,8 +878,8 @@ the tray then offers levels in percent instead of RPM.
 DAMX 1.0.2-h1 sometimes fails to set the fans back to automatic on newer
 kernels (CachyOS's 7.2 among them) with the error "Invalid argument". This
 is a bug in DAMX's daemon, fixed on DAMX's main branch on 16 November 2026
-(pull request 261) but not yet in a release. The tray tries again three
-times, five seconds apart, then shows "Fans not put back" and keeps trying
+(pull request 261) but not yet in a release. The tray tries three times,
+five seconds apart, then shows "Fans not put back" and keeps trying
 every two minutes. Meanwhile:
 
 - In DAMX, choose the **Quiet** profile, then your usual one again: in
@@ -918,7 +938,8 @@ grep -ri passkey ~/fah-logs
 ```
 
 The logs also hold your Folding@home user name and team, and the
-computer's name.
+computer's name. With the client from this repository they also hold the
+folder you built it in, and so your login name: look for "-ffile-prefix-map".
 
 **On Windows** the log is `%APPDATA%\FAHClient\log.txt`, older ones are in
 `%APPDATA%\FAHClient\logs` (or in the data folder you chose when
@@ -1123,12 +1144,13 @@ fan speeds) finds out which speed each level gives on this laptop:
 - After a warning, the fans spin up and down, loudly, for two or three
   minutes. Folding goes on meanwhile.
 - **Stop measuring** in the settings window, or **Stop measuring fans** in
-  the tray menu, stops it. Either way the fans go back to how they were. If a fan's speed sensor stops answering, measuring
-  stops too, rather than saving a wrong speed.
+  the tray menu, stops it. Either way the fans go back to how they were. If
+  a fan's speed sensor stops answering, measuring stops too, rather than
+  saving a wrong speed.
 
-Afterwards the settings window shows each fan's top speed ("CPU fan up to 5,400 RPM
-(Max mode 6,100)"), and **Fans while folding** offers speeds up to it. The
-tray then turns a speed into levels, checks the real speed, and adjusts at
+Afterwards the settings window shows each fan's top speed ("CPU fan up to
+5,400 RPM (Max mode 6,100)"), and **Fans while folding** offers speeds up to
+it. The tray then turns a speed into levels, checks the real speed, and adjusts at
 most three times. Measure again after changing the fan app or cleaning the
 fans.
 
