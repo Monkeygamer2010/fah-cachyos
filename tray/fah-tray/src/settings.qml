@@ -290,6 +290,9 @@ ApplicationWindow {
                 textRole: "text"
                 valueRole: "value"
                 enabled: !choiceRow.lockedOut
+                // The wheel scrolls the window, also over a list. (KDE's
+                // style would change the setting.)
+                wheelEnabled: false
                 onActivated: index => {
                     if (currentValue === choiceRow.customMark) {
                         choiceRow.startEditing()

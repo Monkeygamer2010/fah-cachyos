@@ -23,7 +23,7 @@ use crate::localtime::{Clock, DAY, Date};
 use crate::schedule::{self, EndAction, Schedule, Schedules, TimeOfDay, Window};
 
 /// The form, built into the program and written to a file when needed.
-const EDITOR_QML: &str = include_str!("editor.qml");
+pub const EDITOR_QML: &str = include_str!("editor.qml");
 
 /// The line of the form's output that holds the saved schedule.
 const RESULT_MARK: &str = "FAH-TRAY-RESULT ";

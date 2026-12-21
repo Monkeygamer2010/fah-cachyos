@@ -1183,6 +1183,21 @@ mod tests {
         assert!(!format!("{message:?}").contains("cc_secret"));
     }
 
+    #[test]
+    fn the_mouse_wheel_scrolls_and_changes_nothing() {
+        // KDE's style lets the wheel change a list or a number under the
+        // mouse; each of them here must say no.
+        for (name, qml) in [
+            ("settings.qml", WINDOW_QML),
+            ("editor.qml", crate::editor::EDITOR_QML),
+        ] {
+            let count = |text: &str| qml.matches(text).count();
+            let controls = count("ComboBox {") + count("SpinBox {");
+            assert!(controls > 0, "{name}");
+            assert_eq!(count("wheelEnabled: false"), controls, "{name}");
+        }
+    }
+
     // --- The window itself, offscreen ---------------------------------------
 
     /// Runs the window's own test (the end of settings.qml) with qml6,
