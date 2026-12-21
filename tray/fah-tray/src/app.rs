@@ -267,7 +267,7 @@ pub struct App {
     /// is used, and nothing is saved over the file until it is fixed.
     schedule_problem: Option<String>,
     /// When the schedule file was last changed, to notice edits by hand.
-    schedule_modified: Option<SystemTime>,
+    schedule_modified: Option<FileStamp>,
     /// What the schedules remember, and the same as last saved (and when).
     memory: Memory,
     saved_memory: Memory,
@@ -354,7 +354,7 @@ impl App {
         ));
         let causes = causes::known(paths.cause_cache.as_deref());
         let (schedules, schedule_problem) = load_schedules(paths.schedule_file.as_deref(), &causes);
-        let schedule_modified = paths.schedule_file.as_deref().and_then(schedule::modified);
+        let schedule_modified = paths.schedule_file.as_deref().and_then(file_stamp);
         let config_modified = paths.config_file.as_deref().and_then(file_stamp);
         let app = App {
             config,
@@ -1944,7 +1944,7 @@ impl App {
         let Some(path) = self.paths.schedule_file.clone() else {
             return;
         };
-        let modified = schedule::modified(&path);
+        let modified = file_stamp(&path);
         if modified == self.schedule_modified {
             return;
         }
@@ -2177,7 +2177,7 @@ impl App {
         match schedule::save(&self.schedules, &path) {
             Ok(()) => {
                 // Our own change, not one by hand.
-                self.schedule_modified = schedule::modified(&path);
+                self.schedule_modified = file_stamp(&path);
                 self.log.write("schedules saved");
             }
             Err(error) => {
@@ -5173,6 +5173,12 @@ mod tests {
         assert_eq!(app.view().schedules.list.len(), 1);
         // It wants folding now: that takes effect at once.
         assert_eq!(states(&commands), vec![to_all(FoldState::Fold)]);
+        // Saved again so soon after that the file still has the same time.
+        let time = fs::metadata(&file).unwrap().modified().unwrap();
+        schedule::save(&Schedules::default(), &file).unwrap();
+        fs::File::open(&file).unwrap().set_modified(time).unwrap();
+        tick_at(&mut app, monday(10, 2));
+        assert_eq!(app.view().schedules.list.len(), 0);
     }
 
     /// The schedule lock, held by someone else (the background runner).

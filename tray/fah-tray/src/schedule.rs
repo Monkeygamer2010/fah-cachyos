@@ -15,7 +15,6 @@ use serde::{Deserialize, Deserializer};
 use std::fs;
 use std::io;
 use std::path::Path;
-use std::time::SystemTime;
 
 use crate::fans::ScheduleFans;
 use crate::localtime::{Clock, Date, Weekday};
@@ -500,12 +499,6 @@ pub fn save(schedules: &Schedules, path: &Path) -> io::Result<()> {
     fs::rename(&temporary, path)
 }
 
-/// When the file at `path` was last changed, to notice edits made by hand
-/// (or by the background runner). `None` if it does not exist.
-pub fn modified(path: &Path) -> Option<SystemTime> {
-    fs::metadata(path).and_then(|data| data.modified()).ok()
-}
-
 #[cfg(test)]
 pub mod tests {
     use super::*;
@@ -711,7 +704,6 @@ pub mod tests {
         let path = dir.join("fah-tray/schedule.toml");
         save(&schedules, &path).unwrap();
         assert_eq!(load(&path, &causes()), Ok(schedules));
-        assert!(modified(&path).is_some());
         assert!(!path.with_extension("toml.tmp").exists());
         fs::remove_dir_all(&dir).unwrap();
     }
