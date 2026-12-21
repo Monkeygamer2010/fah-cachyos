@@ -531,7 +531,9 @@ impl Worker {
             return;
         }
         let (app, found) = (self.open)(self.settings.app, &self.places.setup);
-        if found != self.found {
+        // (The logged-out runner starts anew every minute: only a problem is
+        // worth a line in the journal each time.)
+        if found != self.found && (self.runs == Runs::Tray || app.is_none()) {
             log.extend(found.lines.iter().map(|line| format!("fan app: {line}")));
         }
         self.found = found;
@@ -3067,14 +3069,13 @@ mod tests {
         // A 5-minute window with Max: up at the first run, and it stays up
         // (set once, never "settling" again).
         assert_eq!(run(&mut rig, 0, window(Goal::Max, 5)), Setting::Max);
+        logs.borrow_mut().clear();
         for minute in 1..5 {
             assert_eq!(run(&mut rig, minute, window(Goal::Max, 5)), Setting::Max);
         }
         assert_eq!(rig.sets(), vec![Setting::Max]);
-        assert!(
-            !logs.borrow().iter().any(|line| line.contains("asleep")),
-            "{logs:?}"
-        );
+        // Nothing happened, not even a wake: nothing for the journal.
+        assert_eq!(logs.borrow().as_slice(), [""; 0]);
         // The window ends (Finish keeps folding): back at the next run.
         assert_eq!(run(&mut rig, 5, None), Setting::Levels(vec![30, 30]));
         // A real gap (the laptop slept for an hour) still counts as a wake.
