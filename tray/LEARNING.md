@@ -22,6 +22,9 @@ cargo test       # compile and run the tests
 cargo run        # compile and start the tray
 ```
 
+(`cargo run` says "fah-tray is already running" while the installed tray runs:
+choose **Close tray only** in its menu first.)
+
 Cargo is Rust's build tool and package manager: [Hello,
 Cargo!](https://doc.rust-lang.org/book/ch01-03-hello-cargo.html).
 `Cargo.toml` lists the libraries ("crates") the program uses. Each has a
@@ -48,10 +51,11 @@ once a minute, as a separate run of the same program
 (`fah-tray --run-schedule`). The fans have a thread of their own
 (`fans/worker.rs`, section 23), so a slow fan app never holds up the menu.
 
-Several parts run at the same time on their own **threads**. They never
-share data; they send messages through **channels** to one main loop. That
-loop owns all the state and is the only place that changes it. Keep this
-picture in mind; every file is one box in it.
+Several parts run at the same time on their own **threads**. They do not
+change each other's data; they send messages through **channels** to one main
+loop. That loop owns nearly all the state and is the only place that changes
+it (the fan thread keeps its own). Keep this picture in mind; every file is
+one box in it.
 
 ## 1. `src/main.rs`: wiring it together
 
@@ -191,19 +195,20 @@ and send commands. `socket.read()` would normally wait until a message
 arrives, so `connect()` sets a 200 ms read timeout. Each pass through the
 loop sends every queued command (`commands.try_recv()` never waits), then
 waits at most 200 ms for a message. A timeout arrives as an `Err` with kind
-`WouldBlock` or `TimedOut`, which the `match` treats as "nothing yet". This
+`WouldBlock` or `TimedOut` (or `Interrupted`, when the laptop wakes from
+sleep), which the `match` treats as "nothing yet". This
 is how to do two things on one thread without `async`.
 
-**Match guards.** `Err(tungstenite::Error::Io(error)) if error.kind() == ...
-=>` matches only when the `if` also holds.
+**Match guards.** `Err(tungstenite::Error::Io(error)) if matches!(...) =>`
+matches only when the `if` also holds.
 [Match guards](https://doc.rust-lang.org/book/ch19-03-pattern-syntax.html#adding-conditionals-with-match-guards)
 
-**References.** `talk(socket, &events, &commands, &mut last_state_command)`
+**References.** `talk(socket, &events, &commands, &mut last_sent)`
 passes *references*: `&x` lets the function read `x`, and `&mut x` lets it
 change `x`, without taking ownership. The caller keeps the values. Here
-`run()` owns `last_state_command` (when the last command was sent) and lends
-it to each connection in turn, so the 1.1 s gap between commands holds even
-across reconnections. Rust allows either many `&` references or one `&mut`
+`run()` owns `last_sent` (when the last command of each kind was sent) and
+lends it to each connection in turn, so the 1.1 s gap between commands of one
+kind holds even across reconnections. Rust allows either many `&` references or one `&mut`
 at a time, so two parts of the code can never change the same thing at
 once.
 [References and
@@ -223,7 +228,8 @@ needed again by the caller, so moving it avoids copying it.
 "ppd"]` into the JSON, moving a mutable reference one level deeper per step
 (`parent = child`). `child_mut<'a>` has a **lifetime** `'a`: it promises that
 the reference it returns points into `parent`, so it stays valid as long as
-`parent` does. You rarely need to write lifetimes; this is the one place.
+`parent` does. You rarely need to write lifetimes; in most functions Rust
+works them out.
 [Lifetimes](https://doc.rust-lang.org/book/ch10-03-lifetime-syntax.html)
 
 **Matching on two values at once.** `match (parent, key) { (Value::Object(map),
@@ -270,17 +276,17 @@ tested without a GPU. Keeping "talk to the outside world" separate from
 that never runs in the tray. `gpu_processes()` starts the tray's own program
 again (`/proc/self/exe`, which still works after an update replaced the file
 on disk) with the hidden argument `--read-gpu`. main.rs sees that argument
-first and calls `helper_main()`, which reads the GPU once, prints the answer
-as one line of JSON and exits. Why the detour: a library can forget to give
+first, names the process `fah-tray-gpu` (Linux would show it as "exe") and
+calls `helper_main()`, which reads the GPU once, prints the answer as one
+line of JSON and exits. Why the detour: a library can forget to give
 something back (NVIDIA's left open files behind with driver 620.85.02),
 and in a program that runs for days that adds up until nothing can be
 opened. A process that exits gives *everything* back. The helper runs
 through the fan code's `RealCommands` (section 23) with a 10-second limit, so
 a helper that hangs is stopped, and any trouble (it would not start, crashed,
 took too long, printed no answer) becomes an `Err` with a short reason, like
-any other failed reading. The answer is the enum `Answer`, `Ok(list)` or
-`Error(text)`; with `#[serde(rename_all = "lowercase")]` serde writes it as
-`{"ok":[...]}` or `{"error":"..."}`, and reads it back the same way.
+any other failed reading. The answer is a plain `Result`: serde writes it as
+`{"Ok":[...]}` or `{"Err":"..."}`, and reads it back the same way.
 
 **HashMap.** `busy: HashMap<u32, u32>` maps a process id to its busiest
 reading. `busy.entry(pid).or_insert(0)` gets the entry, creating it with 0 if
@@ -349,7 +355,7 @@ that memory. `culprits(&self)` only reads, so it takes `&self`.
 of reading the clock itself. Tests can pretend 300 seconds have passed by
 passing `start + Duration::from_secs(300)`, with no waiting.
 
-**`retain` and `entry`.** `self.above_since.retain(|name, _| above.contains(name))`
+**`retain` and `entry`.** `self.above_since.retain(|name, _| names.contains(name))`
 keeps only the entries for which the closure returns `true`.
 
 **`*self.free_since.get_or_insert(now)`** sets `free_since` to `now` only if
@@ -538,16 +544,16 @@ self.now.duration_since(*at) < NOTE_TIME { ... }` matches *and* checks a
 condition in one `if`; both must hold. (These "let chains" need Rust's 2024
 edition, which this project uses.)
 
-**Tests that record what happened.** `notify` and `open_window` are plain
-function pointers, which cannot remember anything themselves. The tests' versions
-push into a `thread_local!` list instead: a variable that each test thread
-has its own copy of, so tests running at the same time do not see each
-other's notifications.
-
 **Function pointers.** The field `notify: fn(&str, &str, &str)` holds a
 *function*. Normally it is `desktop::notify`; the tests store a function that
 does nothing, so running the tests does not pop up notifications.
 [Function pointers](https://doc.rust-lang.org/book/ch20-04-advanced-functions-and-closures.html#function-pointers)
+
+**Tests that record what happened.** A function pointer such as `notify` or
+`open_window` cannot remember anything itself. Where a test wants to know
+what was shown, its version pushes into a `thread_local!` list instead: a
+variable that each test thread has its own copy of, so tests running at the
+same time do not see each other's notifications.
 
 The same goes for every other field that reaches outside the program:
 systemd (`read_boot`, `change_boot`, `read_logged_out`,
@@ -571,9 +577,8 @@ event was:
   it with what it holds (`==` works because the structs derive
   `PartialEq`); only a difference is written or deleted;
 - `switch_gpu_readings` asks `should_read_gpu` (never while auto-pause is
-  off) and tells the GPU monitor when the answer changes. It uses a match
-  guard (`Some(auto_pause) if !wanted => ...`) to forget old readings only
-  when switching off;
+  off) and tells the GPU monitor when the answer changes. It also forgets
+  the old readings then: after a gap they are out of date;
 - `check_boot_start_now_and_then` (below);
 - `check_schedules` (below).
 
@@ -987,8 +992,9 @@ Files](https://doc.rust-lang.org/book/ch07-05-separating-modules-into-different-
 **One trait, five apps.** The tray never writes to the fans itself (that
 needs root); it asks a fan-control app that already runs as a system
 service. `FanApp` in `mod.rs` is the **trait** every app implements:
-`read` (what the app is set to now), `set`, and two methods with a
-default body (`same`, `takes_rpm`) that only some apps override. The
+`read` (what the app is set to now), `set`, `fan_count`, and several methods
+with a default body (`same`, `takes_rpm` and others) that only some apps
+override. The
 rest of the code holds a `Box<dyn FanApp>` and never knows which app it
 is talking to. `open` returns the app chosen in Settings, or with
 Auto-detect the first one that answers. [Using Trait Objects That Allow
@@ -1006,12 +1012,12 @@ trait with one method, `run`. `RealCommands` starts the program with
 `std::process::Command`, in a process group of its own
 (`CommandExt::process_group`), so that everything it starts that stays
 in that group can be stopped together (a program can leave it with
-`setsid`; the runner then gives up on it instead). Its pipes are made non-blocking, and one loop writes
-its input, reads its output and checks whether it ended (`try_wait`),
-waiting in between with `libc::poll`: no extra threads, so nothing is
-left behind waiting when a program is given up on after 15 seconds.
-asusctl,
-CoolerControl (through `curl`) and custom commands all go through it, so
+`setsid`; the runner then gives up on it instead). Its pipes are made
+non-blocking, and one loop writes its input, reads its output and checks
+whether it ended (`try_wait`), waiting in between with `libc::poll`: no
+extra threads, so nothing is left behind waiting when a program is given up
+on after 15 seconds. asusctl, CoolerControl (through `curl`), custom
+commands and the GPU helper (section 5) all go through it, so
 the tests swap in `FakeCommands`, which answers from a list and records
 what was asked. The trait says `Send + Sync`, and `Setup` holds it in an
 `Arc`: several apps share one runner, and the fan thread owns them.
@@ -1030,12 +1036,12 @@ later" without waiting, and most of the fan tests are of this kind.
 **Doing it on a thread.** `worker.rs` carries out what `plan.rs`
 decides. `run` is the fan thread's loop: it waits for messages
 (`ToFans`) with `recv_timeout`, and checks every two seconds. The main
-loop in `app.rs` sends it what the client is doing; the fan thread
+loop in `app.rs` tells it when the client does something else; the fan thread
 sends `Event::Fans` back for the menu and the tooltip, through the same
 Event channel as everything else. So a fan app that is slow to answer
-never freezes the menu. `ToFans::Quit` carries a `Sender<()>`: the main
-loop waits on it (at most 15 seconds) so the fans are put back before
-the tray exits. [Using Message Passing to Transfer Data Between
+never freezes the menu. `ToFans::Quit` carries a `Sender<Vec<String>>`: the
+main loop waits on it (at most 15 seconds) for the last lines of the debug
+log, so the fans are put back before the tray exits. [Using Message Passing to Transfer Data Between
 Threads](https://doc.rust-lang.org/book/ch16-02-message-passing.html)
 
 **RPM.** `rpm.rs` finds the fans' speed sensors in `/sys/class/hwmon`
@@ -1052,7 +1058,7 @@ SIGTERM. `quit_signals.rs` installs a signal handler for SIGTERM, SIGINT
 and SIGHUP with `libc::sigaction`. A handler can interrupt any code at
 any moment, so it may do almost nothing: this one only writes one byte
 to a pipe (`libc::pipe2`), and a thread that reads the other end sends
-`CloseTray` like the menu's Quit. Why not block the signals and wait for
+`CloseTray`, like **Close tray only** in the menu. Why not block the signals and wait for
 them with `sigwait`? Every program the tray starts would inherit the
 blocked signals (Rust's `Command` keeps the mask), and ignore SIGTERM at
 logout; handlers, unlike the mask, are reset when a program starts.
@@ -1079,7 +1085,8 @@ cargo test                       # all unit tests
 cargo test autopause             # only tests with "autopause" in their name
 cargo test timetable             # only the timetable's tests
 cargo test fans                  # only the fan tests
-cargo test -- --ignored          # the live test (needs a running client)
+cargo test live_client -- --ignored   # needs a running client, and really
+                                      # sends it Fold and Pause
 ```
 
 The battery check's tests, from the `extras` folder:
