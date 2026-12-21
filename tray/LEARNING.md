@@ -22,8 +22,8 @@ cargo test       # compile and run the tests
 cargo run        # compile and start the tray
 ```
 
-(`cargo run` says "fah-tray is already running" while the installed tray runs:
-choose **Close tray only** in its menu first.)
+(While the installed tray runs, `cargo run` waits 20 seconds, says "fah-tray
+is already running" and ends: choose **Close tray only** in its menu first.)
 
 Cargo is Rust's build tool and package manager: [Hello,
 Cargo!](https://doc.rust-lang.org/book/ch01-03-hello-cargo.html).

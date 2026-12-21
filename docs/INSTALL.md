@@ -739,8 +739,8 @@ tooltip says "Auto-pause could not restart folding", choose
 
 - The tray is made for KDE Plasma.
 - Start it from the application launcher, or run `fah-tray` in a terminal to
-  see its messages. "fah-tray is already running" means one is running
-  already.
+  see its messages. "fah-tray is already running", after 20 seconds, means
+  one is running already.
 
 ### The settings window or the schedule editor does not open ("qml6 is not installed")
 
