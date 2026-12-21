@@ -2988,6 +2988,32 @@ mod tests {
         thread.join().unwrap();
     }
 
+    #[test]
+    fn a_put_back_that_waits_does_not_ask_the_app_at_every_check() {
+        let reads = |rig: &mut Rig| {
+            let before = rig.state.lock().unwrap().reads;
+            rig.run_for(600);
+            rig.state.lock().unwrap().reads - before
+        };
+        // Quiet chosen and folding stopped, both since the last look: the
+        // put-back waits until Quiet ends.
+        let mut rig = Rig::new(Some(Goal::Max));
+        rig.run_for(30);
+        rig.doing(Doing::Folding);
+        rig.run_for(60);
+        rig.doing(Doing::Paused);
+        rig.run_for(56);
+        rig.state.lock().unwrap().hold_off = Some(QUIET.to_string());
+        rig.run_for(10);
+        assert!(rig.worker.memory.restore.is_some(), "waits");
+        let count = reads(&mut rig);
+        assert!(count <= 21, "asked {count} times in 10 minutes");
+        // Folding again meanwhile.
+        rig.doing(Doing::Folding);
+        let count = reads(&mut rig);
+        assert!(count <= 21, "asked {count} times in 10 minutes");
+    }
+
     /// A schedule window from `T` for `minutes`, with the fans at `goal`.
     fn window(goal: Goal, minutes: i64) -> Option<WindowNow> {
         Some(WindowNow {

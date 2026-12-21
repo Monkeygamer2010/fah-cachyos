@@ -382,7 +382,7 @@ pub fn needs_reading(
             restore_due
                 || reconcile
                 || (want.is_some() && !memory.hands_off && !settling && memory.restore.is_none())
-                || (want.is_some() && memory.restore.is_some())
+                || (due && want.is_some() && memory.restore.is_some())
         }
     }
 }
@@ -558,9 +558,11 @@ pub fn decide(
                     .push("you changed the fans meanwhile: not putting them back".to_string());
                 memory.restore = None;
             } else if held_off.is_none() {
-                // (Not while the app holds them quiet: nothing is written
-                // then; it waits.)
                 outcome.actions.push(Action::Restore);
+            } else if let Some(restore) = memory.restore.as_mut() {
+                // Not while the app holds them quiet: nothing is written
+                // then. It waits, and is looked at again later.
+                restore.next_try = now + READ_EVERY;
             }
         }
     }
