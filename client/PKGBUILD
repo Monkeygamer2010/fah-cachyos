@@ -18,7 +18,7 @@
 
 pkgname=fah-cachyos-client
 pkgver=8.5.6.1
-pkgrel=1
+pkgrel=2
 # What the snapshot reports as its version, checked in check()
 _upstream_version=8.5.7
 pkgdesc='Folding@home v8 client (fah-client), built from official source'
@@ -80,7 +80,7 @@ source=(
 # commit, so these two values are reproducible from any clone.
 sha256sums=('859b585bc940abd51e7c231870f817eaab8cd70bdab1dd4f7ad2e7d140e4e091'
             'c9d8e2a4370ba5d18481794f5040269a0c159f8eb373e56e856d143c00b2d5b0'
-            '4a9017a33a1bde500a0b9544dcda2965b7e3165253c1958f7092bce199edab59'
+            '6de8dc86f33a40228c60dcc8d0ccdd68284e3f997d2cf06dfecc684e8519d11b'
             'c6fd64bde478f5dc3e61a79ae2490e3069518ba07c4d5bf070adad6c2f2f9d0b')
 
 prepare() {
@@ -102,7 +102,8 @@ build() {
   # -fstack-protector-strong, -D_FORTIFY_SOURCE=2, -z relro -z now,
   # --as-needed, stripped), as in upstream's official builds. makepkg.conf
   # CFLAGS and LDFLAGS are not used. The only flag added here keeps $srcdir
-  # out of the file names that cbang's headers embed via __FILE__.
+  # out of the file names that cbang's headers embed via __FILE__. (The flag
+  # itself is still in the program: the client logs it at every start.)
   export CBANG_HOME="$srcdir/cbang"
 
   # Arch's "openssl" is OpenSSL 4, whose X509 getters return const pointers
@@ -131,7 +132,7 @@ check() {
   fi
 
   # Fails if python-websocket-client is missing
-  python3 fah-client-bastet/scripts/fahctl --help > /dev/null
+  /usr/bin/python3 fah-client-bastet/scripts/fahctl --help > /dev/null
 
   # cbang links optional libraries it happens to find on the build machine.
   # Fail if fah-client needs a shared library that depends=() does not cover.
