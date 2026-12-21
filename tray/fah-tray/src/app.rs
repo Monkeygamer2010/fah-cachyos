@@ -973,10 +973,11 @@ impl App {
         } else {
             "GPU readings off"
         });
-        match self.auto_pause.as_mut() {
-            // Readings stop: what was seen so far will be out of date.
-            Some(auto_pause) if !wanted => auto_pause.forget_readings(),
-            _ => {}
+        // What was seen before the gap is out of date.
+        self.last_reading.clear();
+        self.gpu_problem = None;
+        if let Some(auto_pause) = self.auto_pause.as_mut() {
+            auto_pause.forget_readings();
         }
     }
 
@@ -1004,6 +1005,14 @@ impl App {
                     self.log.write(&format!("cannot read the GPU: {problem}"));
                 }
                 self.gpu_problem = Some(problem);
+                // Not "the GPU is free": without a pause to end, that would
+                // end your choice to fold while a game runs. (A pause does
+                // end after its delay, or it would last until NVML works.)
+                if let Some(auto_pause) = self.auto_pause.as_mut()
+                    && !auto_pause.holding_pause()
+                {
+                    return auto_pause.forget_readings();
+                }
                 Vec::new()
             }
         };
@@ -2986,6 +2995,55 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_reading_is_not_a_free_gpu() {
+        // You choose to fold while a game runs: no new pause until the GPU
+        // was free once.
+        let dir = TempDir::new("failed-reading");
+        let (mut app, commands, _control) = app_with_files(Config::default(), &dir);
+        let start = Instant::now();
+        let game = || gpu(&[("hl2_linux", 60)]);
+        for second in [0, 2, 4, 6] {
+            app.handle_at(game(), start + secs(second));
+        }
+        pause_takes_effect(&mut app);
+        app.handle_at(Event::Menu(MenuAction::Fold), start + secs(8));
+        client_reports_paused(&mut app, false);
+        sent(&commands);
+
+        app.handle_at(Event::Gpu(Err("it hung".to_string())), start + secs(10));
+        for second in [12, 14, 16, 18, 20] {
+            app.handle_at(game(), start + secs(second));
+        }
+        assert_eq!(sent(&commands), vec![], "your choice still counts");
+        // Free once: from then on a game pauses again.
+        app.handle_at(gpu(&[]), start + secs(22));
+        for second in [24, 26, 28, 30] {
+            app.handle_at(game(), start + secs(second));
+        }
+        assert_eq!(sent(&commands), vec![command(FoldState::Pause, "")]);
+    }
+
+    #[test]
+    fn readings_from_before_a_gap_are_forgotten() {
+        let dir = TempDir::new("reading-gap");
+        let (mut app, commands, _control) = app_with_files(Config::default(), &dir);
+        let start = Instant::now();
+        app.handle_at(gpu(&[("firefox", 5)]), start);
+        app.handle_at(Event::Gpu(Err("it hung".to_string())), start + secs(2));
+        // The work unit ends: readings stop, and nothing old is shown.
+        change(&mut app, json!(["units", 0, "gpus", []]));
+        assert_eq!(app.settings_view().using_gpu, vec![]);
+        assert_eq!(auto_pause_line(&app), "");
+        // The reading that was under way comes in late: a browser is busy.
+        app.handle_at(gpu(&[("firefox", 20)]), start + secs(4));
+        // The next one starts an hour later. The browser being busy just
+        // then is one reading, not an hour: no pause.
+        move_unit_to_nvidia(&mut app);
+        app.handle_at(gpu(&[("firefox", 20)]), start + secs(3600));
+        assert_eq!(sent(&commands), vec![]);
+    }
+
+    #[test]
     fn quitting() {
         let (mut app, _commands) = app_after(1);
         assert_eq!(app.handle(Event::Menu(MenuAction::CloseTray)), Flow::Quit);
@@ -3550,8 +3608,8 @@ mod tests {
             "pause file written",
             "the client shows our pause",
             "GPU above 10%: steamwebhelper 20%",
-            // The readings of the last 10 s: app_in's free one, then 0, 2, 4, 6 s.
-            "not counted: steamwebhelper 20% (above the threshold in only 1 of the last 5 readings)",
+            // The readings of the last 10 s: at 0, 2, 4 and 6 s.
+            "not counted: steamwebhelper 20% (above the threshold in only 1 of the last 4 readings)",
             "the GPU is free: folding again in 6 s unless it gets busy",
             "the GPU was free for 6 s: resuming",
             "sent Fold to the default group (try 1 of 3)",
