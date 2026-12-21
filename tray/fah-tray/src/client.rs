@@ -241,8 +241,8 @@ enum Ended {
 }
 
 /// Handles one open connection until it ends, and says why it ended.
-fn talk(
-    mut socket: WebSocket<TcpStream>,
+fn talk<S: std::io::Read + std::io::Write>(
+    mut socket: WebSocket<S>,
     events: &Sender<Event>,
     commands: &Receiver<Command>,
     last_sent: &mut HashMap<&'static str, Instant>,
@@ -281,9 +281,13 @@ fn talk(
             Ok(Message::Close(_)) => return Ended::ClientWentAway,
             // WebSocket-level pings (tungstenite answers them for us) etc.
             Ok(_) => last_heard = Instant::now(),
-            // No message within READ_TIMEOUT: normal, unless it goes on too long.
+            // No message within READ_TIMEOUT (or waking from sleep ended
+            // the wait: Interrupted): normal, unless it goes on too long.
             Err(tungstenite::Error::Io(error))
-                if error.kind() == ErrorKind::WouldBlock || error.kind() == ErrorKind::TimedOut =>
+                if matches!(
+                    error.kind(),
+                    ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+                ) =>
             {
                 if last_heard.elapsed() > SILENCE_LIMIT {
                     return Ended::Error("no message from the client for 40 seconds".to_string());
@@ -394,6 +398,47 @@ mod tests {
         assert!(result.is_err());
         assert!(start.elapsed() < STALL_LIMIT + Duration::from_secs(2));
         drop(listener);
+    }
+
+    /// A pretend connection: each read gets the next answer, then its end.
+    struct Reads(Vec<std::io::Result<&'static [u8]>>);
+
+    impl std::io::Read for Reads {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            if self.0.is_empty() {
+                return Ok(0);
+            }
+            let bytes = self.0.remove(0)?;
+            buffer[..bytes.len()].copy_from_slice(bytes);
+            Ok(bytes.len())
+        }
+    }
+
+    impl std::io::Write for Reads {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn waking_from_sleep_keeps_the_connection() {
+        // Linux ends a read that waits with a time limit when the computer
+        // wakes up. The client's next message still arrives.
+        let stream = Reads(vec![
+            Err(ErrorKind::WouldBlock.into()),
+            Err(ErrorKind::Interrupted.into()),
+            Ok(b"\x81\x06\"ping\""), // a WebSocket text message
+        ]);
+        let role = tungstenite::protocol::Role::Client;
+        let socket = WebSocket::from_raw_socket(stream, role, None);
+        let (events, receiver) = mpsc::channel();
+        let (_commands, command_receiver) = mpsc::channel();
+        let ended = talk(socket, &events, &command_receiver, &mut HashMap::new());
+        assert!(matches!(ended, Ended::ClientWentAway), "only at its end");
+        assert!(matches!(receiver.try_recv(), Ok(Event::ClientMessage(_))));
     }
 
     #[test]
