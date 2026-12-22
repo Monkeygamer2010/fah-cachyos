@@ -101,7 +101,7 @@ impl Machine {
 
     /// A second passes: the fans speed up by at most 900 RPM, or slow down by
     /// 700.
-    fn second(&mut self) {
+    pub fn second(&mut self) {
         for fan in 0..2 {
             let step = self.goal(fan) - self.rpm[fan];
             self.rpm[fan] += step.clamp(-700.0, 900.0);
@@ -1348,5 +1348,360 @@ mod at_random {
     #[test]
     fn back_without_profile_reset() {
         all(AfterFolding::Back, false);
+    }
+}
+
+/// What a second pair of eyes found: each of these once left the fans wrong,
+/// or told you so for nothing.
+mod found_later {
+    use super::*;
+
+    fn log(laptop: &Laptop) -> String {
+        laptop.log.join("\n")
+    }
+
+    /// Folded once, long ago; now `general` is off and nothing folds.
+    fn folded_before() -> Laptop {
+        let mut laptop = Laptop::folding(Goal::Max, AfterFolding::Back, true);
+        laptop.client(Doing::Paused);
+        laptop.run(60);
+        laptop.settings.general = None;
+        let settings = laptop.settings.clone();
+        laptop.worker.use_settings(settings, laptop.now);
+        laptop.run(3600);
+        laptop
+    }
+
+    #[test]
+    fn your_own_max_is_not_the_driver_s() {
+        let mut wrong = Vec::new();
+        for what in ["charger", "sleep", "login", "leave window"] {
+            let mut laptop = folded_before();
+            if what == "leave window" {
+                laptop.hears(|input| {
+                    input.doing = Some(Doing::Folding);
+                    input.window = Some(WindowNow {
+                        fans: ScheduleFans::Leave,
+                        until: None,
+                        schedule: "Nights".to_string(),
+                    });
+                });
+            }
+            // For a game, in DAMX's window.
+            laptop.machine().by_hand(MAX);
+            laptop.run(600);
+            match what {
+                "sleep" => laptop.now += 3600,
+                "login" => laptop.crash(),
+                _ => laptop.machine().plug(false),
+            }
+            laptop.run(60);
+            if laptop.machine().real != MAX {
+                wrong.push(format!("{what}:\n{}", log(&laptop)));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    #[test]
+    fn fans_at_max_already_are_no_alarm() {
+        let mut laptop = Laptop::new(Goal::Max, AfterFolding::Back, false);
+        laptop.machine().by_hand(MAX);
+        laptop.run(40);
+        laptop.client(Doing::Folding);
+        laptop.run(600);
+        laptop.client(Doing::Paused);
+        laptop.run(60);
+        laptop.client(Doing::Folding);
+        laptop.run(600);
+        assert_eq!(laptop.notices, [], "{}", log(&laptop));
+    }
+
+    #[test]
+    fn a_fan_connector_with_nothing_on_it_is_no_alarm() {
+        let mut laptop = Laptop::new(Goal::Max, AfterFolding::Back, false);
+        rpm::tests::set_rpm(&laptop.dir.path().join("hwmon"), 0, 3, 0);
+        laptop.run(40);
+        laptop.client(Doing::Folding);
+        laptop.run(600);
+        assert_eq!(laptop.notices, [], "{}", log(&laptop));
+    }
+
+    #[test]
+    fn one_fan_on_automatic_before_is_no_alarm() {
+        for before in [(50, 0), (0, 50)] {
+            let mut laptop = Laptop::new(Goal::Max, AfterFolding::Back, true);
+            laptop.machine().by_hand(before);
+            laptop.run(40);
+            laptop.client(Doing::Folding);
+            laptop.takes(MAX, 0);
+            laptop.run(60);
+            laptop.client(Doing::Paused);
+            laptop.run(1200);
+            assert_eq!(laptop.machine().real, before);
+            assert_eq!(laptop.notices, [], "{}", log(&laptop));
+        }
+    }
+
+    #[test]
+    fn your_level_after_a_refusal_stays() {
+        // On the way up.
+        let mut laptop = Laptop::new(Goal::Max, AfterFolding::Back, true);
+        laptop.run(40);
+        laptop.machine().refused = 3;
+        laptop.client(Doing::Folding);
+        laptop.run(30);
+        assert_eq!(laptop.notices[0].title, "Fans not turned up");
+        laptop.machine().by_hand((60, 60));
+        laptop.run(600);
+        assert_eq!(laptop.machine().real, (60, 60), "{}", log(&laptop));
+    }
+
+    #[test]
+    fn your_level_after_a_refused_put_back_stays() {
+        let mut laptop = Laptop::folding(Goal::Max, AfterFolding::Back, true);
+        laptop.machine().refused = 3;
+        laptop.client(Doing::Paused);
+        laptop.run(40);
+        assert_eq!(laptop.notices[0].title, "Fans not put back");
+        laptop.machine().by_hand((45, 45));
+        laptop.run(600);
+        assert_eq!(laptop.machine().real, (45, 45), "{}", log(&laptop));
+    }
+
+    #[test]
+    fn fans_that_got_slower_are_told_once_not_at_every_start() {
+        let mut laptop = Laptop::new(Goal::Max, AfterFolding::Auto, true);
+        let file = laptop.dir.path().join("state").join(rpm::TABLE_FILE);
+        let mut table = rpm::load_table(&file).unwrap();
+        for fan in &mut table.fans {
+            fan.max_mode_rpm = 7300; // They reach 6,100 and 5,900 now: 83%.
+        }
+        rpm::save_table(&table, &file).unwrap();
+        laptop.run(40);
+        for _ in 0..6 {
+            laptop.client(Doing::Folding);
+            laptop.run(600);
+            laptop.client(Doing::Paused);
+            laptop.run(120);
+        }
+        assert_eq!(laptop.notices.len(), 1, "notifications in 72 minutes");
+    }
+
+    #[test]
+    fn automatic_as_fast_as_the_target_is_no_alarm() {
+        // A slow target, and a fast one on a laptop that is still warm.
+        for (goal, warm) in [(Goal::Rpm(2000), false), (Goal::Rpm(4900), true)] {
+            let mut laptop = Laptop::new(goal, AfterFolding::Auto, true);
+            let temperature = laptop.dir.path().join("hwmon/hwmon0/temp1_input");
+            std::fs::write(temperature, "76000\n").unwrap();
+            laptop.run(40);
+            laptop.client(Doing::Folding);
+            laptop.run(120);
+            laptop.machine().hot = warm;
+            laptop.client(Doing::Paused);
+            laptop.run(120);
+            assert_eq!(laptop.machine().real, AUTO);
+            assert_eq!(laptop.notices, [], "{goal:?}\n{}", log(&laptop));
+        }
+    }
+
+    #[test]
+    fn a_damx_that_cannot_read_for_half_a_minute_does_not_leave_the_fans_up() {
+        for (before, blind_when) in [(AUTO, "folding"), ((30, 30), "stopping")] {
+            let mut laptop = Laptop::new(Goal::Max, AfterFolding::Back, true);
+            laptop.machine().by_hand(before);
+            laptop.run(40);
+            laptop.client(Doing::Folding);
+            laptop.takes(MAX, 0);
+            laptop.run(100);
+            laptop.machine().blind = 15; // Up to 30 s of 0,0.
+            if blind_when == "folding" {
+                laptop.run(120);
+            }
+            laptop.client(Doing::Paused);
+            laptop.run(3600);
+            assert_eq!(
+                laptop.machine().real,
+                before,
+                "{blind_when}\n{}",
+                log(&laptop)
+            );
+        }
+    }
+
+    /// One run of the logged-out runner, as runner.rs does it, and the rest
+    /// of its minute.
+    fn logged_out(laptop: &mut Laptop) {
+        let dir = laptop.dir.path().to_path_buf();
+        laptop.worker = Laptop::tray(&dir, laptop.settings.clone(), Runs::LoggedOut);
+        laptop.input = FanInput {
+            doing: Some(Doing::Folding),
+            window: None,
+            active: true,
+        };
+        laptop.worker.set_input(laptop.input.clone());
+        let start = laptop.now;
+        laptop.check();
+        while laptop.now < start + 60 {
+            laptop.machine().second();
+            laptop.now += 1;
+            let since = laptop.now - start;
+            if since % CHECK_EVERY == 0 && since <= 20 && laptop.worker.unfinished() {
+                laptop.check();
+            }
+        }
+    }
+
+    #[test]
+    fn a_reboot_or_a_new_damx_while_logged_out_is_not_your_change() {
+        for away in [0, 45] {
+            let mut laptop = Laptop::new(Goal::Max, AfterFolding::Back, true);
+            for _ in 0..5 {
+                logged_out(&mut laptop);
+            }
+            assert_eq!(laptop.machine().real, MAX);
+            // A new DAMX (0 s), or a reboot: the driver starts at automatic.
+            laptop.machine().by_hand(AUTO);
+            laptop.machine().starts += 1;
+            laptop.now += away;
+            for _ in 0..30 {
+                logged_out(&mut laptop);
+            }
+            assert_eq!(laptop.machine().real, MAX, "{away} s\n{}", log(&laptop));
+        }
+    }
+
+    #[test]
+    fn one_failed_read_does_not_hide_the_driver_s_old_level() {
+        let mut laptop = Laptop::folding(Goal::Max, AfterFolding::Auto, true);
+        laptop.client(Doing::Paused);
+        laptop.run(60);
+        laptop.machine().plug(false);
+        laptop.run(60);
+        laptop.machine().plug(true);
+        laptop.run(3);
+        laptop.machine().by_hand(MAX); // The driver does that.
+        laptop.machine().blind = 1;
+        laptop.run(600);
+        assert_eq!(laptop.machine().real, AUTO, "{}", log(&laptop));
+    }
+
+    #[test]
+    fn one_fan_that_stays_up_is_noticed() {
+        let mut laptop = Laptop::new(Goal::Percent(99), AfterFolding::Auto, true);
+        laptop.run(40);
+        laptop.client(Doing::Folding);
+        laptop.run(60);
+        laptop.client(Doing::Paused);
+        laptop.takes(AUTO, 14);
+        // The firmware did it for the CPU fan only.
+        laptop.machine().real = (0, 99);
+        laptop.run(1200);
+        assert_eq!(laptop.machine().real, AUTO, "{}", log(&laptop));
+    }
+
+    #[test]
+    fn a_goal_that_changes_does_not_go_over_your_change() {
+        let mut laptop = Laptop::folding(Goal::Max, AfterFolding::Back, true);
+        laptop.machine().by_hand((45, 45));
+        laptop.run(6);
+        laptop.hears(|input| {
+            input.window = Some(WindowNow {
+                fans: ScheduleFans::Goal(Goal::Percent(60)),
+                until: None,
+                schedule: "Nights".to_string(),
+            })
+        });
+        laptop.run(100);
+        assert_eq!(laptop.machine().real, (45, 45), "{}", log(&laptop));
+    }
+
+    #[test]
+    fn a_sensor_s_nonsense_is_not_learned_for_ever() {
+        let mut laptop = Laptop::folding(Goal::Max, AfterFolding::Back, false);
+        laptop.client(Doing::Paused);
+        laptop.run(60);
+        laptop.client(Doing::Folding);
+        let hwmon = laptop.dir.path().join("hwmon");
+        for second in 0..14 {
+            laptop.machine().second();
+            if second < 4 {
+                rpm::tests::set_rpm(&hwmon, 0, 1, 65535);
+                rpm::tests::set_rpm(&hwmon, 0, 2, 65535);
+            }
+            if second == 13 {
+                rpm::tests::set_rpm(&hwmon, 0, 1, 6100);
+                rpm::tests::set_rpm(&hwmon, 0, 2, 5900);
+            }
+            laptop.now += 1;
+            if laptop.now % CHECK_EVERY == 0 {
+                laptop.check();
+            }
+        }
+        laptop.run(120);
+        laptop.notices.clear();
+        // The next day.
+        laptop.client(Doing::Paused);
+        laptop.run(60);
+        laptop.client(Doing::Folding);
+        laptop.run(120);
+        assert_eq!(laptop.notices, []);
+    }
+
+    // HOT: nothing tested it (0, 80 and 200 all passed).
+    #[test]
+    fn hot_fans_that_do_not_slow_down_are_no_alarm_and_cool_ones_are() {
+        for (degrees, notices) in [(88, 0), (45, 1)] {
+            let mut laptop = Laptop::new(Goal::Rpm(4900), AfterFolding::Auto, true);
+            let temperature = laptop.dir.path().join("hwmon/hwmon0/temp1_input");
+            std::fs::write(temperature, format!("{degrees}000\n")).unwrap();
+            laptop.run(40);
+            laptop.client(Doing::Folding);
+            laptop.run(120);
+            if degrees > 80 {
+                laptop.machine().hot = true; // 5,000 and 4,800 RPM by itself.
+            } else {
+                laptop.machine().ignored = 1000;
+            }
+            laptop.client(Doing::Paused);
+            laptop.run(400);
+            assert_eq!(laptop.notices.len(), notices, "{degrees}: {:?}", laptop.log);
+        }
+    }
+
+    // Your own level is not the battery's.
+    #[test]
+    fn your_level_stays_on_battery() {
+        let mut laptop = Laptop::folding(Goal::Max, AfterFolding::Auto, true);
+        laptop.machine().by_hand((60, 60));
+        laptop.run(60);
+        laptop.machine().plug(false);
+        laptop.run(120);
+        assert_eq!(laptop.machine().real, (60, 60), "{:?}", laptop.log);
+    }
+
+    // The firmware does what it was sent for one fan only.
+    #[test]
+    fn a_level_that_only_one_fan_follows_is_sent_again() {
+        let mut laptop = Laptop::new(Goal::Percent(60), AfterFolding::Auto, true);
+        laptop.run(40);
+        laptop.client(Doing::Folding);
+        laptop.machine().real = (60, 0);
+        laptop.takes((60, 60), UP_WITHIN + 4);
+    }
+
+    // One wrong reading is no reason to set the fans again.
+    #[test]
+    fn one_wrong_speed_is_ignored() {
+        let mut laptop = Laptop::folding(Goal::Max, AfterFolding::Auto, true);
+        let hwmon = laptop.dir.path().join("hwmon");
+        for _ in 0..12 {
+            rpm::tests::set_rpm(&hwmon, 0, 1, 2000);
+            laptop.run(2);
+            rpm::tests::set_rpm(&hwmon, 0, 1, 6100);
+            laptop.run(10);
+        }
+        assert_eq!(laptop.machine().writes.len(), 1, "{:?}", laptop.log);
     }
 }

@@ -547,7 +547,9 @@ decides, as for the cause.
   have really slowed down, because DAMX also says "automatic" when it could
   not read the fans. What the app shows right after the tray starts, the
   laptop wakes, the charger changes, the fan app's service restarts or the
-  thermal profile is written is not taken as yours.
+  thermal profile is written is not taken as yours. (So if you choose
+  automatic in the app and another thermal profile within half a minute, the
+  fans go up again.)
 - **Never on battery.** On battery the fans are not turned up, and fans the
   tray turned up go back at once; they go up again when the charger is
   back, if something still wants them up. (On a laptop that only reports
@@ -575,14 +577,14 @@ do, and closes the difference:
 
 - **After every change it reads the real speed**, for Max and automatic too.
   Max must reach 85% of the measured Max speed within 12 seconds, a level
-  must come close to its measured speed, and after a put-back the fans must
+  must come close to its measured speed, and after a put-back each fan must
   leave the tray's speed within 20 seconds. Without a measured table it
   compares with what it saw before.
 - **If they do not follow, it sends the setting again**, 3 times in all.
   Then a notification says so (once), and it is sent every 2 minutes until
-  it works. The same if the app refuses the setting. (On a laptop hotter
-  than 80 °C, automatic may be as fast as Max: then it is only tried again,
-  without a notification.)
+  it works. The same if the app refuses the setting. (On a laptop at 60 °C
+  or more, automatic may be as fast as the tray's setting: then it is only
+  tried again, without a notification.)
 - **While the fans are up**, it looks at their speed every 10 seconds and
   asks the app every 30 seconds.
 - **A thermal profile write may reset the fans** without the app noticing.

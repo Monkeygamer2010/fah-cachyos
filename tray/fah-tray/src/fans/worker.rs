@@ -35,7 +35,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::event::Event;
 use crate::fans::custom::CustomCommands;
-use crate::fans::follow::Expect;
+use crate::fans::follow::{Expect, still_at};
 use crate::fans::limits::*;
 use crate::fans::measure::{self, Measuring, Probe, Stopped};
 use crate::fans::plan::{self, Held, Memory, Notice, Restore, Situation, Want, WindowNow};
@@ -354,7 +354,10 @@ fn believable(asked: &Setting, shown: &Setting) -> bool {
         (Setting::Levels(asked), Setting::Levels(shown)) => {
             asked.len() == shown.len() && asked.iter().zip(shown).all(|(a, b)| a.abs_diff(*b) <= 5)
         }
-        (Setting::Max, Setting::Levels(shown)) => shown.iter().all(|level| *level >= 95),
+        // (NBFC calls 100% for every fan Max.)
+        (Setting::Max, Setting::Levels(levels)) | (Setting::Levels(levels), Setting::Max) => {
+            levels.iter().all(|level| *level >= 95)
+        }
         (asked, shown) => asked == shown,
     }
 }
@@ -389,6 +392,18 @@ struct Sent {
     at: i64,
     /// The speeds just before.
     before: Vec<Option<u32>>,
+    /// The app showed this setting already: the speeds need not change.
+    already: bool,
+}
+
+/// What became of a put-back, by the real speeds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Went {
+    Back,
+    /// Every fan runs on as the tray had it.
+    Not,
+    /// Something in between, or nothing to compare with.
+    Unclear,
 }
 
 /// What the app shows, compared with what the tray set.
@@ -463,8 +478,13 @@ pub struct Worker {
     /// How often the app refused to turn the fans up. (To put them back:
     /// `Restore::attempts`.)
     refusals: u32,
-    /// You were told that the fans do not follow.
+    /// What the app showed right after it refused: anything else is your
+    /// doing, not a write cut short.
+    after_refusal: Option<Setting>,
+    /// You were told that the fans do not follow, or do not go back: not
+    /// again until they did.
     told: bool,
+    told_not_back: bool,
     /// Not before this moment (the app refused, or did not answer).
     not_before: i64,
     /// Why the fans could not be turned up at the last try.
@@ -563,6 +583,7 @@ impl Worker {
             sensors: Vec::new(),
             table: None,
             saved: memory.clone(),
+            instance: memory.instance.clone(),
             memory,
             unreadable,
             record_problem,
@@ -570,7 +591,6 @@ impl Worker {
             asked_at: None,
             silent: None,
             held_off: None,
-            instance: None,
             speeds: Vec::new(),
             speeds_at: None,
             recent: Vec::new(),
@@ -582,7 +602,9 @@ impl Worker {
             sent: None,
             tries: 0,
             refusals: 0,
+            after_refusal: None,
             told: false,
+            told_not_back: false,
             not_before: 0,
             problem: None,
             doubt: None,
@@ -645,6 +667,10 @@ impl Worker {
             // A new choice counts from now on, also after you had changed
             // the fans in their app.
             self.memory.hands_off = false;
+            self.told = false;
+            if let Some(held) = self.memory.held.as_mut() {
+                held.pending = true; // Whatever they show now.
+            }
         }
         self.places.setup.custom = settings.custom.clone();
         self.settings = settings;
@@ -845,6 +871,11 @@ impl Worker {
             Expect::AtLeast(speeds) | Expect::Near(speeds) => speeds,
             _ => Vec::new(),
         };
+        // Fans that ran about like that before, too, say nothing.
+        let speeds = match still_at(&speeds, &held.ran) {
+            (0, _) => speeds,
+            _ => Vec::new(),
+        };
         plan::end_hold(&mut self.memory, self.settings.after, yours, speeds, now);
         self.scope_put_back(Some(scope_of(&held)));
         self.say(match &self.memory.restore {
@@ -863,7 +894,7 @@ impl Worker {
         self.sent = None;
         self.tries = 0;
         self.refusals = 0;
-        self.told = false;
+        self.after_refusal = None;
         self.not_before = 0;
         self.problem = None;
         self.doubt = None;
@@ -876,8 +907,12 @@ impl Worker {
 
     /// The fans are wanted up.
     fn hold(&mut self, want: &Want, now: i64) {
-        if matches!(want.goal, Goal::Rpm(_)) && self.table.is_some() && self.memory.held.is_none() {
-            // Its sensors may have changed since the app was found.
+        if waits(self.not_before, now) {
+            return;
+        }
+        let unmeasured = matches!(want.goal, Goal::Rpm(_)) && self.table.is_none();
+        if self.memory.held.is_none() && !unmeasured {
+            // The sensors may have changed since the app was found.
             self.sensors = rpm::find_sensors(&self.places.hwmon);
         }
         let Some((setting, rpm)) = self.target_for(want.goal) else {
@@ -891,12 +926,16 @@ impl Worker {
             }
             return;
         };
-        if waits(self.not_before, now) {
-            return;
-        }
-        match self.memory.held.as_mut() {
+        match self.memory.held.as_ref() {
             None => return self.raise(want, setting, rpm, now),
             Some(held) if held.goal != want.goal => {
+                // A change of yours just before is still yours.
+                if self.look(now) != Look::Ours {
+                    return;
+                }
+                let Some(held) = self.memory.held.as_mut() else {
+                    return;
+                };
                 held.goal = want.goal;
                 held.set = setting;
                 held.rpm.clear();
@@ -914,7 +953,10 @@ impl Worker {
         let Ok(reading) = self.ask(now) else {
             return;
         };
-        if reading.hold_off.is_some() {
+        if let Some(why) = reading.hold_off {
+            // (Not seen in the thermal profile, or it came just now.)
+            self.problem = Some(why);
+            self.not_before = now + READ_EVERY;
             return;
         }
         let mut shown = reading.setting;
@@ -950,6 +992,7 @@ impl Worker {
         // Remember first, then write: a crash right after the write must
         // still find what to put back.
         let snapshot = self.memory.clone();
+        self.read_speeds(now);
         self.memory.held = Some(Held {
             app: kind,
             goal: want.goal,
@@ -958,6 +1001,7 @@ impl Worker {
             since: now,
             pending: true,
             rpm: Vec::new(),
+            ran: self.recent.last().cloned().unwrap_or_default(),
             custom: (kind == AppKind::Custom).then(|| self.places.setup.custom.clone()),
         });
         self.memory.restore = None;
@@ -983,24 +1027,22 @@ impl Worker {
 
     /// The fans are up: sees to it that they stay so.
     fn keep(&mut self, now: i64) {
-        // Something may have changed them: set them again, unless you did.
-        if let Some(why) = self.again.clone() {
-            if self.look(now) == Look::Ours
-                && let Some((setting, rpm)) = self.held_target()
-            {
-                self.send_up(setting, rpm, &why, now);
-            }
-            return;
-        }
-        // Did you change them?
+        // Did you change them? (Always asked before they are set again.)
         let every = if self.watched {
             READ_EVERY_OPEN
         } else {
             READ_EVERY
         };
-        if (self.doubt.is_some() || due(self.asked_at, every, now))
-            && (self.look(now) != Look::Ours || self.again.is_some())
+        if (self.again.is_some() || self.doubt.is_some() || due(self.asked_at, every, now))
+            && self.look(now) != Look::Ours
         {
+            return;
+        }
+        // Something else may have: then they are set again.
+        if let Some(why) = self.again.clone() {
+            if let Some((setting, rpm)) = self.held_target() {
+                self.send_up(setting, rpm, &why, now);
+            }
             return;
         }
         // Do they still run as they should?
@@ -1065,16 +1107,22 @@ impl Worker {
         }
         self.problem = None;
         self.refusals = 0;
+        self.after_refusal = None;
         self.tries += 1;
         self.say(format!(
             "sent {} to {name} (try {}): {why}; the fans ran at {ran}",
             setting_words(&setting),
             self.tries
         ));
+        let already = match &self.sent {
+            Some(sent) => sent.already,
+            None => self.said.as_ref() == Some(&setting),
+        };
         self.sent = Some(Sent {
             setting: setting.clone(),
             at: now,
             before: self.speeds.clone(),
+            already,
         });
         self.confirm(&setting, now);
     }
@@ -1096,6 +1144,8 @@ impl Worker {
             return;
         }
         self.refusals += 1;
+        self.after_refusal = self.said.clone();
+        self.disturbed = None;
         self.not_before = now
             + if self.refusals < TRIES {
                 REFUSED_AGAIN
@@ -1152,10 +1202,13 @@ impl Worker {
         let met = expect.met(&self.speeds);
         // With nothing to compare with, any change shows that they follow;
         // for Max, only getting faster (by a tenth, each of them).
+        // (A connector without a fan always says 0.)
+        let fans = self.speeds.iter().zip(&sent.before);
+        let mut fans = fans.filter(|pair| *pair != (&Some(0), &Some(0))).peekable();
         let faster =
             |(now, before): (&Option<u32>, &Option<u32>)| *now > before.map(|rpm| rpm + rpm / 10);
         let changed = if max {
-            self.speeds.iter().zip(&sent.before).all(faster)
+            fans.peek().is_some() && fans.all(faster)
         } else {
             let ran = sent.before.iter().copied().flatten().collect();
             Expect::AwayFrom(ran).met(&self.speeds) != Some(false)
@@ -1169,9 +1222,11 @@ impl Worker {
                 return self.followed(waited);
             }
             _ if (0..UP_WITHIN).contains(&waited) => return,
-            (None, _) if changed || (!max && self.tries >= TRIES) => return self.followed(waited),
+            (None, _) if changed || sent.already || (!max && self.tries >= TRIES) => {
+                return self.followed(waited);
+            }
             (_, Expect::AtLeast(rpm) | Expect::Near(rpm)) => format!(
-                "instead of about {}. If that is as fast as they go now, measure them again \
+                "instead of about {}. If that is as fast as they go now, measure them \
                  (Settings… → Fans)",
                 speeds_words(rpm)
             ),
@@ -1294,8 +1349,8 @@ impl Worker {
         if let Some(sent) = self.sent.clone().filter(|_| self.again.is_none()) {
             self.read_speeds(now);
             let waited = now - sent.at;
-            let (back, held_before) = self.went_back(&restore, &sent);
-            if back || (self.quitting && !held_before) {
+            let went = self.went_back(&restore, &sent);
+            if went == Went::Back {
                 return self.are_back(waited);
             }
             let within = if self.quitting {
@@ -1306,9 +1361,15 @@ impl Worker {
             if (0..within).contains(&waited) {
                 return;
             }
+            // Unclear, and no time left: fine unless they are as fast as the
+            // tray had them.
+            let fast = Expect::AtLeast(restore.from.clone()).met(&self.speeds) == Some(true);
+            if self.quitting && went == Went::Unclear && !fast {
+                return self.are_back(waited);
+            }
             let still = format!("the fans still run at {}", self.speeds_text());
             if self.tries >= TRIES && !self.quitting {
-                if !held_before {
+                if went == Went::Unclear {
                     // They may well have been back before that.
                     return self.are_back(waited);
                 }
@@ -1334,18 +1395,24 @@ impl Worker {
         };
         if let Some(only_if) = &restore.only_if {
             let Some(app) = &self.app else { return };
+            let held = self.memory.last.as_ref().map(|last| &last.set);
             if let Some(shown) = shown
+                && !held.is_some_and(|held| app.same(&shown, held))
                 && !app.same(&shown, only_if)
                 && !app.back(&shown, &restore.to)
                 && !self.explained(&shown, true)
                 && !self.driver_remembered(&shown, now)
             {
-                if self.you_changed_them(shown, &Expect::AwayFrom(restore.from), now) {
+                if self.you_changed_them(shown, &restore.from, now) {
                     self.memory.restore = None;
                     self.memory.last = None;
                     self.fresh_start();
+                    return;
                 }
-                return;
+                if self.doubt.is_some() {
+                    return;
+                }
+                // It says automatic, but the fans run on: send it.
             }
         }
         let why = self.again.take();
@@ -1400,6 +1467,7 @@ impl Worker {
             setting: restore.to.clone(),
             at: now,
             before: self.speeds.clone(),
+            already: false,
         });
     }
 
@@ -1410,6 +1478,7 @@ impl Worker {
             self.speeds_text()
         ));
         self.memory.restore = None;
+        self.told_not_back = false;
         self.fresh_start();
     }
 
@@ -1427,7 +1496,13 @@ impl Worker {
         // A service that is down will be back soon.
         let down = self.silent.is_some() || self.ask(now).is_err();
         self.again = None;
+        let said = self.said.clone();
         if let Some(restore) = self.memory.restore.as_mut() {
+            if !down {
+                // What it shows now is what became of the write; anything
+                // else later is your doing.
+                restore.only_if = said;
+            }
             let notice = restore.failed(problem, now, name);
             if down {
                 restore.next_try = now + ASK_AGAIN;
@@ -1445,10 +1520,10 @@ impl Worker {
         };
         let words = setting_words(&restore.to);
         restore.problem = Some(still.to_string());
-        if restore.told {
+        if std::mem::replace(&mut restore.told, true) || self.told_not_back {
             return;
         }
-        restore.told = true;
+        self.told_not_back = true;
         self.say(format!("telling you: {still}"));
         self.notice = Some(Notice {
             title: "Fans not put back".to_string(),
@@ -1463,6 +1538,17 @@ impl Worker {
     /// A while after the charger changed or the laptop woke up: did a driver
     /// set the tray's old level again although nothing wants it?
     fn find_old_level(&mut self, now: i64) {
+        // Fans that run at that level already when it happens were set so by
+        // you: a driver takes a moment.
+        if self.old_level_at == Some(now + DRIVER_REMEMBERS)
+            && !self.owes()
+            && let Some(last) = self.memory.last.clone()
+        {
+            self.read_speeds(now);
+            if self.expect_up(&last.set).met(&self.speeds) == Some(true) {
+                self.memory.last = None;
+            }
+        }
         if self.old_level_at.is_none_or(|at| waits(at, now)) || self.memory.restore.is_some() {
             return;
         }
@@ -1473,13 +1559,20 @@ impl Worker {
         if self.memory.held.is_some() || self.own_kind() != Some(last.app) {
             return;
         }
-        let Ok(Reading {
-            setting: Some(shown),
-            ..
-        }) = self.ask(now)
-        else {
-            return;
+        let mut shown = match self.ask(now) {
+            Ok(reading) => reading.setting,
+            Err(_) => {
+                self.old_level_at = Some(now + ASK_AGAIN);
+                return;
+            }
         };
+        // (DAMX says automatic also when it could not read the fans.)
+        if shown == Some(Setting::Auto)
+            && let Ok(second) = self.ask(now)
+        {
+            shown = second.setting;
+        }
+        let Some(shown) = shown else { return };
         if self
             .app
             .as_ref()
@@ -1510,6 +1603,7 @@ impl Worker {
                     && reading.instance != self.instance;
                 if reading.instance.is_some() {
                     self.instance = reading.instance.clone();
+                    self.memory.instance = reading.instance.clone();
                 }
                 self.said = reading.setting.clone();
                 self.held_off = reading.hold_off.clone();
@@ -1551,7 +1645,9 @@ impl Worker {
             return Look::Ours;
         }
         let set = held.set.clone();
-        if held.pending || self.explained(&shown, false) {
+        let refused = self.after_refusal.as_ref();
+        let pending = held.pending && refused.is_none_or(|then| app.same(&shown, then));
+        if pending || self.explained(&shown, false) {
             let words = format!("{} says {}", self.name(), setting_words(&shown));
             self.say(format!(
                 "{words}, which is not your doing: setting them again"
@@ -1562,14 +1658,17 @@ impl Worker {
             }
             return Look::Ours;
         }
-        let left = match self.expect_up(&set) {
-            Expect::AtLeast(speeds) | Expect::Near(speeds) => Expect::AwayFrom(speeds),
-            _ => Expect::Unknown,
+        let held_at = match self.expect_up(&set) {
+            Expect::AtLeast(speeds) | Expect::Near(speeds) => speeds,
+            _ => Vec::new(),
         };
-        if self.you_changed_them(shown, &left, now) {
+        if self.you_changed_them(shown, &held_at, now) {
             self.memory.hands_off = true;
             self.fresh_start();
             return Look::Yours;
+        }
+        if self.doubt.is_none() {
+            return Look::Ours; // It says so, but the fans run on.
         }
         Look::Unsure
     }
@@ -1577,9 +1676,9 @@ impl Worker {
     /// The app shows something that neither the tray nor anything it knows
     /// of has set. True once that is sure to be your change: when a second
     /// reading says the same. "Automatic" alone does not count while the
-    /// fans still run at the tray's speed (`left` says when they do not):
-    /// DAMX says that too when it cannot read the fans.
-    fn you_changed_them(&mut self, shown: Setting, left: &Expect, now: i64) -> bool {
+    /// fans still run at the tray's speed (`held_at`): DAMX says that too
+    /// when it cannot read the fans. If that goes on, they are set again.
+    fn you_changed_them(&mut self, shown: Setting, held_at: &[u32], now: i64) -> bool {
         let words = format!("{} says {}", self.name(), setting_words(&shown));
         let app = self.app.as_ref();
         let since = match &self.doubt {
@@ -1591,10 +1690,13 @@ impl Worker {
             }
         };
         self.read_speeds(now);
-        if shown == Setting::Auto
-            && left.met(&self.speeds) == Some(false)
-            && (0..DOWN_WITHIN).contains(&(now - since))
-        {
+        let speeds: Vec<u32> = self.speeds.iter().copied().flatten().collect();
+        let run_on = speeds.len() == held_at.len() && still_at(held_at, &speeds).1 == 0;
+        if shown == Setting::Auto && run_on && !speeds.is_empty() {
+            if !(0..DOWN_WITHIN).contains(&(now - since)) {
+                self.doubt = None;
+                self.again = Some(format!("{words}, but the fans run on"));
+            }
             return false;
         }
         self.say(format!(
@@ -1695,33 +1797,35 @@ impl Worker {
         Expect::up(setting, seen, self.fitting_table())
     }
 
-    /// Did the fans go back after `sent`? And were they at the tray's speed
-    /// before it, so that they must have changed?
-    fn went_back(&self, restore: &Restore, sent: &Sent) -> (bool, bool) {
+    /// Did the fans go back after `sent`?
+    fn went_back(&self, restore: &Restore, sent: &Sent) -> Went {
+        let Some(speeds) = self.speeds.iter().copied().collect::<Option<Vec<u32>>>() else {
+            return Went::Back; // They cannot be read.
+        };
         let table = self.fitting_table();
-        let readable = !self.speeds.is_empty() && self.speeds.iter().all(Option::is_some);
         match &restore.to {
-            _ if !readable => return (true, false),
             // Only the app knows what its own settings give.
-            Setting::Saved(_) => return (true, false),
+            _ if speeds.is_empty() => return Went::Back,
+            Setting::Saved(_) => return Went::Back,
+            // (Level 0 is automatic for that fan: no speed of its own.)
+            Setting::Levels(levels) if levels.contains(&0) => {}
             Setting::Max | Setting::Levels(_) if table.is_some() => {
                 let expect = Expect::up(&restore.to, &[], table);
-                return (expect.met(&self.speeds) != Some(false), true);
+                let there = expect.met(&self.speeds) != Some(false);
+                return if there { Went::Back } else { Went::Not };
             }
             _ => {}
         }
-        // Automatic has no speed of its own to compare with: the fans must
-        // leave the speed they had, and the tray's. Twice in a row: on their
-        // way up they pass others.
-        let away = |from: Vec<u32>| {
-            let away = Expect::AwayFrom(from);
-            let met = |speeds: &Vec<u32>| {
-                let speeds: Vec<_> = speeds.iter().copied().map(Some).collect();
-                away.met(&speeds) != Some(false)
-            };
-            self.recent.len() >= 2 && self.recent.iter().rev().take(2).all(met)
-        };
-        let before = sent.before.iter().copied().flatten().collect();
+        // Automatic has no speed of its own to compare with: something must
+        // have moved, and each fan must have left the tray's speed. Twice in
+        // a row: on their way up they pass others.
+        let before: Vec<u32> = sent.before.iter().copied().flatten().collect();
+        let moved = |speeds: &Vec<u32>| still_at(&before, speeds).1 > 0;
+        let left = |speeds: &Vec<u32>| still_at(&restore.from, speeds).0 == 0;
+        let mut last = self.recent.iter().rev().take(2);
+        if self.recent.len() >= 2 && last.all(|speeds| moved(speeds) && left(speeds)) {
+            return Went::Back;
+        }
         let another = match (&restore.to, self.memory.last.as_ref().map(|last| &last.set)) {
             (Setting::Auto, _) => true,
             (Setting::Levels(to), Some(Setting::Max)) => to.iter().any(|to| *to <= 80),
@@ -1731,9 +1835,15 @@ impl Worker {
                 .any(|(to, held)| to.abs_diff(*held) >= 20),
             _ => false,
         };
-        let held_before =
-            another && Expect::AwayFrom(restore.from.clone()).met(&sent.before) == Some(false);
-        (away(before) && away(restore.from.clone()), held_before)
+        // All of them were at the tray's speed, and are: then it is sure.
+        let all = |speeds: &[u32]| {
+            speeds.len() == restore.from.len() && still_at(&restore.from, speeds).1 == 0
+        };
+        if another && all(&before) && all(&speeds) {
+            Went::Not
+        } else {
+            Went::Unclear
+        }
     }
 
     // --- The fan app -------------------------------------------------------------
@@ -2051,13 +2161,8 @@ impl Worker {
 
     /// What the tooltip says now.
     fn line_now(&self, want: Option<&Want>) -> FanLine {
-        let failing = self
-            .memory
-            .restore
-            .iter()
-            .chain(&self.memory.others)
-            .find_map(|restore| restore.problem.clone());
-        if let Some(problem) = failing {
+        let failing = |restore: &Restore| restore.problem.clone();
+        if let Some(problem) = self.memory.restore.as_ref().and_then(failing) {
             return FanLine::PutBackFailing(problem);
         }
         if self.app.is_none() && self.owes() {
@@ -2068,7 +2173,9 @@ impl Worker {
             };
         }
         let Some(want) = want else {
-            return FanLine::Nothing;
+            // (Another app's put-back does not hide what this one does.)
+            let other = self.memory.others.iter().find_map(failing);
+            return other.map_or(FanLine::Nothing, FanLine::PutBackFailing);
         };
         if self.memory.hands_off {
             return FanLine::Yours;
@@ -2094,7 +2201,7 @@ impl Worker {
         };
         let app = self.name().to_string();
         let rpm = self.shown_speeds();
-        if self.told {
+        if self.told && self.tries >= TRIES {
             return FanLine::NotFollowing {
                 goal: held.goal,
                 app,
@@ -2141,7 +2248,7 @@ impl Worker {
             )
         } else if self.memory.held.is_some() {
             Some("the tray has the fans up: pause folding first".to_string())
-        } else if self.owes() || !self.memory.others.is_empty() {
+        } else if self.owes() {
             Some("the tray still has to put the fans back; measure once they are back".to_string())
         } else if self.sensors.is_empty() {
             Some("no fan speed sensors were found on this computer".to_string())
@@ -2299,7 +2406,8 @@ impl Worker {
                 restore.next_try = restore.next_try.min(now + second);
             }
             self.put_back(quiet, now + second);
-            if self.memory.restore.is_none()
+            if quiet
+                || self.memory.restore.is_none()
                 || started.elapsed() >= Duration::from_secs(QUIT_WITHIN as u64)
             {
                 break;
@@ -2493,6 +2601,7 @@ impl Worker {
                     self.say(format!("cannot save {path}: {error}"));
                 }
                 self.table = Some(table);
+                self.told = false;
                 Notice {
                     title: "Fan speeds measured".to_string(),
                     body: format!("{summary}. You can now choose a speed in RPM."),
@@ -3798,6 +3907,7 @@ mod tests {
                 since: T,
                 pending: true,
                 rpm: Vec::new(),
+                ran: Vec::new(),
                 custom: None,
             }),
             ..Memory::default()
@@ -4757,5 +4867,134 @@ mod tests {
             "Fans: Max sent to DAMX, but they run at 2,000 and 1,900 RPM; trying again"
         );
         assert_eq!(FanLine::Nothing.text(&time), None);
+    }
+
+    #[test]
+    fn quitting_in_quiet_does_not_wait_for_nothing() {
+        use crate::fans::sim::Laptop;
+        let mut laptop = Laptop::new(Goal::Max, AfterFolding::Auto, true);
+        laptop.client(Doing::Folding);
+        laptop.run(60);
+        laptop.machine().set_profile("quiet");
+        laptop.run(60);
+        let writes = laptop.machine().writes.len();
+        laptop.worker.places.second = Duration::from_millis(50);
+        let start = Instant::now();
+        let said = laptop.worker.quit(laptop.now);
+        let seconds = start.elapsed().as_millis() / 50;
+        assert_eq!(laptop.machine().writes.len(), writes, "nothing is sent");
+        assert!(seconds <= 2, "quitting took {seconds} s: {said:#?}");
+    }
+
+    #[test]
+    fn a_put_back_for_an_app_that_is_gone_does_not_block_for_ever() {
+        // NBFC had the fans up; it was removed, and you chose DAMX.
+        let mut rig = Rig::new(Some(Goal::Max));
+        let mut memory = Memory::default();
+        let restore = Restore::new(AppKind::Nbfc, Setting::Auto, None, T);
+        memory.others.push(restore);
+        plan::save(&memory, &memory_file(&rig)).unwrap();
+        rig.worker = Rig::worker(&rig.dir, Some(Goal::Max));
+        rig.run_for(7 * 86_400);
+        assert_eq!(rig.worker.view().cannot_measure, None);
+        rig.doing(Doing::Folding);
+        rig.run_for(60);
+        assert_eq!(rig.setting(), Setting::Max);
+        let line = &rig.reports.last().unwrap().line;
+        assert!(matches!(line, FanLine::Up { .. }), "{line:?}");
+    }
+
+    #[test]
+    fn quitting_looks_at_the_fans_before_it_says_they_are_back() {
+        use crate::fans::sim::Laptop;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        for measured in [true, false] {
+            let mut laptop = Laptop::new(Goal::Max, AfterFolding::Auto, measured);
+            laptop.run(40);
+            laptop.client(Doing::Folding);
+            laptop.run(if measured { 3 } else { 5 });
+            laptop.machine().ignored = 1; // The firmware ignores one write.
+            // The fans go on while the tray quits (a second is 20 ms).
+            let second = Duration::from_millis(20);
+            laptop.worker.places.second = second;
+            let (machine, ended) = (laptop.machine.clone(), Arc::new(AtomicBool::new(false)));
+            let end = ended.clone();
+            let clock = thread::spawn(move || {
+                while !end.load(Ordering::Relaxed) {
+                    machine.lock().unwrap().second();
+                    thread::sleep(second);
+                }
+            });
+            let said = laptop.worker.quit(laptop.now).join("\n");
+            ended.store(true, Ordering::Relaxed);
+            clock.join().unwrap();
+            assert!(
+                laptop.machine().real == (0, 0) || laptop.worker.memory().restore.is_some(),
+                "measured {measured}: still at Max, and nothing is noted\n{said}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_app_that_calls_100_percent_max_is_not_sent_it_for_ever() {
+        // NBFC (nbfc.rs): 100% for every fan reads back as Max.
+        let mut rig = Rig::new(Some(Goal::Percent(100)));
+        rig.state.lock().unwrap().on_set = Some(Box::new(|fake: &mut Fake| {
+            if fake.setting == Setting::Levels(vec![100, 100]) {
+                fake.setting = Setting::Max;
+            }
+        }));
+        OTHER.with(|other| *other.borrow_mut() = Some(rig.state.clone()));
+        let settings = FanSettings {
+            general: Some(Goal::Percent(100)),
+            app: AppKind::Nbfc,
+            ..FanSettings::default()
+        };
+        rig.worker.use_settings(settings, rig.now);
+        rig.doing(Doing::Folding);
+        rig.run_for(600);
+        assert_eq!(rig.sets().len(), 1, "sent in ten minutes");
+        // Your own change counts, too.
+        rig.state.lock().unwrap().setting = Setting::Levels(vec![40, 40]);
+        rig.run_for(120);
+        assert_eq!(rig.setting(), Setting::Levels(vec![40, 40]));
+    }
+
+    #[test]
+    fn quitting_sends_an_ignored_put_back_again() {
+        use crate::fans::sim::Laptop;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let mut laptop = Laptop::new(Goal::Max, AfterFolding::Auto, true);
+        laptop.client(Doing::Folding);
+        laptop.run(60);
+        laptop.machine().ignored = 1;
+        let second = Duration::from_millis(20);
+        laptop.worker.places.second = second;
+        let (machine, ended) = (laptop.machine.clone(), Arc::new(AtomicBool::new(false)));
+        let end = ended.clone();
+        let clock = thread::spawn(move || {
+            while !end.load(Ordering::Relaxed) {
+                machine.lock().unwrap().second();
+                thread::sleep(second);
+            }
+        });
+        let said = laptop.worker.quit(laptop.now);
+        ended.store(true, Ordering::Relaxed);
+        clock.join().unwrap();
+        assert_eq!(laptop.machine().real, (0, 0), "{said:#?}");
+    }
+
+    #[test]
+    fn the_fans_go_back_when_the_main_loop_is_gone() {
+        use crate::fans::sim::Laptop;
+        let mut laptop = Laptop::new(Goal::Max, AfterFolding::Auto, true);
+        laptop.client(Doing::Folding);
+        laptop.run(60);
+        let machine = laptop.machine.clone();
+        let (to_fans, control) = mpsc::channel();
+        let (events, _reports) = mpsc::channel();
+        drop(to_fans);
+        run(laptop.worker, control, events);
+        assert_eq!(machine.lock().unwrap().real, (0, 0));
     }
 }

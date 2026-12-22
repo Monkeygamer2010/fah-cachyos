@@ -28,8 +28,8 @@ pub const MAX_SHARE: u32 = 85;
 pub const NEAR_SHARE: u32 = 20;
 pub const NEAR_RPM: u32 = 500;
 
-/// After a put-back, fans that all stay this close to the tray's speed (in
-/// percent, or RPM, whichever is more) count as still held by it. Narrow on
+/// After a put-back, a fan that stays this close to the tray's speed (in
+/// percent, or RPM, whichever is more) counts as still held by it. Narrow on
 /// purpose: automatic fans can be fast too, but they do not stand still at
 /// exactly the tray's speed.
 pub const STILL_SHARE: u32 = 5;
@@ -38,7 +38,8 @@ pub const STILL_RPM: u32 = 150;
 /// At this temperature (°C) or above, automatic may well run the fans as
 /// fast as the tray had them: then you are not told that they were not put
 /// back, and it is only tried again.
-pub const HOT: i64 = 80;
+/// (A laptop that has just stopped folding is still warm.)
+pub const HOT: i64 = 60;
 
 /// Some drivers set a fan level from earlier again when the charger changes
 /// or the laptop wakes up. The tray looks for that this long afterwards.

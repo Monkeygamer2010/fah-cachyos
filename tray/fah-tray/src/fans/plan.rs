@@ -107,6 +107,10 @@ pub struct Memory {
     pub max_rpm: Vec<u32>,
     /// The last check (seconds since 1970), to notice gaps (sleep).
     pub last_check: Option<i64>,
+    /// Which run of the app's service answered last (`Reading::instance`):
+    /// the logged-out runner starts anew every minute, and would otherwise
+    /// take what a restarted service shows for your change.
+    pub instance: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -127,6 +131,9 @@ pub struct Held {
     /// The speeds the fans settled at with `set`; empty until then.
     #[serde(default)]
     pub rpm: Vec<u32>,
+    /// The speeds just before the tray turned them up.
+    #[serde(default)]
+    pub ran: Vec<u32>,
     /// For custom commands: the commands that turned the fans up (they may
     /// be changed in the settings window before they are put back).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -424,6 +431,7 @@ mod tests {
             since: T,
             pending: false,
             rpm: vec![6000, 5800],
+            ran: Vec::new(),
             custom: None,
         }
     }

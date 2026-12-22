@@ -16,8 +16,8 @@ pub enum Expect {
     AtLeast(Vec<u32>),
     /// About this fast: a level.
     Near(Vec<u32>),
-    /// Anything but these, the speeds the tray held: automatic, which has no
-    /// speed of its own to compare with.
+    /// Each fan at another speed than this, the one the tray held it at:
+    /// automatic, which has no speed of its own to compare with.
     AwayFrom(Vec<u32>),
     /// There is nothing to compare with (no sensors, never measured).
     Unknown,
@@ -60,15 +60,26 @@ impl Expect {
             return None;
         }
         let mut pairs = speeds.iter().zip(wanted);
-        let within = |rpm: u32, wanted: u32, share: u32, least: u32| {
-            rpm.abs_diff(wanted) <= (wanted * share / 100).max(least)
-        };
         Some(match self {
             Expect::AtLeast(_) => pairs.all(|(rpm, max)| *rpm >= max * MAX_SHARE / 100),
             Expect::Near(_) => pairs.all(|(rpm, near)| within(*rpm, *near, NEAR_SHARE, NEAR_RPM)),
-            _ => pairs.any(|(rpm, held)| !within(*rpm, *held, STILL_SHARE, STILL_RPM)),
+            _ => still_at(wanted, &speeds).0 == 0,
         })
     }
+}
+
+/// True if `rpm` is within `share` percent of `wanted`, or `least` RPM.
+fn within(rpm: u32, wanted: u32, share: u32, least: u32) -> bool {
+    rpm.abs_diff(wanted) <= (wanted * share / 100).max(least)
+}
+
+/// How many fans still run at the speed in `held`, and how many do not. (A
+/// connector without a fan always says 0: it counts as neither.)
+pub fn still_at(held: &[u32], speeds: &[u32]) -> (usize, usize) {
+    let fans = speeds.iter().zip(held).filter(|pair| *pair != (&0, &0));
+    let still = |(rpm, held): (&u32, &u32)| within(*rpm, *held, STILL_SHARE, STILL_RPM);
+    let (still, gone): (Vec<bool>, Vec<bool>) = fans.map(still).partition(|still| *still);
+    (still.len(), gone.len())
 }
 
 #[cfg(test)]
@@ -103,7 +114,10 @@ mod tests {
         let away = Expect::AwayFrom(vec![6000, 5800]);
         assert!(!met(&away, [5950, 5830]), "still at Max");
         assert!(met(&away, [5000, 4800]), "fast, but on its own");
-        assert!(met(&away, [6000, 4000]));
+        assert!(!met(&away, [6000, 4000]), "one of them still is");
+        assert_eq!(still_at(&[6000, 5800], &[6000, 4000]), (1, 1));
+        // A connector without a fan does not hold anything up.
+        assert_eq!(still_at(&[6000, 0], &[2000, 0]), (0, 1));
     }
 
     #[test]

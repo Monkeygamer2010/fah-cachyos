@@ -143,6 +143,8 @@ pub fn read_rpm(hwmon: &Path, sensors: &[Sensor]) -> Vec<Option<u32>> {
             fs::read_to_string(path.join(&sensor.file))
                 .ok()
                 .and_then(|text| text.trim().parse().ok())
+                // (65,535, say, is no speed but a sensor that failed.)
+                .filter(|rpm| *rpm <= crate::fans::RPM_RANGE.1)
         })
         .collect()
 }
