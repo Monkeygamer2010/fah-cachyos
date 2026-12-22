@@ -28,7 +28,7 @@ use std::path::Path;
 
 use crate::localtime::{self, Clock, MINUTE, Zone};
 use crate::schedule::{EndAction, IfMissed, Schedules};
-use crate::state::Summary;
+use crate::state::{Summary, Unit};
 use crate::timetable::{self, Change, ChangeKind};
 
 /// The memory file's name, in the tray's state directory.
@@ -89,6 +89,26 @@ impl Doing {
             Doing::Finishing
         } else {
             Doing::Folding
+        }
+    }
+
+    /// The same for the fans, which only matter while something computes: it
+    /// also counts as paused while the client may run none of its work units
+    /// (it waits for idle time, say), and while it finishes and only has
+    /// results left to upload, which can take long.
+    pub fn for_the_fans(summary: &Summary) -> Doing {
+        let doing = Doing::of(summary);
+        let folding = |unit: &&Unit| {
+            let group = summary.groups.iter().find(|group| group.name == unit.group);
+            group.is_some_and(|group| !group.paused)
+        };
+        let units: Vec<&Unit> = summary.units.iter().filter(folding).collect();
+        let waiting = !units.is_empty() && units.iter().all(|unit| !unit.active);
+        let uploading = doing == Doing::Finishing && units.iter().all(|unit| unit.computed);
+        if waiting || uploading {
+            Doing::Paused
+        } else {
+            doing
         }
     }
 
@@ -1049,6 +1069,48 @@ mod tests {
             };
             assert_eq!(test.check(monday(23, 45)).steps, expected, "{edit}");
         }
+    }
+
+    #[test]
+    fn the_fans_only_matter_while_something_computes() {
+        use crate::state::ClientState;
+        // Units as (group, state, why it may not run); the group "a" folds,
+        // "off" is paused.
+        let doing = |finish: bool, units: &[(&str, &str, Option<&str>)]| {
+            let units = units.iter().map(|(group, state, why)| {
+                let mut unit = serde_json::json!({"group": group, "state": state});
+                if let Some(why) = why {
+                    unit["pause_reason"] = (*why).into();
+                }
+                unit
+            });
+            let mut client = ClientState::new();
+            client.apply(serde_json::json!({
+                "info": {}, "config": {},
+                "groups": {
+                    "a": {"config": {"paused": false, "finish": finish}},
+                    "off": {"config": {"paused": true}},
+                },
+                "units": units.collect::<Vec<_>>(),
+            }));
+            Doing::for_the_fans(&client.summary().unwrap())
+        };
+        let run = ("a", "RUN", None);
+        assert_eq!(doing(false, &[run]), Doing::Folding);
+        assert_eq!(doing(true, &[run]), Doing::Finishing);
+        // Between two work units the fans stay up...
+        assert_eq!(doing(false, &[]), Doing::Folding);
+        assert_eq!(doing(false, &[("a", "UPLOAD", None)]), Doing::Folding);
+        assert_eq!(doing(false, &[("a", "ASSIGN", None)]), Doing::Folding);
+        // ...but not after the last one, however long its upload takes.
+        let last = [("a", "UPLOAD", None), ("off", "RUN", Some("Paused"))];
+        assert_eq!(doing(true, &last), Doing::Paused);
+        assert_eq!(doing(true, &[]), Doing::Paused);
+        assert_eq!(doing(true, &[run, last[0]]), Doing::Finishing);
+        // The client itself waits.
+        let waits = ("a", "RUN", Some("Waiting for idle system"));
+        assert_eq!(doing(false, &[waits]), Doing::Paused);
+        assert_eq!(doing(false, &[waits, run]), Doing::Folding);
     }
 
     #[test]

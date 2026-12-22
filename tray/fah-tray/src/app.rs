@@ -1395,7 +1395,7 @@ impl App {
             })
         };
         let input = FanInput {
-            doing: self.client_now().map(|client| client.doing),
+            doing: self.summary().map(|summary| Doing::for_the_fans(&summary)),
             window,
             active: self.schedule_lock.is_some(),
         };
