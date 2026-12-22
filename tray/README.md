@@ -216,8 +216,8 @@ rarely see it, as it runs for a moment every 2 seconds, and only while the
 tray needs readings. The power-state check above still comes first, in the
 tray, so while the GPU sleeps no helper is started at all.
 
-The helper may take 10 seconds. If it fails, crashes or takes longer (it is
-then stopped), that reading counts as failed, as a failed NVML call always
+The helper may take 10 seconds. If it gives no answer (it failed or crashed)
+or takes longer (it is then stopped), that reading counts as failed, as a failed NVML call always
 did: the tooltip says "Auto-pause off: reading the GPU failed: …" until a
 reading works again. (If readings keep failing during a pause, folding goes
 on after the usual delay: better that than a pause that never ends.)
@@ -357,14 +357,18 @@ for a cause while its windows last:
   is not running (schedules never start it)". Changes wait until it runs
   again. They are then checked against the schedules as they are by that
   time: a start still counts if any window is open, and an end if its
-  schedule is still on, whether you renamed it or not. A one-time schedule
-  stays on until its end was made.
+  schedule is still on. (You may rename it or change its times meanwhile,
+  but not both at once: then the tray takes it for another one.) A one-time
+  schedule stays on until its end was made.
 - **Overlapping windows**, of one schedule or several, fold until the last
   of them ends, and that window's end action (Finish or Pause) is used.
   The editor warns about overlaps.
 - **Switching a schedule off** (or deleting it, or turning off "Use
   schedules") during its window does not stop folding; choose Pause or
   Finish for that. Its cause is switched back.
+- **A mistake in the schedule file** stops nothing and changes nothing: the
+  schedules wait until it is fixed. What they missed meanwhile then counts as
+  [missed](#missed-schedules).
 - **Local time**, as the computer's clock shows it. On the days the clocks
   change for daylight saving time, a start in the hour that is skipped
   (2:30 AM when 2:00 becomes 3:00) happens at 3:00, and a time that comes

@@ -61,8 +61,8 @@ To update, see [Updating](docs/INSTALL.md#8-updating).
   started as `fah-tray --read-gpu` (called `fah-tray-gpu` in `ps`), which
   prints the answer and exits, taking anything the library left behind with
   it. The GPU's power state is still checked first, from `/sys`, so no helper
-  starts while the GPU sleeps. A helper that fails, crashes or takes more
-  than 10 seconds (it is then stopped) counts as a failed reading, as before.
+  starts while the GPU sleeps. A helper that gives no answer, or takes more
+  than 10 seconds (it is then stopped), counts as a failed reading, as before.
   What was measured: loading and unloading the library 50 times left 50
   eventfds open, and with the library kept loaded 2; all-smi, another GPU
   monitor, saw the same with driver 580.178.04
@@ -100,6 +100,13 @@ To update, see [Updating](docs/INSTALL.md#8-updating).
   open. Finish as the answer to a missed start says that a paused client has
   nothing to finish. A missed Finish is no longer taken as done while one
   group still folds beside an auto-paused one.
+- **Schedules, smaller things:** a mistake in the schedule file for a moment
+  no longer folds over your pause or loses a question's answer, and an end
+  during it counts as missed. Changing only a schedule's cause no longer
+  starts folding. An answer given while the client is stopped is asked for
+  again, not lost. What you change while the logged-out runner is still busy,
+  just after logging in, now counts. Two schedules never get the same name
+  ("Weekdays (2)").
 - Waking up from sleep no longer drops the connection to the client for a
   second. "Start the tray at login" shows a change made in System Settings.
   While you are logged out, the journal no longer gets the same line about
