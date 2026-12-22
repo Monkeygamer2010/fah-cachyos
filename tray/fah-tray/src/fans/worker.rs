@@ -1675,7 +1675,7 @@ impl Worker {
         if self.speeds_at != Some(now) {
             self.read_speeds(now);
         }
-        if self.silent.is_none() && due(self.asked_at, READ_EVERY_OPEN, now) {
+        if due(self.asked_at, READ_EVERY_OPEN, now) {
             let _ = self.ask(now);
         }
     }

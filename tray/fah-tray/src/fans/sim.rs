@@ -917,6 +917,15 @@ fn settings_show_what_is_wanted_said_and_real() {
         now(&mut laptop, 12)[0],
         "The tray wants: the fans go back to automatic"
     );
+    // DAMX stops, and answers again.
+    laptop.run(60);
+    laptop.machine().down = true;
+    assert_eq!(
+        now(&mut laptop, 14)[1],
+        "DAMX says: nothing (DAMX's daemon is not running)"
+    );
+    laptop.machine().down = false;
+    assert_eq!(now(&mut laptop, 14)[1], "DAMX says: automatic");
     // Nothing of that while the window is closed.
     laptop.worker.set_watched(false);
     assert_eq!(now(&mut laptop, 30), [""; 0]);
