@@ -944,9 +944,9 @@ directory:
 makepkg -si
 ```
 
-makepkg clones this repository and builds **the last commit of the branch you
-have checked out**, so commit any changes first. What gets installed is
-always a commit you can point to.
+This builds **the commit you have checked out**, on a branch or not, so
+commit any changes first. What gets installed is always a commit you can
+point to.
 
 The PKGBUILD finds the repository through its own location (`$startdir`).
 That means plain `makepkg` works, but clean-chroot tools

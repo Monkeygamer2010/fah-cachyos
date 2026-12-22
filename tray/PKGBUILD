@@ -1,9 +1,8 @@
 # fah-tray: KDE Plasma system tray icon for the Folding@home client.
 #
-# Builds the code in this repository: makepkg clones the repository this
-# directory belongs to and builds the last commit of the branch that is
-# checked out there. Commit your changes before running makepkg. See
-# README.md.
+# Builds the code in this repository: the last commit that is checked out
+# there (prepare() fetches it). Commit your changes before running makepkg.
+# See README.md.
 #
 # The Rust code is in fah-tray/, not next to this file, because makepkg uses
 # ./src as its build directory and empties it with -C (and -c). A Cargo
@@ -37,17 +36,19 @@ provides=(fah-tray)
 conflicts=(fah-tray)
 makedepends=(cargo git)
 optdepends=('nvidia-utils: auto-pause when another program uses the NVIDIA GPU (libnvidia-ml.so)')
-# The repository root, one level above this directory. namcap reports this
-# as "File referenced in $startdir"; it is unavoidable for a PKGBUILD that
-# builds the repository it lives in (see README.md). The commit is named,
-# because makepkg would otherwise keep building the branch of the first
-# build after you switched to another one.
-source=("fah-cachyos::git+file://${startdir%/*}#commit=$(git -C "$startdir" rev-parse HEAD)")
-# It changes with every commit, so there is nothing fixed to check against.
-sha256sums=('SKIP')
 
 prepare() {
-  cd fah-cachyos/tray/fah-tray
+  # The commit that is checked out in the repository this file is in, one
+  # level above this directory. Not as a source=(): makepkg would keep a copy
+  # of the repository and update only its branches and tags, so a commit that
+  # is on none would be missing. namcap reports this as "File referenced in
+  # $startdir"; that is unavoidable for a PKGBUILD that builds the repository
+  # it lives in (see README.md).
+  [[ -d repository ]] || git init -q repository
+  git -C repository fetch -q --depth=1 "file://${startdir%/*}" HEAD
+  git -C repository checkout -qf FETCH_HEAD
+
+  cd repository/tray/fah-tray
 
   # Keep pkgver and Cargo.toml in step.
   if ! grep -qx "version = \"$pkgver\"" Cargo.toml; then
@@ -62,14 +63,14 @@ prepare() {
 }
 
 build() {
-  cd fah-cachyos/tray/fah-tray
+  cd repository/tray/fah-tray
   export RUSTUP_TOOLCHAIN=stable
   export CARGO_TARGET_DIR=target
   cargo build --frozen --release --all-features
 }
 
 check() {
-  cd fah-cachyos/tray/fah-tray
+  cd repository/tray/fah-tray
   export RUSTUP_TOOLCHAIN=stable
   export CARGO_TARGET_DIR=target
   # Unit tests only; the live test needs a running client (see README.md).
@@ -83,7 +84,7 @@ check() {
 }
 
 package() {
-  cd fah-cachyos/tray
+  cd repository/tray
   install -Dm755 fah-tray/target/release/fah-tray -t "$pkgdir/usr/bin/"
   install -Dm644 fah-tray.desktop -t "$pkgdir/usr/share/applications/"
   install -Dm644 fah-tray-autostart.desktop "$pkgdir/etc/xdg/autostart/fah-tray.desktop"
