@@ -4636,6 +4636,41 @@ mod tests {
     }
 
     #[test]
+    fn measuring_is_refused_while_the_tray_has_the_fans_up() {
+        // On asusctl, measuring on another profile than the one the tray
+        // holds would leave two put-backs to remember, and there is one.
+        let mut rig = Rig::new(Some(Goal::Max));
+        rig.state.lock().unwrap().profile = Some("balanced".to_string());
+        rig.doing(Doing::Folding);
+        rig.run_for(10);
+        rig.state.lock().unwrap().profile = Some("performance".to_string());
+        let held = rig.worker.memory.held.clone().expect("up");
+        let sets = rig.sets().len();
+        let notices = measure_notices(&mut rig, |_| {});
+        assert_eq!(notices[0].title, "Fan speeds not measured");
+        assert!(
+            notices[0].body.contains("pause folding first"),
+            "{notices:?}"
+        );
+        assert_eq!(rig.sets().len(), sets, "nothing changed");
+        assert_eq!(rig.worker.memory.held, Some(held));
+        // The settings window says so before you ask.
+        assert!(rig.worker.view().cannot_measure.is_some());
+    }
+
+    #[test]
+    fn measuring_looks_for_the_sensors_again() {
+        let mut rig = Rig::new(None);
+        rig.worker.ensure_app(rig.now, true);
+        assert_eq!(rig.worker.sensors.len(), 2);
+        // The GPU fan's sensor goes away after the app was found.
+        std::fs::remove_file(rig.dir.path().join("hwmon/hwmon0/fan2_input")).unwrap();
+        let titles = measure_with(&mut rig, |_| {});
+        assert_eq!(titles, ["Fan speeds measured"]);
+        assert_eq!(rig.worker.view().table.len(), 1, "one fan measured");
+    }
+
+    #[test]
     fn a_table_is_not_used_once_its_sensor_is_gone() {
         let mut rig = Rig::new(Some(Goal::Rpm(3500)));
         rig.measured();
