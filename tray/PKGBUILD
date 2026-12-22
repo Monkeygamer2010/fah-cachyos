@@ -44,8 +44,12 @@ prepare() {
   # is on none would be missing. namcap reports this as "File referenced in
   # $startdir"; that is unavoidable for a PKGBUILD that builds the repository
   # it lives in (see README.md).
-  [[ -d repository ]] || git init -q repository
-  git -C repository fetch -q --depth=1 "file://${startdir%/*}" HEAD
+  # "git init" also completes a folder that a broken-off run left half made,
+  # and the ceiling keeps git from ever taking the repository around this
+  # folder for it: "checkout -f" there would overwrite your work.
+  export GIT_CEILING_DIRECTORIES="$srcdir"
+  git init -q repository
+  git -C repository fetch -q --depth=1 "${startdir%/*}" HEAD
   git -C repository checkout -qf FETCH_HEAD
 
   cd repository/tray/fah-tray
