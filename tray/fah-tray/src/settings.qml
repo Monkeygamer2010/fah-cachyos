@@ -553,11 +553,22 @@ ApplicationWindow {
                         required property int index
                         readonly property var program: root.s.auto_pause.ignore.using_gpu[index]
                                                        || { name: "", text: "" }
+                        // The program shown when the button went down: a new
+                        // reading may put another one in this row before it
+                        // comes up again.
+                        property string held: ""
+                        function hold() { held = program.name }
+                        function chosen() { return held || program.name }
                         spacing: 8
                         Label { text: parent.program.text; Layout.preferredWidth: 220 }
                         Button {
                             text: "Ignore"
-                            onClicked: root.send({ ignore_add: parent.program.name })
+                            onPressed: parent.hold()
+                            onCanceled: parent.held = ""
+                            onClicked: {
+                                root.send({ ignore_add: parent.chosen() })
+                                parent.held = ""
+                            }
                         }
                     }
                 }
@@ -804,6 +815,14 @@ ApplicationWindow {
             program.text = program.name + " (99%)"
         s = news
         console.log("FAH-TRAY-SELFTEST program rows kept: " + (row === programList.itemAt(0)))
+        // Another program in the row while its button is held down.
+        const pressed = row.program.name
+        row.hold()
+        const others = JSON.parse(lastText)
+        others.auto_pause.ignore.using_gpu[0] = { name: "other", text: "other (50%)" }
+        s = others
+        console.log("FAH-TRAY-SELFTEST ignores the program pressed: " + (row.chosen() === pressed))
+        s = news
         selfTestNow()
         if (ignoreList.count > 0 && ignoreSection.enabled) {
             const last = ignoreList.itemAt(ignoreList.count - 1)
