@@ -1708,9 +1708,10 @@ impl App {
                 return self.open_editor(Target::Add, editor::new_schedule());
             }
             MenuAction::AddPreset(preset) => {
-                let schedule = preset_schedule(preset);
+                let mut schedule = preset_schedule(preset);
                 // Clicked twice: once is enough.
                 if !new.list.contains(&schedule) {
+                    schedule.name = schedule::free_name(schedule.name, &new.list);
                     new.list.push(schedule);
                 }
                 new.on = true;
@@ -1835,7 +1836,7 @@ impl App {
                 self.schedule_modified = None;
             }
         }
-        let schedule = match result {
+        let mut schedule = match result {
             Ok(Some(schedule)) => schedule,
             Ok(None) => return self.log.write("schedule editor closed without saving"),
             Err(problem) => {
@@ -1851,6 +1852,7 @@ impl App {
         let mut new = self.schedules.clone();
         match target {
             Target::Add => {
+                schedule.name = schedule::free_name(schedule.name, &new.list);
                 new.list.push(schedule);
                 new.on = true;
             }
@@ -1860,14 +1862,20 @@ impl App {
                 new.list.retain(|old| {
                     !(old.date.is_some() && !old.on && old.name.starts_with("Fold until "))
                 });
+                schedule.name = schedule::free_name(schedule.name, &new.list);
                 new.list.push(schedule);
                 new.on = true;
             }
-            Target::Edit { index, name } => match find(&mut new, index, &name) {
-                Some(old) => *old = schedule,
+            Target::Edit { index, name } => {
                 // Deleted or renamed meanwhile (by hand): keep the edit.
-                None => new.list.push(schedule),
-            },
+                let found = find(&mut new, index, &name).is_some();
+                let at = if found { index } else { new.list.len() };
+                if found {
+                    new.list.remove(index);
+                }
+                schedule.name = schedule::free_name(schedule.name, &new.list);
+                new.list.insert(at, schedule);
+            }
         }
         self.use_schedules(new);
     }
@@ -1890,6 +1898,9 @@ impl App {
         // What the background runner did while you were logged out.
         for report in std::mem::take(&mut self.memory.reports) {
             (self.notify)("Missed schedule", &report, "fah-tray-folding");
+        }
+        if self.schedule_problem.is_some() {
+            return; // Everything waits until the mistake is fixed.
         }
         let situation = Situation {
             zone: &*zone,
@@ -1923,8 +1934,13 @@ impl App {
         self.schedule_lock = Some(lock);
         self.waiting_for_lock = false;
         if let Some(dir) = &self.paths.state_dir {
+            // An edit made while the runner was still at it counts.
+            let edited = self.memory.pending.take();
+            let linger = self.memory.linger_by_tray;
             self.memory = scheduler::load_memory(&dir.join(MEMORY_FILE));
             self.saved_memory = self.memory.clone();
+            self.memory.pending = edited.or(self.memory.pending.take());
+            self.memory.linger_by_tray |= linger;
         }
         // The runner may have changed the schedule file too.
         self.schedule_modified = None;
@@ -1968,19 +1984,21 @@ impl App {
             return;
         }
         self.schedule_modified = modified;
-        let (new, problem) = match schedule::load(&path, &self.causes) {
-            Ok(new) => (new, None),
-            Err(problem) => (not_used(), Some(problem)),
-        };
-        match &problem {
-            Some(problem) => self
-                .log
-                .write(&format!("the schedule file has a mistake: {problem}")),
-            None => self.log.write("the schedule file was changed: read again"),
+        match schedule::load(&path, &self.causes) {
+            Ok(new) => {
+                self.log.write("the schedule file was changed: read again");
+                scheduler::schedules_edited(&mut self.memory, &self.schedules, &new, zone, now);
+                self.schedules = new;
+                self.schedule_problem = None;
+            }
+            // Not used, but the last good schedules are kept to compare with
+            // once the mistake is fixed.
+            Err(problem) => {
+                self.log
+                    .write(&format!("the schedule file has a mistake: {problem}"));
+                self.schedule_problem = Some(problem);
+            }
         }
-        scheduler::schedules_edited(&mut self.memory, &self.schedules, &new, zone, now);
-        self.schedules = new;
-        self.schedule_problem = problem;
     }
 
     /// Carries out what a check (or an answer) decided.
@@ -2041,6 +2059,16 @@ impl App {
             Act::Fold if auto_paused => {
                 // A Finish from before no longer applies after the resume.
                 self.set_finishing_of_our_groups(false);
+                // The groups that auto-pause does not hold fold now.
+                for group in summary.groups {
+                    if !self
+                        .paused_groups
+                        .iter()
+                        .any(|ours| ours.name == group.name)
+                    {
+                        self.send(FoldState::Fold, Some(group.name));
+                    }
+                }
             }
             Act::Fold => {
                 if let Some(auto_pause) = self.auto_pause.as_mut()
@@ -2106,7 +2134,7 @@ impl App {
             for group in &mut summary.groups {
                 if group.name == ours.name {
                     group.paused = false;
-                    group.finishing = ours.finishing;
+                    group.finishing |= ours.finishing;
                 }
             }
         }
@@ -2222,7 +2250,8 @@ impl App {
         let Some(dir) = &self.paths.state_dir else {
             return;
         };
-        if self.memory == self.saved_memory {
+        // Without the lock, the runner is the one that writes it.
+        if self.memory == self.saved_memory || self.schedule_lock.is_none() {
             return;
         }
         let mut without_the_time = self.memory.clone();
@@ -2518,7 +2547,7 @@ fn change_words(kind: ChangeKind, cause: &Option<String>, when: String) -> Strin
         ChangeKind::Start => format!("start folding at {when}"),
         ChangeKind::Cause => format!("switch to {cause_name} at {when}"),
         ChangeKind::End(action) => format!("{} at {when}", action.name()),
-        ChangeKind::Released => format!("a change at {when}"),
+        ChangeKind::CauseOnly => format!("a change at {when}"),
     }
 }
 
@@ -3385,6 +3414,290 @@ mod tests {
         // Both finish now: that is one for all.
         change(&mut app, json!(["groups", "", "config", "finish", true]));
         assert_eq!(doing(&app), Doing::Finishing);
+    }
+
+    #[test]
+    fn an_edit_made_while_the_runner_holds_the_lock_counts() {
+        let dir = TempDir::new("brk-lock-edit");
+        let paths = paths_in(&dir);
+        schedule::save(
+            &Schedules::default(),
+            paths.schedule_file.as_deref().unwrap(),
+        )
+        .unwrap();
+        let (mut app, commands, _control) = new_app_with(quick_config(), paths);
+        app.take_schedule_lock = lock_taken;
+        app.test_time = Some(monday(10, 0));
+        let recording: serde_json::Value = serde_json::from_str(RECORDING).unwrap();
+        connect(&mut app, recording["initial"].clone()); // paused
+        sent(&commands);
+        // You add "Every day, 6 AM to 11 PM" just after logging in, while the
+        // runner still holds the lock (now up to 20 s for the fans).
+        app.handle(Event::Menu(MenuAction::AddPreset(Preset::EveryDay)));
+        tick_at(&mut app, monday(10, 0) + 1);
+        app.take_schedule_lock = ScheduleLock::for_tests;
+        tick_at(&mut app, monday(10, 0) + 2);
+        tick_at(&mut app, monday(10, 0) + 3);
+        assert_eq!(states(&commands), vec![to_all(FoldState::Fold)]);
+    }
+
+    #[test]
+    fn quitting_before_the_lock_keeps_what_the_runner_remembers() {
+        let dir = TempDir::new("brk-lock-quit");
+        let paths = paths_in(&dir);
+        schedule::save(&every_day(), paths.schedule_file.as_deref().unwrap()).unwrap();
+        let memory = Memory {
+            last_checked: Some(monday(9, 59)),
+            cause_before: Some("any".into()),
+            cause_set: Some("cancer".into()),
+            linger_by_tray: true,
+            reports: vec!["Missed the 6:00 AM start: folding now".into()],
+            ..Memory::default()
+        };
+        remembered(&dir, &memory);
+        let (mut app, _commands, _control) = new_app_with(quick_config(), paths.clone());
+        app.take_schedule_lock = lock_taken;
+        app.test_time = Some(monday(10, 0));
+        let recording: serde_json::Value = serde_json::from_str(RECORDING).unwrap();
+        connect(&mut app, recording["initial"].clone());
+        // An edit that covers now, then log out before the runner is done.
+        app.handle(Event::Menu(MenuAction::SchedulesOn(false)));
+        app.handle(Event::Menu(MenuAction::SchedulesOn(true)));
+        app.finish();
+        let after = scheduler::load_memory(&paths.state_dir.unwrap().join(MEMORY_FILE));
+        assert!(
+            after.linger_by_tray && after.cause_set.is_some() && !after.reports.is_empty(),
+            "{after:?}"
+        );
+    }
+
+    #[test]
+    fn a_mistake_for_a_moment_does_not_answer_a_question() {
+        let dir = TempDir::new("brk-mistake-ask");
+        let paths = paths_in(&dir);
+        schedule::save(&every_day(), paths.schedule_file.as_deref().unwrap()).unwrap();
+        remembered(
+            &dir,
+            &Memory {
+                last_checked: Some(monday(5, 0)),
+                ..Memory::default()
+            },
+        );
+        let (mut app, commands) = scheduled_app(&dir, &every_day(), monday(7, 0), PAUSED);
+        tick_at(&mut app, monday(7, 0) + 1);
+        assert_eq!(QUESTIONS.with(|list| list.take()).len(), 1);
+        // A typo in the file, put right a minute later. The question is open.
+        let file = paths.schedule_file.unwrap();
+        let good = std::fs::read_to_string(&file).unwrap();
+        std::fs::write(&file, format!("{good}\nx")).unwrap();
+        tick_at(&mut app, monday(7, 1));
+        std::fs::write(&file, good).unwrap();
+        tick_at(&mut app, monday(7, 2));
+        assert_eq!(states(&commands), vec![], "folds without your answer");
+    }
+
+    #[test]
+    fn a_mistake_for_a_moment_does_not_undo_your_pause() {
+        let dir = TempDir::new("brk-mistake-pause");
+        let (mut app, commands) = scheduled_app(&dir, &every_day(), monday(10, 0), PAUSED);
+        tick_at(&mut app, monday(10, 1));
+        assert_eq!(states(&commands), vec![]);
+        let file = paths_in(&dir).schedule_file.unwrap();
+        let good = std::fs::read_to_string(&file).unwrap();
+        std::fs::write(&file, format!("{good}\nx")).unwrap();
+        tick_at(&mut app, monday(10, 2));
+        std::fs::write(&file, good).unwrap();
+        tick_at(&mut app, monday(10, 3));
+        assert_eq!(states(&commands), vec![], "folds although you paused");
+    }
+
+    #[test]
+    fn an_end_during_a_mistake_is_missed_not_lost() {
+        let dir = TempDir::new("brk-mistake-end");
+        let (mut app, commands) = scheduled_app(&dir, &every_day(), monday(22, 50), FOLDING);
+        tick_at(&mut app, monday(22, 51));
+        let file = paths_in(&dir).schedule_file.unwrap();
+        let good = std::fs::read_to_string(&file).unwrap();
+        std::fs::write(&file, format!("{good}\nx")).unwrap();
+        tick_at(&mut app, monday(22, 58));
+        tick_at(&mut app, monday(23, 0));
+        std::fs::write(&file, good).unwrap();
+        tick_at(&mut app, monday(23, 3));
+        tick_at(&mut app, monday(23, 4));
+        // Made, or asked about as missed: but not nothing at all.
+        let asked = QUESTIONS.with(|list| list.take()).len();
+        assert_eq!(states(&commands).len() + asked, 1);
+    }
+
+    #[test]
+    fn switching_a_schedule_off_does_not_undo_your_pause() {
+        let dir = TempDir::new("brk-off-folds");
+        let mut all = every_day();
+        let mut b = repeating("Cancer", &Weekday::ALL, &[window("12:00", "18:00")]);
+        b.cause = Some("cancer".into());
+        all.list.push(b);
+        let (mut app, commands) = scheduled_app(&dir, &all, monday(13, 0), PAUSED);
+        tick_at(&mut app, monday(13, 1));
+        assert_eq!(states(&commands), vec![]);
+        app.handle(Event::Menu(MenuAction::ScheduleOn {
+            index: 1,
+            name: "Cancer".into(),
+            on: false,
+        }));
+        tick_at(&mut app, monday(13, 2));
+        assert_eq!(states(&commands), vec![], "folds although you paused");
+    }
+
+    fn two_groups_one_held(default_paused: bool) -> (App, Receiver<Command>, Instant) {
+        let t = Instant::now();
+        let (mut app, commands, _control) = app_with_gpu_control(1);
+        if default_paused {
+            change(&mut app, json!(["groups", "", "config", "paused", true]));
+        }
+        change(
+            &mut app,
+            json!(["groups", "gpu", {"config": {"paused": false, "finish": false}}]),
+        );
+        app.handle_at(gpu(&[]), t);
+        app.handle_at(gpu(&[("steam", 50)]), t);
+        if !default_paused {
+            change(&mut app, json!(["groups", "", "config", "paused", true]));
+        }
+        change(&mut app, json!(["groups", "gpu", "config", "paused", true]));
+        app.handle_at(gpu(&[("steam", 50)]), t + secs(2));
+        (app, commands, t)
+    }
+
+    #[test]
+    fn a_finish_set_during_our_pause_counts_for_the_schedules() {
+        let (mut app, _commands, t) = two_groups_one_held(true);
+        // Finish, in Web Control, while the game runs: resume() keeps it.
+        change(&mut app, json!(["groups", "gpu", "config", "finish", true]));
+        app.handle_at(gpu(&[("steam", 50)]), t + secs(4));
+        assert_eq!(app.client_for_schedules().unwrap().doing, Doing::Finishing);
+    }
+
+    #[test]
+    fn a_window_start_folds_the_groups_auto_pause_does_not_hold() {
+        let (mut app, commands, t) = two_groups_one_held(true);
+        sent(&commands);
+        app.scheduled(Act::Fold); // a window starts while the game runs
+        app.handle_at(gpu(&[]), t + secs(6));
+        let sent = sent(&commands);
+        assert!(
+            sent.contains(&command(FoldState::Fold, "")) || sent.contains(&to_all(FoldState::Fold)),
+            "{sent:?}"
+        );
+    }
+
+    #[test]
+    fn schedules_see_a_deleted_group_a_resume_and_your_pause() {
+        let (mut app, _commands, t) = two_groups_one_held(false);
+        let doing = |app: &App| app.client_for_schedules().unwrap().doing;
+        assert_eq!(doing(&app), Doing::Folding);
+        // "gpu" is deleted: the default group is still ours.
+        change(&mut app, json!(["groups", "gpu", null]));
+        assert_eq!(doing(&app), Doing::Folding);
+        // The game ends; the client does not follow at once.
+        app.handle_at(gpu(&[]), t + secs(6));
+        assert_eq!(doing(&app), Doing::Folding, "resuming");
+        app.handle_at(ping(), t + secs(20));
+        assert_eq!(doing(&app), Doing::Folding, "second try");
+        app.handle_at(Event::Menu(MenuAction::Pause), t + secs(21));
+        assert_eq!(doing(&app), Doing::Paused, "you paused");
+    }
+
+    #[test]
+    fn a_finishing_group_we_hold_or_resume_counts_as_finishing() {
+        let t = Instant::now();
+        let (mut app, _commands, _control) = app_with_gpu_control(1);
+        let doing = |app: &App| app.client_for_schedules().unwrap().doing;
+        change(&mut app, json!(["groups", "", "config", "finish", true]));
+        app.handle_at(gpu(&[("steam", 50)]), t);
+        // Our pause arrives; the client forgets the Finish, the tray does not.
+        change(&mut app, json!(["groups", "", "config", "finish", false]));
+        change(&mut app, json!(["groups", "", "config", "paused", true]));
+        assert_eq!(doing(&app), Doing::Finishing, "held");
+        app.handle_at(gpu(&[]), t + secs(6));
+        assert_eq!(doing(&app), Doing::Finishing, "resuming, not folding yet");
+        app.handle_at(ping(), t + secs(20));
+        assert_eq!(doing(&app), Doing::Finishing, "second try");
+    }
+
+    #[test]
+    fn a_mistake_for_a_moment_does_not_lose_your_answer() {
+        let dir = TempDir::new("mistake-answer");
+        let last = Memory {
+            last_checked: Some(monday(22, 0)),
+            ..Memory::default()
+        };
+        remembered(&dir, &last);
+        let (mut app, commands) = scheduled_app(&dir, &every_day(), monday(23, 30), FOLDING);
+        tick_at(&mut app, monday(23, 30) + 1);
+        let questions = QUESTIONS.with(|list| list.take());
+        assert_eq!(questions.len(), 1);
+        let file = paths_in(&dir).schedule_file.unwrap();
+        let good = fs::read_to_string(&file).unwrap();
+        fs::write(&file, format!("{good}\nx")).unwrap();
+        tick_at(&mut app, monday(23, 31));
+        fs::write(&file, good).unwrap();
+        tick_at(&mut app, monday(23, 32));
+        // The question is still on the screen; you choose Apply.
+        bodies();
+        app.handle(Event::MissedAnswer {
+            at: questions[0].at,
+            choice: Some(IfMissed::Apply),
+        });
+        assert_eq!(
+            (states(&commands), bodies().len()),
+            (vec![to_all(FoldState::Finish)], 1)
+        );
+    }
+
+    #[test]
+    fn an_answer_while_the_client_is_stopped_is_not_lost() {
+        let dir = TempDir::new("answer-stopped");
+        let last = Memory {
+            last_checked: Some(monday(22, 0)),
+            ..Memory::default()
+        };
+        remembered(&dir, &last);
+        let (mut app, commands) = scheduled_app(&dir, &every_day(), monday(23, 30), FOLDING);
+        tick_at(&mut app, monday(23, 30) + 1);
+        let at = QUESTIONS.with(|list| list.take())[0].at;
+        let client = app.state.to_json();
+        app.handle(Event::ClientDisconnected); // on battery, say
+        bodies();
+        app.handle(Event::MissedAnswer {
+            at,
+            choice: Some(IfMissed::Apply),
+        });
+        connect(&mut app, client);
+        tick_at(&mut app, monday(23, 32));
+        // Finished now, or asked again: but not nothing at all.
+        let asked = QUESTIONS.with(|list| list.take()).len();
+        assert_eq!(states(&commands).len() + bodies().len() + asked, 1);
+    }
+
+    #[test]
+    fn another_cause_in_the_editor_does_not_undo_your_pause() {
+        let dir = TempDir::new("cause-edit");
+        let (mut app, commands) = scheduled_app(&dir, &every_day(), monday(10, 0), PAUSED);
+        tick_at(&mut app, monday(10, 1));
+        sent(&commands);
+        let mut schedule = every_day().list.remove(0);
+        let target = Target::Edit {
+            index: 0,
+            name: schedule.name.clone(),
+        };
+        schedule.cause = Some("cancer".to_string());
+        app.handle(Event::EditorDone {
+            target,
+            result: Ok(Some(schedule)),
+            causes: vec![],
+        });
+        tick_at(&mut app, monday(10, 2));
+        assert_eq!(states(&commands), vec![], "folds although you paused");
     }
 
     // --- The pause file and asking again -------------------------------------

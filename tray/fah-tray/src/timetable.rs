@@ -80,9 +80,10 @@ pub enum ChangeKind {
     Cause,
     /// The last window ends: finish or pause.
     End(EndAction),
-    /// Only in the memory file of tray 0.5.0 and older, which noted an edit
-    /// this way. Nothing is to be done for it.
-    Released,
+    /// The schedules were edited, and only the cause they ask for changed.
+    /// (Its name in the memory file is from tray 0.5.0.)
+    #[serde(rename = "released")]
+    CauseOnly,
 }
 
 /// A moment where what the schedules want changes.
@@ -456,7 +457,7 @@ mod tests {
                     ChangeKind::Start => "start".to_string(),
                     ChangeKind::Cause => "cause".to_string(),
                     ChangeKind::End(action) => format!("end {}", action.key()),
-                    ChangeKind::Released => "released".to_string(),
+                    ChangeKind::CauseOnly => "released".to_string(),
                 };
                 match &change.cause {
                     Some(cause) => format!("{when} {what} {cause}"),
