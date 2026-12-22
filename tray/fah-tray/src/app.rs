@@ -1268,6 +1268,7 @@ impl App {
                 window.stop = stop;
                 self.window = Some(window);
                 self.log.write("opening the settings window");
+                self.fans_are_watched(true);
             }
             Err(problem) => {
                 remove_window_files(&window.start);
@@ -1323,6 +1324,7 @@ impl App {
                 if let Some(window) = self.window.take() {
                     remove_window_files(&window.start);
                 }
+                self.fans_are_watched(false);
                 match problem {
                     None => self.log.write("settings window closed"),
                     Some(problem) => self.window_failed(&problem),
@@ -1377,6 +1379,14 @@ impl App {
         self.log.write(&format!("fans: {action:?}"));
         if let Some(fans) = &self.fans {
             let _ = fans.send(message);
+        }
+    }
+
+    /// Tells the fan thread whether the settings window, which shows what
+    /// the fans do, is open.
+    fn fans_are_watched(&self, watched: bool) {
+        if let Some(fans) = &self.fans {
+            let _ = fans.send(ToFans::Watched(watched));
         }
     }
 
@@ -5384,6 +5394,7 @@ mod tests {
                 goal: Goal::Max,
                 app: "DAMX".to_string(),
                 until: None,
+                rpm: vec![6100, 5900],
             },
             notice: Some(Notice {
                 title: "Fans not put back".to_string(),
@@ -5396,7 +5407,7 @@ mod tests {
         let view = app.view();
         assert!(
             view.lines
-                .contains(&"Fans: Max (DAMX) while folding".to_string()),
+                .contains(&"Fans: Max (DAMX) while folding: 6,100 and 5,900 RPM".to_string()),
             "{:?}",
             view.lines
         );
@@ -5480,7 +5491,7 @@ mod tests {
         );
         assert!(inputs[1].starts_with(" folds; no schedule window"), "{log}");
         assert!(
-            inputs[2].starts_with(" is paused; no schedule window"),
+            inputs[2].starts_with(" computes nothing now; no schedule window"),
             "{log}"
         );
         assert!(

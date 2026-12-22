@@ -23,10 +23,12 @@
 //! automatic; 1 to 100 are custom levels in 1% steps. The daemon checks
 //! `0 <= cpu <= 100`, so numbers must be sent as numbers.
 //!
-//! What it reports as fan_speed is the last value written through the
-//! driver, kept in memory (0,0 after the driver loads), not a measurement:
-//! it cannot show that the firmware reset the fans, e.g. after suspend. The
-//! real speed comes from the driver's hwmon sensors (rpm.rs).
+//! What it reports as fan_speed is the last value the driver was given,
+//! kept in memory (0,0 after the driver loads), not a measurement: it says
+//! nothing about what the firmware made of it, or did later. And when the
+//! daemon cannot read it, it says 0,0, which is automatic. So the tray also
+//! looks at the real speed (follow.rs), which comes from the driver's hwmon
+//! sensors (rpm.rs).
 //!
 //! In the Quiet and Low-power profiles the driver sets automatic, and
 //! DAMX's window hides Max and manual fan control in Quiet. The tray does
@@ -50,9 +52,6 @@ const TIME_LIMIT: Duration = Duration::from_secs(5);
 /// Replies larger than this are not DAMX's (get_all_settings is a few
 /// hundred bytes).
 const LONGEST_REPLY: usize = 1024 * 1024;
-
-/// The profiles in which the fans are left alone.
-const QUIET_PROFILES: [&str; 2] = ["quiet", "low-power"];
 
 /// DAMX's daemon, reached through its socket.
 pub struct Damx {
@@ -242,16 +241,7 @@ impl FanApp for Damx {
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string();
-        let hold_off = QUIET_PROFILES.contains(&profile.as_str()).then(|| {
-            format!(
-                "DAMX is in its {} profile, which keeps the fans quiet",
-                if profile == "quiet" {
-                    "Quiet"
-                } else {
-                    "Low-power"
-                }
-            )
-        });
+        let hold_off = self.quiet_in(&profile);
         let version = data
             .get("version")
             .and_then(Value::as_str)
@@ -270,6 +260,17 @@ impl FanApp for Damx {
         // Numbers, not text: the daemon compares them with 0 and 100.
         self.request("set_fan_speed", json!({ "cpu": cpu, "gpu": gpu }))
             .map(|_| ())
+    }
+
+    fn quiet_in(&self, profile: &str) -> Option<String> {
+        let name = match profile {
+            "quiet" => "Quiet",
+            "low-power" => "Low-power",
+            _ => return None,
+        };
+        Some(format!(
+            "DAMX is in its {name} profile, which keeps the fans quiet"
+        ))
     }
 
     fn fan_count(&self) -> usize {

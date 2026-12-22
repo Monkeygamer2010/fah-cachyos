@@ -31,6 +31,7 @@ use std::os::unix::net::{SocketAddr, UnixListener};
 use std::process::Command as Program;
 use std::sync::mpsc::Sender;
 use std::thread;
+use std::time::{Duration, Instant};
 
 use crate::causes;
 use crate::client::{self, Command, FoldState};
@@ -112,24 +113,8 @@ pub fn run() -> i32 {
                 ),
             );
             // Fans the tray turned up still go back: with no window and no
-            // client, nothing wants them up and nothing new goes up. Its
-            // notices are kept for the tray at the next login, as below.
-            let notices: Vec<String> = check_fans(&paths, &state_dir, None, None)
-                .into_iter()
-                .inspect(|line| say(Level::Notice, &format!("fans: {line}")))
-                .filter_map(|line| line.strip_prefix("NOTICE ").map(str::to_string))
-                .collect();
-            if !notices.is_empty() {
-                let memory_file = state_dir.join(scheduler::MEMORY_FILE);
-                let mut memory = scheduler::load_memory(&memory_file);
-                memory.reports.extend(notices);
-                if let Err(error) = scheduler::save_memory(&memory, &memory_file) {
-                    say(
-                        Level::Warning,
-                        &format!("cannot save {}: {error}", memory_file.display()),
-                    );
-                }
-            }
+            // client, nothing wants them up and nothing new goes up.
+            fans_and_reports(&paths, &state_dir, None, None);
             return 1;
         }
     };
@@ -173,21 +158,6 @@ pub fn run() -> i32 {
         memory.reports.push(report);
     }
 
-    // The fans, as the tray would: one check (fans/worker.rs).
-    let window = crate::timetable::wanted_at(&schedules, &zone, situation.now).map(|folding| {
-        crate::fans::plan::WindowNow {
-            fans: folding.fans,
-            until: folding.fans_until,
-            schedule: folding.fans_schedule,
-        }
-    });
-    for line in check_fans(&paths, &state_dir, window, client.as_ref()) {
-        say(Level::Notice, &format!("fans: {line}"));
-        if let Some(notice) = line.strip_prefix("NOTICE ") {
-            memory.reports.push(notice.to_string());
-        }
-    }
-
     if outcome.schedules_changed
         && let Err(error) = schedule::save(&schedules, &schedule_file)
     {
@@ -202,10 +172,50 @@ pub fn run() -> i32 {
             &format!("cannot save {}: {error}", memory_file.display()),
         );
     }
+
+    // The fans, as the tray would (fans/worker.rs). Last: that can take a
+    // while, and what the schedules did is on the disk by now.
+    let window = crate::timetable::wanted_at(&schedules, &zone, situation.now).map(|folding| {
+        crate::fans::plan::WindowNow {
+            fans: folding.fans,
+            until: folding.fans_until,
+            schedule: folding.fans_schedule,
+        }
+    });
+    let doing = connection.as_ref().and_then(|(_, state)| fans_doing(state));
+    fans_and_reports(&paths, &state_dir, window, doing);
     0
 }
 
-/// One fan check while you are logged out, if the fans matter at all: a
+/// Checks the fans (check_fans), writes what it did to the journal and keeps
+/// its notices for the tray, which shows them at the next login.
+fn fans_and_reports(
+    paths: &Paths,
+    state_dir: &std::path::Path,
+    window: Option<crate::fans::plan::WindowNow>,
+    doing: Option<Doing>,
+) {
+    let lines = check_fans(paths, state_dir, window, doing);
+    for line in &lines {
+        say(Level::Notice, &format!("fans: {line}"));
+    }
+    let notices = lines.iter().filter_map(|line| line.strip_prefix("NOTICE "));
+    let notices: Vec<String> = notices.map(str::to_string).collect();
+    if notices.is_empty() {
+        return;
+    }
+    let memory_file = state_dir.join(scheduler::MEMORY_FILE);
+    let mut memory = scheduler::load_memory(&memory_file);
+    memory.reports.extend(notices);
+    if let Err(error) = scheduler::save_memory(&memory, &memory_file) {
+        say(
+            Level::Warning,
+            &format!("cannot save {}: {error}", memory_file.display()),
+        );
+    }
+}
+
+/// The fans while you are logged out, if they matter at all: a
 /// "Fans while folding" setting, a window with a fan choice of its own, or
 /// fans the tray still has to put back. Returns lines for the journal; a
 /// notification the tray should show at the next login starts "NOTICE ".
@@ -213,8 +223,9 @@ fn check_fans(
     paths: &Paths,
     state_dir: &std::path::Path,
     window: Option<crate::fans::plan::WindowNow>,
-    client: Option<&ClientNow>,
+    doing: Option<Doing>,
 ) -> Vec<String> {
+    use crate::fans::limits::{CHECK_EVERY, RUNNER_STAYS};
     use crate::fans::worker::{FanInput, Places, Runs, Worker};
     let (config, _) = crate::config::load(paths.config_file.as_deref());
     let settings = config.fan_settings();
@@ -234,21 +245,29 @@ fn check_fans(
     let places = Places::real(Some(state_dir.to_path_buf()), setup);
     // Not a disturbance by itself: the runner starts every minute. A gap
     // of more than two missed runs since the last check (sleep, a reboot)
-    // still counts (plan::RUNNER_GAP).
+    // still counts (limits::RUNNER_GAP).
     let mut worker = Worker::new(places, settings, crate::fans::open, Runs::LoggedOut);
     worker.set_input(FanInput {
-        doing: client.map(|client| client.doing),
+        doing,
         window,
         active: true,
     });
-    let Some(report) = worker.check(crate::fans::worker::now()) else {
-        return Vec::new();
-    };
-    let mut lines = report.log;
-    if let Some(notice) = report.notice {
-        lines.push(format!("NOTICE {}: {}", notice.title, notice.body));
+    // One check, and a few more until the fans were seen to follow. (Not
+    // longer: the next run, or the tray, may be waiting.)
+    let mut lines = Vec::new();
+    let start = Instant::now();
+    loop {
+        if let Some(report) = worker.check(crate::fans::worker::now()) {
+            lines.extend(report.log);
+            if let Some(notice) = report.notice {
+                lines.push(format!("NOTICE {}: {}", notice.title, notice.body));
+            }
+        }
+        if !worker.unfinished() || start.elapsed() >= RUNNER_STAYS {
+            return lines;
+        }
+        thread::sleep(Duration::from_secs(CHECK_EVERY as u64));
     }
-    lines
 }
 
 /// The client as the schedules see it, from its whole state.
@@ -260,6 +279,15 @@ fn client_now(state: &serde_json::Value) -> Option<ClientNow> {
         doing: Doing::of(&summary),
         cause: summary.cause.clone(),
     })
+}
+
+/// What the client does as far as the fans care, from its whole state.
+fn fans_doing(state: &serde_json::Value) -> Option<Doing> {
+    let mut client = ClientState::new();
+    client.apply(state.clone());
+    client
+        .summary()
+        .map(|summary| Doing::for_the_fans(&summary))
 }
 
 /// What a run sends for the steps of a check, and the reports to keep for

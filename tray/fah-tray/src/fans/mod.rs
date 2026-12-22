@@ -21,11 +21,16 @@ pub mod commands;
 pub mod coolercontrol;
 pub mod custom;
 pub mod damx;
+pub mod follow;
+pub mod limits;
 pub mod measure;
 pub mod nbfc;
 pub mod plan;
 pub mod power;
+pub mod profile;
 pub mod rpm;
+#[cfg(test)]
+pub mod sim;
 pub mod worker;
 
 use serde::{Deserialize, Serialize};
@@ -251,6 +256,11 @@ pub trait FanApp: Send {
     /// profile): that is not your change, but not done either.
     fn back(&self, shows: &Setting, to: &Setting) -> bool {
         self.same(shows, to)
+    }
+    /// Why this app keeps the fans quiet in this thermal profile, if it does
+    /// (DAMX in Quiet and Low-power): the tray then leaves them alone.
+    fn quiet_in(&self, _profile: &str) -> Option<String> {
+        None
     }
     /// True if the app takes a target in RPM itself (a custom command with
     /// `{rpm}` and no `{percent}`): then no measured table is needed.

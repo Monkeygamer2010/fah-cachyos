@@ -590,6 +590,24 @@ ApplicationWindow {
             // --- Fans ---
             Heading { visible: root.s !== null; text: root.s ? root.s.fans.name : "" }
             Note { text: root.s ? root.s.fans.description : "" }
+            // What the fans do now: the tray, the app and the real speed.
+            Name { visible: nowList.count > 0; text: "Right now" }
+            ColumnLayout {
+                visible: nowList.count > 0
+                Layout.fillWidth: true
+                Layout.leftMargin: 12
+                spacing: 2
+                Repeater {
+                    id: nowList
+                    model: root.s ? root.s.fans.now.length : 0
+                    delegate: Label {
+                        required property int index
+                        Layout.fillWidth: true
+                        wrapMode: Text.Wrap
+                        text: root.s.fans.now[index] || ""
+                    }
+                }
+            }
             ChoiceRow {
                 visible: root.s !== null
                 w: root

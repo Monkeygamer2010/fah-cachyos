@@ -81,6 +81,9 @@ pub struct FanView {
     pub app: Option<String>,
     /// What auto-detect (or the chosen app) found, one line per app.
     pub found: Vec<String>,
+    /// What the tray wants, what the app says and the real speeds, one line
+    /// each (only while the settings window is open).
+    pub now: Vec<String>,
     /// The measured speeds: "CPU fan up to 5,400 RPM (Max mode 6,100)".
     pub table: Vec<String>,
     /// The fastest the fans went when measured, if they were.
@@ -350,6 +353,7 @@ pub fn state_json(view: &SettingsView, extras: &Extras) -> String {
         "fans": {
             "name": settings::FANS_GROUP_NAME,
             "description": settings::FANS_GROUP_DESCRIPTION,
+            "now": fans.now,
             "while_folding": fans_setting(config.fans_while_folding, fans),
             "after": choice_setting(
                 "fans_after_folding",
@@ -734,6 +738,14 @@ mod tests {
             .iter()
             .map(|choice| choice["text"].as_str().unwrap().to_string())
             .collect()
+    }
+
+    #[test]
+    fn what_the_fans_do_now_is_shown_line_by_line() {
+        let mut view = laptop();
+        assert_eq!(state(&view)["fans"]["now"], json!([]));
+        view.fans.now = vec!["DAMX says: Max".to_string()];
+        assert_eq!(state(&view)["fans"]["now"], json!(["DAMX says: Max"]));
     }
 
     #[test]

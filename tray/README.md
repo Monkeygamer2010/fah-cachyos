@@ -626,7 +626,7 @@ The window has three groups:
 | Ignored programs | Programs that never pause folding; a name ending in * matches every name starting with the rest. | see below |
 | **Fans** | Turn the laptop's fans up through your fan app while the client folds. | |
 | Fans while folding | How fast the fans run while the client folds; schedules can choose their own. | **Off**, Max, speeds in RPM up to the measured top speed, or Custom speed… (500-20,000 RPM); levels in percent where the fan speeds cannot be read |
-| After folding, fans go | Where the fans go about a minute after folding stops. | **back to how they were** (what the app was set to before the tray turned them up), to auto (the app's automatic mode) |
+| After folding, fans go | Where the fans go about 10 seconds after folding stops. If you changed them meanwhile, "back to how they were" leaves them as they are, "to auto" does not. | **back to how they were** (what the app was set to before the tray turned them up), to auto (the app's automatic mode) |
 | Fan app | The app the tray asks to change the fans; only DAMX has been tried on a real laptop. | **Auto-detect**, DAMX, Custom commands, and, marked untested: NBFC-Linux, asusctl, CoolerControl |
 | Command to turn the fans up | Runs to turn the fans up; where it says {percent} or {rpm}, the level (1 to 100) or the target in RPM (or max) is filled in. | only shown with Custom commands chosen |
 | Command to put the fans back | Runs to put the fans back, also when the tray quits. | the same |

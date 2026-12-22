@@ -147,6 +147,30 @@ pub fn read_rpm(hwmon: &Path, sensors: &[Sensor]) -> Vec<Option<u32>> {
         .collect()
 }
 
+/// The highest temperature (°C) that the fan sensors' own device shows.
+pub fn hottest(hwmon: &Path, sensors: &[Sensor]) -> Option<i64> {
+    let devices = devices(hwmon);
+    let ours = |name: &str| sensors.iter().any(|sensor| sensor.device == name);
+    devices
+        .iter()
+        .filter(|(name, _)| ours(name))
+        .flat_map(|(_, path)| fs::read_dir(path).into_iter().flatten().flatten())
+        .filter(|entry| {
+            let file = entry.file_name();
+            let file = file.to_string_lossy();
+            file.starts_with("temp") && file.ends_with("_input")
+        })
+        .filter_map(|entry| {
+            fs::read_to_string(entry.path())
+                .ok()?
+                .trim()
+                .parse::<i64>()
+                .ok()
+        })
+        .max()
+        .map(|thousandths| thousandths / 1000)
+}
+
 /// One fan's measurements.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FanTable {
