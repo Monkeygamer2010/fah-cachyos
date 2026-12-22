@@ -3,7 +3,8 @@
 //! How fast a laptop's fans follow, and what its firmware does with them,
 //! differs from one model to the next and is not written down anywhere. So
 //! the numbers in the first part are careful guesses: what a real laptop
-//! shows is a reason to change them here, and nowhere else.
+//! shows is a reason to change them here, and nowhere else. (tray/README.md
+//! names some of them.)
 
 use std::time::Duration;
 

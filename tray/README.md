@@ -72,14 +72,15 @@ Hover over the icon for the tooltip:
   client is not running (schedules never start it)" or "Scheduled to fold
   until 11:00 PM, but paused: choose Fold to go on"
 - the fans (see [Fans while folding](#fans-while-folding)): "Fans: 6,000 RPM
-  (DAMX) until 5:00 PM" or "Fans: Max (DAMX) while folding" while the tray
-  has them up; "Fans: Max (DAMX) in a few seconds" during the 20 seconds
-  the tray waits after it starts, the laptop wakes or the charger changes;
-  or why it does not: "Fans: not turned up on battery", "Fans: not turned
-  up: DAMX is in its Quiet profile, which keeps the fans quiet", "Fans: not
-  turned up: measure the fan speeds first (Settings… → Fans)", "Fans: you
-  changed them, so the tray leaves them alone"; and "Fans: could not be
-  put back (...); trying again"
+  (DAMX) until 5:00 PM: 6,050 and 5,900 RPM" or "Fans: Max (DAMX) while
+  folding: 6,100 and 5,900 RPM" while the tray has them up, with their real
+  speed; "Fans: Max sent to DAMX, but they run at 2,000 and 1,900 RPM;
+  trying again" if they do not follow; or why they are not up: "Fans: not
+  turned up on battery", "Fans: not turned up: DAMX is in its Quiet
+  profile, which keeps the fans quiet", "Fans: not turned up: measure the
+  fan speeds first (Settings… → Fans)", "Fans: you changed them, so the
+  tray leaves them alone"; and "Fans: could not be put back (...); trying
+  again"
 - "Settings not used, defaults instead (line 2: ...)" if the settings file
   has a mistake; see [The settings file](#the-settings-file). The same for
   the schedule file: "Schedules not used: the schedule file has a mistake
@@ -221,8 +222,17 @@ did: the tooltip says "Auto-pause off: reading the GPU failed: …" until a
 reading works again. (If readings keep failing during a pause, folding goes
 on after the usual delay: better that than a pause that never ends.)
 
-Starting and ending the helper costs about 2 ms of processor time per
-reading, on top of NVML's own work. To see what one reading costs on your
+**What was measured.** With driver 620.85.02, loading NVIDIA's library,
+starting it, shutting it down and unloading it 50 times left 50 eventfds
+open; doing the same with the library kept loaded left 2. So each fresh
+start of the library costs one, which nothing gives back. The author of
+all-smi, another GPU monitor, saw the same with driver 580.178.04
+([all-smi issue 489](https://github.com/lablup/all-smi/issues/489)).
+
+20 readings with the helper took 0.351 seconds, 0.225 of them processor
+time, on the laptop the tray was tried on. That is about 11 ms of processor
+time every 2 seconds, which is why there is still one helper for each
+reading, and not one that keeps running. To see what one reading costs on your
 computer, time 20 of them while a work unit folds on the NVIDIA GPU (while
 the GPU sleeps, each run ends at once). This needs tray 0.5.1 or newer (fish
 and bash):
@@ -345,7 +355,10 @@ for a cause while its windows last:
 - **A stopped client stays stopped.** Schedules never start the client;
   the tooltip says so: "Scheduled to fold until 11:00 PM, but the client
   is not running (schedules never start it)". Changes wait until it runs
-  again.
+  again. They are then checked against the schedules as they are by that
+  time: a start still counts if any window is open, and an end if its
+  schedule is still on, whether you renamed it or not. A one-time schedule
+  stays on until its end was made.
 - **Overlapping windows**, of one schedule or several, fold until the last
   of them ends, and that window's end action (Finish or Pause) is used.
   The editor warns about overlaps.
@@ -509,38 +522,37 @@ for its own windows (in the editor): the general setting, Max, a speed, or
 "Don't change the fans". When windows overlap, the one that started last
 decides, as for the cause.
 
-- **Up** when folding starts, also when a schedule starts it.
-- **Back** about a minute after folding stops (a pause, auto-pause, the
-  client stopping), so a short pause does not make them flip back and
-  forth. A schedule's window puts them back at its end time, even when
-  Finish keeps folding past it: a window from 8:00 AM to 5:00 PM with Max
-  turns them to Max at 8:00 AM and back at 5:00 PM. The general setting
-  then waits until folding stops, or until you choose Fold again.
-- **After folding, fans go**: back to how they were (what the app was set
-  to before the tray turned them up, read and remembered first), or to the
-  app's automatic mode.
-- **Your own changes win.** If the app shows something other than what the
-  tray set, you changed the fans: the tray leaves them alone, and does not
-  put them back, until nothing wants them up any more. This is the same
-  rule as for the cause. What the app shows in the first 20 seconds after
-  the laptop wakes from sleep, the charger is plugged in or out, the fan
-  app's service restarts, or the tray starts is not taken as yours. After
-  those 20 seconds the tray sets its level once more if something still
-  wants the fans up (the firmware may have reset them), or puts them back
-  if nothing does but they still show the tray's level (some Acer models
-  set remembered fan speeds again when the charger changes).
+- **Up** within a few seconds of folding starting, also when a schedule
+  starts it, right after the tray starts, and when the charger is plugged
+  in.
+- **Back** about 10 seconds after folding stops: a pause, auto-pause, the
+  client stopping, or Finish once the last work unit is computed (its
+  upload does not count). A schedule's window puts them back at its end
+  time, even when Finish keeps folding past it: a window from 8:00 AM to
+  5:00 PM with Max turns them to Max at 8:00 AM and back at 5:00 PM. The
+  general setting then waits until folding stops, or until you choose Fold
+  again.
+- **After folding, fans go** "back to how they were": what the app was set
+  to before the tray turned them up, read and remembered first. If you
+  changed the fans meanwhile, they stay as you set them. Or "to auto": the
+  app's automatic mode, always, also if you changed them while folding.
+- **Your own changes win while folding.** If the app shows something else
+  than what the tray set, twice in a row, you changed the fans: the tray
+  leaves them alone until nothing wants them up any more, or until you make
+  a new choice under Fans while folding. Automatic counts only once the fans
+  have really slowed down, because DAMX also says "automatic" when it could
+  not read the fans. What the app shows right after the tray starts, the
+  laptop wakes, the charger changes, the fan app's service restarts or the
+  thermal profile is written is not taken as yours.
 - **Never on battery.** On battery the fans are not turned up, and fans the
   tray turned up go back at once; they go up again when the charger is
   back, if something still wants them up. (On a laptop that only reports
   USB-C chargers, the fans count as on battery unless a charger is online
   or the battery says it is charging or full.)
-- **DAMX's Quiet and Low-power profiles**: the fans are not turned up (DAMX
-  hides Max and manual fan control in Quiet too), and the tooltip says so.
-  Switching to Quiet while the tray has them up counts as your change.
-- **Putting back fails?** It is tried three times, five seconds apart; then
-  a notification says that the fans may still be up (open the
-  fan app and choose Auto), and it is tried every two minutes until it
-  works.
+- **DAMX's Quiet and Low-power profiles** mean hands off: the fans are not
+  turned up (DAMX hides Max and manual fan control in Quiet too), and the
+  tooltip says so. When you leave the profile while the client still folds,
+  they go up again.
 - **Safety.** The tray puts the fans back when it quits, also at logout
   and shutdown, reading the app first so a change you made a moment ago
   stays (custom commands without a read command cannot tell, and just put
@@ -551,6 +563,38 @@ decides, as for the cause.
   them up any more. The record stays until putting back has worked, and
   belongs to the app that turned the fans up: after you switch apps, that
   app puts them back, never the new one.
+
+**How the tray makes sure.** What a fan app says is not always what the fans
+do: DAMX, for one, reports the last number it was given. So every 2 seconds
+the tray asks itself what the fans should be now, looks at what they really
+do, and closes the difference:
+
+- **After every change it reads the real speed**, for Max and automatic too.
+  Max must reach 85% of the measured Max speed within 12 seconds, a level
+  must come close to its measured speed, and after a put-back the fans must
+  leave the tray's speed within 20 seconds. Without a measured table it
+  compares with what it saw before.
+- **If they do not follow, it sends the setting again**, 3 times in all.
+  Then a notification says so (once), and it is sent every 2 minutes until
+  it works. The same if the app refuses the setting. (On a laptop hotter
+  than 80 °C, automatic may be as fast as Max: then it is only tried again,
+  without a notification.)
+- **While the fans are up**, it looks at their speed every 10 seconds and
+  asks the app every 30 seconds.
+- **A thermal profile write may reset the fans** without the app noticing.
+  DAMX's window writes the profile when it opens, and so do KDE's power
+  profiles, `game-performance` and the laptop's own key. The tray watches
+  `/sys/firmware/acpi/platform_profile` and sends its setting again after
+  each write. The same after sleep, a charger change or a restart of the fan
+  app's service.
+- **Some drivers set an old fan level again** when the charger changes: if
+  that is the tray's own level and nothing wants the fans up, they go back.
+
+These times and limits are careful guesses that should fit most laptops.
+They are all in one place, `fah-tray/src/fans/limits.rs`.
+
+**Settings… → Fans** shows all three under "Right now", while the window is
+open: what the tray wants, what the app says, and the real speed.
 
 **RPM, not percent.** Fan apps take a level in percent, and the same level
 spins different laptops at different speeds. So the tray measures this
@@ -570,6 +614,9 @@ within 150 RPM or 4%; then it stops adjusting and remembers the levels that
 worked. Without a table it asks once whether to measure now (it never
 measures without asking) and leaves the fans alone meanwhile.
 
+Measuring does not start while the tray has the fans up: pause folding
+first.
+
 The speed comes from the kernel's hwmon sensors
 (`/sys/class/hwmon/hwmon*/fanN_input`, readable without root), as DAMX's own
 window reads it. With DAMX's driver that is the device named "acer": fan1
@@ -584,8 +631,9 @@ before the next:
 `{"command": "set_fan_speed", "params": {"cpu": 70, "gpu": 70}}` to set
 them (numbers, not text). 0,0 is automatic; 100,100 is the firmware's Max
 mode, sent only for Max; levels and speeds in RPM stay between 1 and 99. Every reply's "success" is checked. DAMX
-writes each request to its log, so while the tray has the fans up it reads
-them every 30 seconds, not more often.
+writes each request to its log, so while the tray has the fans up it asks
+every 30 seconds (every 10 while the settings window is open), not more
+often. The real speed comes from the sensors, without asking DAMX.
 
 ## The settings window
 
@@ -758,9 +806,12 @@ window (Settings… in the tray menu). The tray then writes one line per event t
   editor opened and closed, "Run schedules when logged out" switched
 - fans (lines starting with "fans:"): what the tray tells the fan thread
   when it changes (the client folding or paused, the schedule window, a
-  new fan setting), each change of the fans and why, measuring step by
-  step (each level and every fan's speed, the result, the put-back and
-  what the app shows after it), and the put-back when the tray quits
+  new fan setting), everything it sends and why, with the real speed
+  before and after, what it did not take for your change, measuring step by
+  step (each level and every fan's speed, the result and the put-back), and
+  the put-back when the tray quits
+- "slow: the tray needed 2.4 s for one event (…)" if something held up the
+  tray's main loop
 - how many files the tray has open, of how many it may have ("open files:
   41 of 1024"): when the tray starts, every 10 minutes, and whenever the
   number has grown by 100 since the last such line. It should stay about
@@ -1045,7 +1096,7 @@ cargo test
 ```
 
 runs all the tests. None needs a client, a GPU or a fan app, and none
-touches yours: they use a recording of real 8.5.6 messages
+reaches yours: they use a recording of real 8.5.6 messages
 (`src/testdata/fah-client-8.5.6.json`, with the values that identify that
 client replaced by placeholders), made-up GPU readings, time zones and
 clocks, and stand-ins for the other programs. A few things to know:
@@ -1057,6 +1108,11 @@ clocks, and stand-ins for the other programs. A few things to know:
   build does.
 - One test makes the GPU reader crash on purpose and prints a "panicked"
   message; that is expected.
+
+- A random test runs a pretend laptop for hours of pretend time, with
+  everything happening at random moments, and fails if the fans are ever
+  wrong for longer than allowed (`src/fans/sim.rs`).
+  `FAH_TRAY_LONG_TEST=100 cargo test at_random` runs more of it.
 
 The battery check's tests (Python), from this directory:
 

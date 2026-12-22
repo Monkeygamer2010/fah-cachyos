@@ -23,6 +23,35 @@ To update, see [Updating](docs/INSTALL.md#8-updating).
 
 ### Tray 0.5.1
 
+- **The fans are now kept right all the time, not just set.** Max sometimes
+  did not come on, or the fans did not go back after a pause, until you
+  opened Settings. Every 2 seconds the tray now compares what the fans
+  should be with what they really do, and closes the difference:
+  - It reads the **real speed** after every change, for Max and automatic
+    too, because DAMX only reports the last number it was given. Fans that do
+    not follow get the setting again, 3 times; then a notification says so,
+    and it is sent every 2 minutes.
+  - It notices when the **thermal profile** is written (DAMX's window
+    opening, KDE's power profiles, `game-performance`, the laptop's own key),
+    which may reset the fans, and sets them again.
+  - **"To auto" is always automatic**, also after you changed the fans while
+    folding. "Back to how they were" still leaves your change alone.
+  - "You changed the fans" is believed only when the app says so twice, and
+    automatic only once the fans have slowed down: DAMX also says automatic
+    when it could not read them.
+  - **Faster**: up within a few seconds, also right after the tray starts or
+    the charger is plugged in (it waited 20), and back 10 seconds after
+    folding stops (it waited 60). After Finish, they go back once the last
+    work unit is computed, not after its upload.
+  - **Settings… → Fans → Right now** shows what the tray wants, what the app
+    says and the real speed; the tooltip shows the real speed too, and the
+    debug log why each thing was sent and the speeds before and after.
+  - While the tray has the fans up, their speeds cannot be measured any more:
+    pause folding first.
+- **Plasma can no longer hold up the tray.** While Plasma's panel restarted,
+  the whole tray waited for it, and the fans heard nothing meanwhile. The
+  icon now has a thread of its own. ksni 0.3.9, the library for the icon,
+  also fixes tooltips and icons that were not updated.
 - **Fixed: after a few hours of folding the tray ran out of open files.**
   With NVIDIA driver 620.85.02, the GPU readings for auto-pause left open
   files ("eventfds") behind in NVIDIA's NVML library, about a thousand in a
@@ -34,8 +63,11 @@ To update, see [Updating](docs/INSTALL.md#8-updating).
   it. The GPU's power state is still checked first, from `/sys`, so no helper
   starts while the GPU sleeps. A helper that fails, crashes or takes more
   than 10 seconds (it is then stopped) counts as a failed reading, as before.
-  Starting and ending the helper costs about 2 ms of processor time per
-  reading. See
+  What was measured: loading and unloading the library 50 times left 50
+  eventfds open, and with the library kept loaded 2; all-smi, another GPU
+  monitor, saw the same with driver 580.178.04
+  ([its issue 489](https://github.com/lablup/all-smi/issues/489)). 20 readings
+  with the helper took 0.351 seconds, 0.225 of them processor time. See
   [tray/README.md](tray/README.md#a-helper-process-for-each-reading).
 - **Security fix in the battery check.** It runs as root, but Python loaded
   files from the home folder of the client's user, `/var/lib/fah-client`:
@@ -56,19 +88,25 @@ To update, see [Updating](docs/INSTALL.md#8-updating).
 - **Auto-pause:** one failed GPU reading no longer ends your choice to fold
   while a game runs, and old readings and messages go away when readings
   stop. The rows under "Programs using the GPU now" keep their place, so a
-  click on Ignore no longer gets lost.
+  click on Ignore no longer gets lost, and it always ignores the program that
+  was shown when you pressed the button.
 - **Fans:** a clock that is set back no longer stops the checks (fans that
   were up stayed up), and DAMX starting late after a power cut no longer
   counts as "you changed them".
-- **Schedules:** a Finish that waits for the stopped client goes when you
-  switch the schedule off or delete it. Finish as the answer to a missed
-  start says that a paused client has nothing to finish.
+- **Schedules:** a change that waits for the stopped client is checked
+  against your schedules as they are when it is made. A Finish goes when you
+  switch its schedule off or delete it (also if the tray crashed just then),
+  but not when you rename it, and a start stays as long as any window is
+  open. Finish as the answer to a missed start says that a paused client has
+  nothing to finish. A missed Finish is no longer taken as done while one
+  group still folds beside an auto-paused one.
 - Waking up from sleep no longer drops the connection to the client for a
   second. "Start the tray at login" shows a change made in System Settings.
   While you are logged out, the journal no longer gets the same line about
   the fan app every minute.
-- **`makepkg` builds the branch you have checked out**, also after switching
-  branches; before, it could go on building the first one without a word.
+- **`makepkg` builds the commit you have checked out**, also after switching
+  branches and for a commit that is on no branch; before, it could go on
+  building the first branch without a word.
 - **A safety net for open files.** The debug log says how many files the
   tray has open, of how many it may have ("open files: 41 of 1024"): at
   start-up, every 10 minutes, and whenever the number has grown by 100. If

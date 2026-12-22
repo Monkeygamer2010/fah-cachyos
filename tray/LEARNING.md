@@ -35,7 +35,7 @@ The design in one picture (also at the top of `main.rs`):
 
 ```text
   client.rs  (WebSocket) --+
-  gpu.rs     (GPU monitor) +--> Event channel --> main loop (app.rs) --> tray (tray.rs)
+  gpu.rs     (GPU monitor) +--> Event channel --> main loop (app.rs) --> icon.rs --> tray.rs
   tray.rs    (menu clicks) +                         |  |
   desktop.rs (systemctl)   +                         |  +--> Command channel --> client.rs
   editor.rs  (schedules)   +                         |  |
@@ -104,9 +104,10 @@ return; };` means: if the function returned `Some(value)`, call the value
 function. [if let and
 let...else](https://doc.rust-lang.org/book/ch06-03-if-let.html)
 
-**`match` on a `Result`.** `tray.assume_sni_available(true).spawn()` returns
-`Ok(handle)` or `Err(error)`. The `match` handles both cases, and Rust refuses
-to compile if one is forgotten. [match](https://doc.rust-lang.org/book/ch06-02-match.html)
+**`match` on a `Result`.** `event_receiver.recv_timeout(...)` returns
+`Ok(event)` or one of two kinds of `Err`. The `match` handles all of them,
+and Rust refuses to compile if one is forgotten.
+[match](https://doc.rust-lang.org/book/ch06-02-match.html)
 
 **The main loop.** `event_receiver.recv_timeout(Duration::from_secs(1))`
 waits for the next event, but at most one second. The `match` turns its
@@ -114,9 +115,11 @@ three possible results into an event: a real one, `Event::Tick` when the
 second ran out with nothing happening (so time-based checks still run, see
 section 11), or leaving the loop if the channel closed (it never does here,
 because `app` keeps a sender). Each event goes to `app.handle(event)`, and
-the new `view` goes to the tray with `handle.update(|tray| tray.view =
-view)`, but only if it differs from the one shown (`shown`), so Plasma is
-not asked to redraw for nothing.
+the new `view` goes to the icon's thread with `icon.show(view)`, but only if
+it differs from the one shown (`shown`), so Plasma is not asked to redraw for
+nothing. Nothing in this loop may wait for long, because everything else
+hears of changes through it: if one event ever takes more than 2 seconds,
+that goes to the debug log.
 
 `single_instance_lock` shows **`Option`**: a function that may have nothing
 to return gives `Option<T>`, either `Some(value)` or `None`. Its `loop` tries
@@ -680,10 +683,21 @@ single **Settings…** item that opens the settings window (section 20).
 ([Async](https://doc.rust-lang.org/book/ch17-00-async-await.html), for
 later.) ksni is written that way inside, because it talks D-Bus with the
 `zbus` crate. We enable ksni's **`blocking`** feature, which hides this: in
-`main.rs`, `spawn()` starts ksni's own background thread with its async
+`icon.rs`, `spawn()` starts ksni's own background thread with its async
 runtime (tokio) inside. All this program sees is a normal `handle` with
 normal methods. No `async` keyword appears anywhere in our code. The same is
 true of `tungstenite`: it is a plain, blocking WebSocket library.
+
+**A thread that shows only the newest: `src/icon.rs`.** `handle.update(...)`
+waits until Plasma is ready, however long that takes. So it has a thread of
+its own, and the main loop only leaves the newest view for it. A channel
+would keep every view; here a new one replaces one that was not shown yet.
+That needs a value that two threads share: a `Mutex` (only one thread at a
+time may look inside) in an `Arc` (both own it), with a `Condvar`, on which
+the icon's thread sleeps until the main loop says that something changed.
+[Shared-State
+Concurrency](https://doc.rust-lang.org/book/ch16-03-shared-state.html),
+[Condvar](https://doc.rust-lang.org/std/sync/struct.Condvar.html)
 
 ## 13. `src/desktop.rs`: running other programs
 
@@ -1024,24 +1038,37 @@ what was asked. The trait says `Send + Sync`, and `Setup` holds it in an
 [Shared-State
 Concurrency](https://doc.rust-lang.org/book/ch16-03-shared-state.html)
 
-**The rules as plain functions.** `plan.rs` decides; it never touches a
-fan. `decide` gets a `&mut Memory` (what the tray has done, saved as
-`fan-state.json` in the state folder so it survives a crash), a
-`Situation` (what the client does, which window is open, battery or
-not, the time) and what the app said. It returns an `Outcome`: a list of
-`Action`s (`Raise`, `Change`, `Reapply`, `Restore`) and lines for the
-debug log. Because time comes in as a number, a test can say "70 seconds
-later" without waiting, and most of the fan tests are of this kind.
+**The rules as plain functions.** `plan.rs` says what is *wanted*; it never
+touches a fan. `wanted` gets the `Memory` (what the tray has done, saved as
+`fan-state.json` in the state folder so it survives a crash) and a
+`Situation` (what the client does, which window is open, the time), and
+returns the goal, or `None`. `end_hold` says where the fans go afterwards.
+Because time comes in as a number, a test can say "ten seconds later"
+without waiting.
 
-**Doing it on a thread.** `worker.rs` carries out what `plan.rs`
-decides. `run` is the fan thread's loop: it waits for messages
-(`ToFans`) with `recv_timeout`, and checks every two seconds. The main
-loop in `app.rs` tells it when the client does something else; the fan thread
-sends `Event::Fans` back for the menu and the tooltip, through the same
-Event channel as everything else. So a fan app that is slow to answer
-never freezes the menu. `ToFans::Quit` carries a `Sender<Vec<String>>`: the
-main loop waits on it (at most 15 seconds) for the last lines of the debug
-log, so the fans are put back before the tray exits. [Using Message Passing to Transfer Data Between
+**A control loop on a thread.** `worker.rs` closes the difference between
+what is wanted and what is. `run` is the fan thread's loop: it waits for
+messages (`ToFans`) with `recv_timeout`, and calls `Worker::check` for each
+and every two seconds. A check always asks the same three questions: what
+should the fans be now (`act`), what are they really doing (`look` asks the
+app, `read_speeds` the sensors), and is there a difference (`send_up`,
+`put_back`). It does not try to know everything that could go wrong in
+between; whatever it was, the next check sees the difference and sends the
+setting again. Read `check`, then `act`, then `keep` and `put_back`.
+
+The pieces around it are small files. `follow.rs` says what the speeds should
+look like after a setting was sent (`Expect`) and whether they do.
+`profile.rs` notices every write of the thermal profile: the kernel tells
+whoever waits on that file with `poll`, also when the same profile is written
+again. `limits.rs` has every time and limit in one place.
+
+The main loop in `app.rs` tells the fan thread when the client does something
+else; the fan thread sends `Event::Fans` back for the settings window and the
+tooltip, through the same Event channel as everything else. So a fan app that
+is slow to answer never freezes the menu. `ToFans::Quit` carries a
+`Sender<Vec<String>>`: the main loop waits on it (at most 15 seconds) for the
+last lines of the debug log, so the fans are put back before the tray exits.
+[Using Message Passing to Transfer Data Between
 Threads](https://doc.rust-lang.org/book/ch16-02-message-passing.html)
 
 **RPM.** `rpm.rs` finds the fans' speed sensors in `/sys/class/hwmon`
@@ -1078,6 +1105,15 @@ does (and sending each answer in two pieces, to test `read_reply`). The
 folders in a temporary directory. `test_app` replaces starting the fan
 thread with a recorder, so the App tests never start one.
 
+**A pretend laptop, and a judge.** In `sim.rs`, `Machine` is a laptop on which
+what DAMX says (`number`) and what the fans do (`real`) are two things, with a
+switch for everything a real one might do: ignore a write, drop the fans when
+a profile is written, fail to read. The module `at_random` lets hours of
+pretend time pass on it, with things happening at random moments (always the
+same ones for the same `seed`, so a failure can be repeated), and compares
+the fans every second with a `Judge` that works out for itself what they
+should be. Such a test finds the combinations nobody thinks of.
+
 ## Running the tests
 
 ```bash
@@ -1085,6 +1121,7 @@ cargo test                       # all unit tests
 cargo test autopause             # only tests with "autopause" in their name
 cargo test timetable             # only the timetable's tests
 cargo test fans                  # only the fan tests
+FAH_TRAY_LONG_TEST=100 cargo test at_random   # much more of the random one
 cargo test live_client -- --ignored   # needs a running client, and really
                                       # sends it Fold and Pause
 ```

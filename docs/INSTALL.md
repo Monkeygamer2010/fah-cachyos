@@ -860,7 +860,15 @@ Hover over the tray icon: a line starting with "Fans:" says why.
   (Balanced or Performance). In Quiet and Low-power the fans stay quiet.
 - **"you changed them"**: you (or something else) changed the fans while
   the tray had them up, so the tray leaves them alone until folding stops.
-  The next time folding starts, it turns them up again.
+  The next time folding starts, it turns them up again. To have them up
+  now, choose something else under **Fans while folding**, then your usual
+  choice again.
+- **"sent to DAMX, but they run at …"**: the fan app took the setting, but
+  the fans did not follow. The tray sends it again, three times at first
+  and then every two minutes. Compare the three lines under **Settings… →
+  Fans → Right now**: what the tray wants, what the app says and the real
+  speed. If the fans are as fast as they get now (dust, an older laptop),
+  measure them again.
 - **Inside a schedule's window**, the window's own Fans choice counts, not
   the general setting. "Don't change the fans" means the tray does nothing.
 
@@ -880,7 +888,8 @@ kernels (CachyOS's 7.2 among them) with the error "Invalid argument". This
 is a bug in DAMX's daemon, fixed on DAMX's main branch on 16 November 2026
 (pull request 261) but not yet in a release. The tray tries three times,
 five seconds apart, then shows "Fans not put back" and keeps trying
-every two minutes. Meanwhile:
+every two minutes. The same notification comes when DAMX says that the fans
+are back but they still run at the tray's speed. Meanwhile:
 
 - In DAMX, choose the **Quiet** profile, then your usual one again: in
   Quiet the driver puts the fans on automatic by itself.
@@ -893,13 +902,13 @@ has worked.
 
 ### The fans went back too early, or stayed up too long
 
-- They go back about a minute after folding stops (pause, auto-pause, the
-  client stopping), not at once.
+- They go back about 10 seconds after folding stops (pause, auto-pause, the
+  client stopping, or the last work unit after Finish), not at once.
 - A schedule's window puts them back at its end time, even while Finish
   keeps folding the last work unit.
 - With **After folding, fans go: back to how they were**, they return to
-  what the fan app was set to before the tray changed them. Choose **to
-  auto** for automatic every time.
+  what the fan app was set to before the tray changed them, unless you
+  changed them meanwhile. Choose **to auto** for automatic every time.
 - The debug log (**Debug log** in the settings window) has a "fans:" line
   for every change and why.
 
@@ -1009,7 +1018,7 @@ Open **Settings…** in the tray menu; everything below is in the window's
    fans".
 
 Hover over the tray icon while it folds: "Fans: 6,000 RPM (DAMX) until
-5:00 PM".
+5:00 PM: 6,050 and 5,900 RPM". The last two are the real speeds.
 
 ### DAMX
 
@@ -1035,8 +1044,11 @@ the fans in DAMX while the tray has them up, the tray leaves them alone. If
 putting the fans back fails with "Invalid argument", see
 [Fans not put back](#fans-not-put-back-damx-and-invalid-argument).
 
-The NitroSense (turbo) key on some Nitro models changes the fan mode in the
-firmware without telling DAMX, so the tray cannot see that change.
+DAMX reports the last fan level it was given, whatever the fans do. Opening
+its window, KDE's power profiles, `game-performance` and the NitroSense
+(turbo) key write the laptop's thermal profile, which may change the fans
+without DAMX noticing. The tray therefore watches the profile and the real
+speed, and sets the fans again when needed.
 
 ### NBFC-Linux
 
@@ -1139,8 +1151,9 @@ fan speeds) finds out which speed each level gives on this laptop:
   unplugging stops it. (On a laptop that only reports USB-C chargers, the
   battery must say it is charging or full.)
 - Not in a profile that keeps the fans quiet (DAMX's Quiet): measuring
-  does not start then, and choosing Quiet meanwhile stops it; the fans go
-  back once Quiet ends.
+  does not start then, and choosing Quiet meanwhile stops it; the profile
+  then has the fans.
+- Not while the tray has the fans up: pause folding first.
 - After a warning, the fans spin up and down, loudly, for two or three
   minutes. Folding goes on meanwhile.
 - **Stop measuring** in the settings window, or **Stop measuring fans** in
