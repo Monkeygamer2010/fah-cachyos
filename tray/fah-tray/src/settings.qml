@@ -49,6 +49,8 @@ ApplicationWindow {
     // bring it to the front.
     property int sent: 0
     property int raised: 0
+    // The most programs using the GPU that were shown at once.
+    property int programRows: 0
     // The settings file has a mistake: the settings kept in it cannot be
     // changed until it is fixed or reset.
     readonly property bool locked: s !== null && s.file_problem !== null
@@ -86,6 +88,7 @@ ApplicationWindow {
         const raise = s !== null && next.raise !== raised
         raised = next.raise
         s = next
+        programRows = Math.max(programRows, s.auto_pause.ignore.using_gpu.length)
         // Until the tray has handled every change sent from here, the
         // controls keep what was just chosen in them, so it does not flick
         // back for a moment.
@@ -545,12 +548,14 @@ ApplicationWindow {
                 }
                 // The number of rows is the model, not the list itself: new
                 // percentages (every 2 seconds) would make every row anew, and
-                // a click on the old one would get lost.
+                // a click on the old one would get lost. So would another
+                // number: rows that are not needed are only hidden.
                 Repeater {
                     id: programList
-                    model: root.s ? root.s.auto_pause.ignore.using_gpu.length : 0
+                    model: root.programRows
                     delegate: RowLayout {
                         required property int index
+                        visible: index < root.s.auto_pause.ignore.using_gpu.length
                         readonly property var program: root.s.auto_pause.ignore.using_gpu[index]
                                                        || { name: "", text: "" }
                         // The program shown when the button went down: a new
@@ -815,6 +820,13 @@ ApplicationWindow {
             program.text = program.name + " (99%)"
         s = news
         console.log("FAH-TRAY-SELFTEST program rows kept: " + (row === programList.itemAt(0)))
+        const fewer = JSON.parse(lastText)
+        fewer.auto_pause.ignore.using_gpu = []
+        s = fewer
+        const hidden = row === programList.itemAt(0) && !row.visible
+        s = news
+        console.log("FAH-TRAY-SELFTEST program rows hidden, not removed: "
+                    + (hidden && row === programList.itemAt(0) && row.visible))
         // Another program in the row while its button is held down.
         const pressed = row.program.name
         row.hold()
