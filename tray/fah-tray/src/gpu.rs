@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::ffi::CStr;
 use std::fs;
+use std::mem::ManuallyDrop;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -139,8 +140,8 @@ pub(crate) fn read_with(devices_dir: &Path, helper: &Helper) -> Result<Vec<GpuPr
         .run(&helper.program, &helper.args, None)
         .map_err(|problem| format!("reading the GPU failed: {problem}"))?;
     // The answer is one whole line, printed when all the reading is done. So
-    // it counts even if the helper then ends badly (in NVIDIA's own clean-up,
-    // say): it says nothing about the reading.
+    // it counts even if the helper then ends badly: that says nothing about
+    // the reading.
     let mut lines = output.stdout.lines();
     match lines.find_map(|line| serde_json::from_str(line).ok()) {
         Some(answer) => answer,
@@ -171,7 +172,10 @@ fn read_here(devices_dir: &Path) -> Result<Vec<GpuProcess>, String> {
         return Ok(Vec::new());
     }
 
-    let nvml = Nvml::init().map_err(nvml_problem)?;
+    // Never shut down: this process ends right after the answer, and the
+    // kernel takes everything back. The library's own clean-up could only
+    // still go wrong, before the answer is out.
+    let nvml = ManuallyDrop::new(Nvml::init().map_err(nvml_problem)?);
     let device_count = nvml.device_count().map_err(|e| e.to_string())?;
 
     // Ask only for samples from the last few seconds.
