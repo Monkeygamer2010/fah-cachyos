@@ -17,7 +17,10 @@
 //!   you were logged out). "If a schedule was missed" then decides, but
 //!   only if what the schedule wants differs from what the client does.
 //! - While the client is not running, changes wait for it (a schedule
-//!   never starts the client); they are made when it is back.
+//!   never starts the client); they are made when it is back. What waits is
+//!   checked against the schedules as they are *then* (`still_counts`), so
+//!   it does not matter how they were edited meanwhile, or whether the tray
+//!   crashed in between.
 //! - The cause is switched back when the window ends, unless you changed it
 //!   yourself during the window.
 
@@ -27,7 +30,7 @@ use std::io;
 use std::path::Path;
 
 use crate::localtime::{self, Clock, MINUTE, Zone};
-use crate::schedule::{EndAction, IfMissed, Schedules};
+use crate::schedule::{EndAction, IfMissed, Schedule, Schedules};
 use crate::state::{Summary, Unit};
 use crate::timetable::{self, Change, ChangeKind};
 
@@ -255,12 +258,67 @@ pub fn check(memory: &mut Memory, schedules: &mut Schedules, situation: &Situati
         );
     }
 
-    // One-time schedules switch themselves off once their time has passed.
+    // No window asks for a cause any more: back to the usual one. (Its
+    // schedule may have been deleted, or the end was never answered.)
+    if let (None, Some(client)) = (&memory.pending, situation.client)
+        && memory.cause_set.is_some()
+        && timetable::wanted_at(schedules, situation.zone, now).is_none_or(|w| w.cause.is_none())
+    {
+        set_cause(memory, client, None, situation.causes, &mut outcome);
+    }
+
+    // One-time schedules switch themselves off once their time has passed,
+    // and nothing of them waits any more.
+    let waiting = match &memory.pending {
+        Some(pending) => {
+            timetable::one_time_schedules_at(schedules, situation.zone, pending.change.at)
+        }
+        None => Vec::new(),
+    };
     for index in timetable::finished_one_time(schedules, situation.zone, now) {
-        schedules.list[index].on = false;
-        outcome.schedules_changed = true;
+        if !waiting.contains(&index) {
+            schedules.list[index].on = false;
+            outcome.schedules_changed = true;
+        }
     }
     outcome
+}
+
+/// Does a change that waits (for the client, or for an answer) still count?
+/// Returns it as the schedules are now, or `None`. The one rule: they must
+/// still ask for it.
+///
+/// - A start (or another cause) counts while a window is open, whichever
+///   schedule it is from.
+/// - An end counts while its schedule is on and no window is open. Its
+///   schedule is the one with a window that ends at that moment (it may
+///   have been renamed), or else the one with its name (its times may have
+///   been changed).
+fn still_counts(
+    change: &Change,
+    schedules: &Schedules,
+    zone: &dyn Zone,
+    now: i64,
+) -> Option<Change> {
+    let open = timetable::wanted_at(schedules, zone, now).is_some();
+    match change.kind {
+        ChangeKind::Start | ChangeKind::Cause => open.then(|| change.clone()),
+        ChangeKind::Released => None,
+        ChangeKind::End(_) if open || !schedules.on => None,
+        ChangeKind::End(_) => {
+            let at = change.at;
+            let ends = |now: &Change| matches!(now.kind, ChangeKind::End(_));
+            let same_moment = timetable::changes_between(schedules, zone, at - 1, at);
+            let same_name = |s: &&Schedule| s.on && s.name == change.schedule;
+            same_moment.into_iter().find(ends).or_else(|| {
+                let schedule = schedules.list.iter().find(same_name)?;
+                Some(Change {
+                    kind: ChangeKind::End(schedule.end_action),
+                    ..change.clone()
+                })
+            })
+        }
+    }
 }
 
 /// The answer to a `Question`: `Some(choice)` from its buttons (never
@@ -295,10 +353,10 @@ pub fn answer(
 
 /// The schedules were edited (in the editor, the menu or by hand), from
 /// `old` to `new`. Edits take effect at once when they change what is
-/// wanted now: a window that now covers the present starts folding (and
-/// sets its cause), and a cause that is no longer wanted is switched back.
-/// Folding is never stopped by an edit; Pause and Finish do that. An end
-/// that still waits (for the client) is dropped with its schedule.
+/// wanted now: a window that now covers the present starts folding, and
+/// sets its cause. (A cause that is no longer wanted is switched back by
+/// the next check, which also looks whether a waiting change still counts.)
+/// Folding is never stopped by an edit; Pause and Finish do that.
 pub fn schedules_edited(
     memory: &mut Memory,
     old: &Schedules,
@@ -306,40 +364,25 @@ pub fn schedules_edited(
     zone: &dyn Zone,
     now: i64,
 ) {
-    if let Some(pending) = memory.pending.as_mut() {
-        let name = &pending.change.schedule;
-        let on = |all: &Schedules| all.on && all.list.iter().any(|s| s.on && s.name == *name);
-        if on(old) && !on(new) {
-            // Only the cause still has to be switched back.
-            pending.change.kind = ChangeKind::Released;
-        }
-    }
     let before = timetable::wanted_at(old, zone, now);
-    let after = timetable::wanted_at(new, zone, now);
-    let change = match (&before, &after) {
-        (None, Some(folding)) => Some((ChangeKind::Start, folding)),
-        (Some(was), Some(folding)) if was.cause != folding.cause => {
-            Some((ChangeKind::Cause, folding))
-        }
-        (Some(was), None) => Some((ChangeKind::Released, was)),
-        _ => None,
+    let Some(folding) = timetable::wanted_at(new, zone, now) else {
+        return;
     };
-    if let Some((kind, folding)) = change {
-        memory.pending = Some(Pending {
-            change: Change {
-                at: now,
-                kind,
-                cause: if kind == ChangeKind::Released {
-                    None
-                } else {
-                    folding.cause.clone()
-                },
-                schedule: folding.schedule.clone(),
-            },
-            missed: false,
-            asked: false,
-        });
-    }
+    let kind = match before {
+        None => ChangeKind::Start,
+        Some(was) if was.cause != folding.cause => ChangeKind::Cause,
+        Some(_) => return,
+    };
+    memory.pending = Some(Pending {
+        change: Change {
+            at: now,
+            kind,
+            cause: folding.cause,
+            schedule: folding.schedule,
+        },
+        missed: false,
+        asked: false,
+    });
 }
 
 /// Makes the pending change, or decides what to do about a missed one.
@@ -355,38 +398,33 @@ fn resolve(
     outcome: &mut Outcome,
 ) {
     let zone = situation.zone;
-    let wanted = timetable::wanted_at(schedules, zone, situation.now);
-    // What the change asks for, and the cause wanted now.
-    let act = match pending.change.kind {
-        // Out of date if no window is open now (the schedules were edited).
-        ChangeKind::Start | ChangeKind::Cause if wanted.is_none() => {
-            memory.pending = None;
-            return;
-        }
-        ChangeKind::Start | ChangeKind::Cause => Some(Act::Fold),
-        ChangeKind::End(action) => Some(Act::from(action)),
-        ChangeKind::Released => None,
+    let Some(change) = still_counts(&pending.change, schedules, zone, situation.now) else {
+        memory.pending = None;
+        return;
     };
-    let cause = wanted.and_then(|folding| folding.cause);
+    // What the change asks for, and the cause wanted now.
+    let act = match change.kind {
+        ChangeKind::End(action) => Act::from(action),
+        _ => Act::Fold,
+    };
+    let cause = timetable::wanted_at(schedules, zone, situation.now).and_then(|w| w.cause);
 
     // On time (or waiting for the client): make it.
     if !pending.missed {
-        if let Some(act) = act {
-            outcome.steps.push(Step::Do(act));
-        }
+        outcome.steps.push(Step::Do(act));
         set_cause(memory, client, cause, situation.causes, outcome);
         memory.pending = None;
         return;
     }
 
     // Missed, but the client already does what the schedule wants.
-    let Some(act) = act.filter(|act| !act.done_by(client.doing)) else {
+    if act.done_by(client.doing) {
         set_cause(memory, client, cause, situation.causes, outcome);
         memory.pending = None;
         return;
-    };
+    }
 
-    let missed = missed_words(&pending.change, zone, situation.clock, situation.now);
+    let missed = missed_words(&change, zone, situation.clock, situation.now);
     let choice = choice.unwrap_or(schedules.if_missed);
     let done = match choice {
         IfMissed::Ask => {
@@ -397,7 +435,7 @@ fn resolve(
                     act,
                     text: format!(
                         "{missed} (schedule \"{}\"). The client is {}.",
-                        pending.change.schedule,
+                        change.schedule,
                         client.doing.words()
                     ),
                 }));
@@ -1040,6 +1078,151 @@ mod tests {
         assert_eq!(test.check(monday(5, 0)).steps, vec![]);
         // The 6:00 start comes again and is made again.
         assert_eq!(test.check(monday(6, 0)).steps, vec![Step::Do(Act::Fold)]);
+    }
+
+    /// What becomes of a waiting change after an edit: at 23:00 (or 6:00)
+    /// the client is stopped, the edit is made half an hour later, and the
+    /// client comes back (folding, or paused) at `back`. `crash`: the edit
+    /// was saved, but the tray stopped before it saved its memory.
+    fn after_an_edit(
+        list: Vec<Schedule>,
+        waits_from: i64,
+        edit: &dyn Fn(&mut Schedules),
+        crash: bool,
+    ) -> Vec<Step> {
+        let mut test = Test::with(list);
+        test.check(waits_from - 60);
+        let client = test.client.take();
+        test.check(waits_from);
+        assert!(test.memory.pending.is_some());
+        let old = test.schedules.clone();
+        edit(&mut test.schedules);
+        if !crash {
+            let new = test.schedules.clone();
+            let now = waits_from + 1800;
+            schedules_edited(&mut test.memory, &old, &new, &test.zone, now);
+        }
+        test.client = client;
+        let is_end = waits_from == monday(23, 0);
+        test.doing(if is_end {
+            Doing::Folding
+        } else {
+            Doing::Paused
+        });
+        test.check(waits_from + 2700).steps
+    }
+
+    #[test]
+    fn a_waiting_end_counts_as_long_as_its_schedule_is_on() {
+        let every_day = || repeating("Every day", &Weekday::ALL, &[window("06:00", "23:00")]);
+        let date = Date::parse("2026-12-07").unwrap();
+        let finish = vec![Step::Do(Act::Finish)];
+        type Edit = (&'static str, fn(&mut Schedules), bool);
+        let edits: [Edit; 8] = [
+            (
+                "renamed",
+                |all| all.list[0].name = "Nights".to_string(),
+                true,
+            ),
+            (
+                "other days",
+                |all| all.list[0].days = vec![Weekday::Mon],
+                true,
+            ),
+            (
+                "an earlier end",
+                |all| all.list[0].windows = vec![window("06:00", "22:00")],
+                true,
+            ),
+            ("another one deleted", |all| drop(all.list.remove(1)), true),
+            ("deleted", |all| drop(all.list.remove(0)), false),
+            ("off", |all| all.list[0].on = false, false),
+            ("all off", |all| all.on = false, false),
+            ("nothing", |_| {}, true),
+        ];
+        for one_time in [false, true] {
+            for (what, edit, counts) in edits {
+                if one_time && what == "other days" {
+                    continue;
+                }
+                for crash in [false, true] {
+                    let mut first = every_day();
+                    if one_time {
+                        first = once("Every day", date, &[window("06:00", "23:00")]);
+                    }
+                    let other = repeating("Other", &[Weekday::Sun], &[window("06:00", "07:00")]);
+                    let steps = after_an_edit(vec![first, other], monday(23, 0), &edit, crash);
+                    let expected = if counts { finish.clone() } else { vec![] };
+                    assert_eq!(
+                        steps, expected,
+                        "{what}, one-time {one_time}, crash {crash}"
+                    );
+                }
+            }
+        }
+        // Finish became Pause: the schedule as it is now.
+        let steps = after_an_edit(
+            vec![every_day()],
+            monday(23, 0),
+            &|all| all.list[0].end_action = EndAction::Pause,
+            false,
+        );
+        assert_eq!(steps, vec![Step::Do(Act::Pause)]);
+    }
+
+    #[test]
+    fn a_waiting_start_counts_as_long_as_any_window_is_open() {
+        let fold = vec![Step::Do(Act::Fold)];
+        type Edit = (&'static str, fn(&mut Schedules), bool);
+        let edits: [Edit; 5] = [
+            ("the first deleted", |all| drop(all.list.remove(0)), true),
+            ("the first off", |all| all.list[0].on = false, true),
+            ("renamed", |all| all.list[0].name = "Days".to_string(), true),
+            ("both deleted", |all| all.list.clear(), false),
+            ("all off", |all| all.on = false, false),
+        ];
+        for (what, edit, counts) in edits {
+            for crash in [false, true] {
+                let list = vec![
+                    repeating("Every day", &Weekday::ALL, &[window("06:00", "23:00")]),
+                    repeating("Mondays", &[Weekday::Mon], &[window("06:00", "12:00")]),
+                ];
+                let steps = after_an_edit(list, monday(6, 0), &edit, crash);
+                let expected = if counts { fold.clone() } else { vec![] };
+                assert_eq!(steps, expected, "{what}, crash {crash}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_one_time_schedule_stays_on_until_its_end_was_made() {
+        let date = Date::parse("2026-12-07").unwrap();
+        let mut test = Test::with(vec![once("Once", date, &[window("06:00", "23:00")])]);
+        test.check(monday(22, 59));
+        let client = test.client.take();
+        test.check(monday(23, 0));
+        assert!(test.schedules.list[0].on, "its Finish still waits");
+        test.client = client;
+        test.doing(Doing::Folding);
+        let outcome = test.check(monday(23, 45));
+        assert_eq!(outcome.steps, vec![Step::Do(Act::Finish)]);
+        assert!(outcome.schedules_changed && !test.schedules.list[0].on);
+    }
+
+    #[test]
+    fn a_schedule_s_cause_is_switched_back_also_after_a_crash() {
+        // Deleted during its window, and the tray stopped before it saved
+        // what it remembers.
+        let mut schedule = repeating("Cancer", &Weekday::ALL, &[window("06:00", "23:00")]);
+        schedule.cause = Some("cancer".to_string());
+        let mut test = Test::with(vec![schedule]);
+        test.check(monday(5, 59));
+        test.check(monday(6, 0));
+        assert_eq!(test.client.as_ref().unwrap().cause, "cancer");
+        test.schedules.list.clear();
+        let steps = test.check(monday(9, 0)).steps;
+        assert_eq!(steps, vec![Step::SetCause("any".to_string())]);
+        assert_eq!(test.check(monday(9, 1)).steps, vec![]);
     }
 
     #[test]

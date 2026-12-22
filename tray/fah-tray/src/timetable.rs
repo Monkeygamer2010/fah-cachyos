@@ -80,8 +80,8 @@ pub enum ChangeKind {
     Cause,
     /// The last window ends: finish or pause.
     End(EndAction),
-    /// The schedules were edited and no longer ask for folding now. Unlike
-    /// `End` this changes nothing but the cause (see scheduler.rs).
+    /// Only in the memory file of tray 0.5.0 and older, which noted an edit
+    /// this way. Nothing is to be done for it.
     Released,
 }
 

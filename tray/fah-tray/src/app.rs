@@ -2096,19 +2096,24 @@ impl App {
         })
     }
 
-    /// The client as the schedules see it. While auto-pause holds a pause it
-    /// counts as folding (or finishing): it goes on once the game is done.
+    /// The client as the schedules see it. The groups that auto-pause has
+    /// paused (or is resuming) count as folding, or finishing: they go on
+    /// once the game is done. The others count as what they are.
     fn client_for_schedules(&self) -> Option<ClientNow> {
-        let mut client = self.client_now()?;
-        let auto_pause = self.auto_pause.as_ref();
-        if auto_pause.is_some_and(AutoPause::holding_pause) {
-            client.doing = if self.paused_groups.iter().all(|group| group.finishing) {
-                Doing::Finishing
-            } else {
-                Doing::Folding
-            };
+        let mut summary = self.summary()?;
+        let resuming = self.resuming.iter().flat_map(|resuming| &resuming.groups);
+        for ours in self.paused_groups.iter().chain(resuming) {
+            for group in &mut summary.groups {
+                if group.name == ours.name {
+                    group.paused = false;
+                    group.finishing = ours.finishing;
+                }
+            }
         }
-        Some(client)
+        Some(ClientNow {
+            doing: Doing::of(&summary),
+            cause: summary.cause.clone(),
+        })
     }
 
     /// The time zone and time for schedules.
@@ -3357,6 +3362,29 @@ mod tests {
         // The game ends: the "gpu" group folds again.
         app.handle_at(gpu(&[]), t + secs(6));
         assert_eq!(sent(&commands), vec![command(FoldState::Fold, "gpu")]);
+    }
+
+    #[test]
+    fn schedules_see_a_group_that_folds_beside_an_auto_paused_one() {
+        // The group "gpu" finishes, and auto-pause has paused both. Then you
+        // fold the other one, without Finish: a missed Finish is not done yet.
+        let t = Instant::now();
+        let (mut app, _commands, _control) = app_with_gpu_control(1);
+        change(
+            &mut app,
+            json!(["groups", "gpu", {"config": {"paused": false, "finish": true}}]),
+        );
+        app.handle_at(gpu(&[("steam", 50)]), t);
+        change(&mut app, json!(["groups", "", "config", "paused", true]));
+        change(&mut app, json!(["groups", "gpu", "config", "paused", true]));
+        app.handle_at(gpu(&[("steam", 50)]), t + secs(2));
+        change(&mut app, json!(["groups", "", "config", "paused", false]));
+        app.handle_at(gpu(&[("steam", 50)]), t + secs(4));
+        let doing = |app: &App| app.client_for_schedules().unwrap().doing;
+        assert_eq!(doing(&app), Doing::Folding);
+        // Both finish now: that is one for all.
+        change(&mut app, json!(["groups", "", "config", "finish", true]));
+        assert_eq!(doing(&app), Doing::Finishing);
     }
 
     // --- The pause file and asking again -------------------------------------
