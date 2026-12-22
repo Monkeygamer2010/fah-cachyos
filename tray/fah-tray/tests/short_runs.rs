@@ -1,18 +1,27 @@
 //! The real program's two short runs, `--read-gpu` (gpu.rs) and
 //! `--run-schedule` (runner.rs): they do their one job and end, and
 //! `pkill -x fah-tray` does not find them.
+//!
+//! Neither reaches your GPU or your client: the first looks for the GPU in an
+//! empty folder, and the second finds a schedule file with a mistake, so it
+//! ends before it asks the client anything.
 
 use std::fs;
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::Duration;
 
-/// Runs `fah-tray <argument>` with a home folder of its own and returns the
-/// name the process had, and what it printed.
-fn run(argument: &str) -> (String, String) {
+/// Runs `fah-tray <argument> <its home folder>`, with a home folder of its
+/// own, and returns the name the process had and what it printed, on both
+/// outputs.
+fn run(argument: &str) -> (String, String, String) {
     let home = std::env::temp_dir().join(format!("fah-tray{argument}-{}", std::process::id()));
+    let config = home.join(".config/fah-tray");
+    fs::create_dir_all(&config).unwrap();
+    fs::write(config.join("schedule.toml"), "a mistake").unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_fah-tray"))
         .arg(argument)
+        .arg(&home)
         .env("HOME", &home)
         .env_remove("XDG_CONFIG_HOME")
         .env_remove("XDG_STATE_HOME")
@@ -20,7 +29,7 @@ fn run(argument: &str) -> (String, String) {
         // Should it start a tray after all: not one on your desktop.
         .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent")
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()
         .unwrap();
     // A process that has ended stays listed, with its name and the state
@@ -41,26 +50,24 @@ fn run(argument: &str) -> (String, String) {
         .split_once(") Z ")
         .unwrap_or_else(|| panic!("fah-tray {argument} did not end within 20 s: {line}"));
     let (_, name) = before.split_once('(').unwrap();
-    (
-        name.to_string(),
-        String::from_utf8_lossy(&output.stdout).to_string(),
-    )
+    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).to_string();
+    (name.to_string(), text(&output.stdout), text(&output.stderr))
 }
 
 #[test]
 fn read_gpu_prints_one_reading_and_ends() {
-    let (name, printed) = run("--read-gpu");
+    let (name, printed, _) = run("--read-gpu");
     assert_eq!(name, "fah-tray-gpu");
-    // On a computer without an NVIDIA GPU the answer says so.
-    assert!(
-        printed.starts_with(r#"{"Ok":["#) || printed.starts_with(r#"{"Err":""#),
-        "{printed}"
-    );
-    assert_eq!(printed.lines().count(), 1, "{printed}");
+    assert_eq!(printed, "{\"Err\":\"no NVIDIA GPU found\"}\n");
 }
 
 #[test]
 fn a_schedule_check_has_a_name_of_its_own() {
-    let (name, _) = run("--run-schedule");
+    let (name, _, said) = run("--run-schedule");
     assert_eq!(name, "fah-tray-sched");
+    // Nothing at all if a tray of yours runs: that one checks the schedules.
+    assert!(
+        said.is_empty() || said.contains("no schedule is used"),
+        "{said}"
+    );
 }

@@ -80,7 +80,7 @@ fn main() {
         // process (gpu.rs), so that NVIDIA's library never runs in the tray.
         Some(gpu::HELPER_ARG) => {
             rename_this_process(gpu::HELPER_NAME);
-            return gpu::helper_main();
+            return gpu::helper_main(std::env::args().nth(2));
         }
         _ => {}
     }

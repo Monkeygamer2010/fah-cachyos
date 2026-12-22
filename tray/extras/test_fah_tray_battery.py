@@ -43,9 +43,11 @@ class RunningAsRoot(unittest.TestCase):
             os.makedirs(folder)
             with open(os.path.join(folder, "usercustomize.py"), "w") as file:
                 file.write("print('LOADED FROM HOME')\n")
-            output = subprocess.check_output([*command, script, "status"], env=env, text=True)
-        self.assertIn("power source:", output)
-        self.assertNotIn("LOADED FROM HOME", output)
+            # A command it does not know: nothing asks the service or the client.
+            run = subprocess.run([*command, script, "nothing"], env=env, text=True, capture_output=True)
+        self.assertEqual(run.returncode, 2, run.stderr)
+        self.assertIn("usage:", run.stderr)
+        self.assertNotIn("LOADED FROM HOME", run.stdout + run.stderr)
 
 
 class ReadingTheSetting(unittest.TestCase):

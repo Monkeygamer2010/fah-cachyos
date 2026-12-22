@@ -138,6 +138,9 @@ pub(crate) fn read_with(devices_dir: &Path, helper: &Helper) -> Result<Vec<GpuPr
     let output = runner
         .run(&helper.program, &helper.args, None)
         .map_err(|problem| format!("reading the GPU failed: {problem}"))?;
+    // The answer is one whole line, printed when all the reading is done. So
+    // it counts even if the helper then ends badly (in NVIDIA's own clean-up,
+    // say): it says nothing about the reading.
     let mut lines = output.stdout.lines();
     match lines.find_map(|line| serde_json::from_str(line).ok()) {
         Some(answer) => answer,
@@ -153,9 +156,11 @@ pub(crate) fn read_with(devices_dir: &Path, helper: &Helper) -> Result<Vec<GpuPr
 
 /// `fah-tray --read-gpu`: reads the GPU once and prints the answer as one
 /// line of JSON: `{"Ok":[{"name":"steam","percent":12}]}`, or
-/// `{"Err":"the NVIDIA driver is not loaded"}`.
-pub fn helper_main() {
-    let answer = read_here(Path::new(PCI_DEVICES));
+/// `{"Err":"the NVIDIA driver is not loaded"}`. The tests name another
+/// folder to look for the GPU in (`fah-tray --read-gpu <folder>`), so that
+/// they never read yours.
+pub fn helper_main(devices_dir: Option<String>) {
+    let answer = read_here(Path::new(devices_dir.as_deref().unwrap_or(PCI_DEVICES)));
     println!("{}", serde_json::json!(answer));
 }
 
@@ -489,6 +494,9 @@ pub mod tests {
             slow,
             "reading the GPU failed: fah-tray-gpu did not finish within 1 seconds"
         );
+        // An answer that was given in full counts, however the helper ends.
+        let late = shell(r#"echo '{"Ok":[]}'; exit 139"#, HELPER_LIMIT);
+        assert_eq!(read_with(&sysfs, &late), Ok(Vec::new()));
         let missing = Helper {
             program: "/nonexistent/fah-tray".to_string(),
             args: Vec::new(),
