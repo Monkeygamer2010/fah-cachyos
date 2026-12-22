@@ -636,6 +636,15 @@ impl App {
         }
     }
 
+    /// For the debug log: an event kept the main loop busy for `time`, and
+    /// nothing else was heard meanwhile.
+    pub fn note_slow_pass(&self, event: &str, time: Duration) {
+        self.log.write(&format!(
+            "slow: the tray needed {:.1} s for one event ({event})",
+            time.as_secs_f64()
+        ));
+    }
+
     /// Call when the main loop ends: closes the settings window, saves what
     /// the schedules remember and lets the fan thread put the fans back.
     pub fn finish(&mut self) {

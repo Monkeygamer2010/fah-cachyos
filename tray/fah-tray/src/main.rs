@@ -7,7 +7,7 @@
 //!
 //! ```text
 //!   client.rs  (WebSocket) --+
-//!   gpu.rs     (GPU monitor) +--> Event channel --> main loop (app.rs) --> tray (tray.rs)
+//!   gpu.rs     (GPU monitor) +--> Event channel --> main loop (app.rs) --> icon.rs --> tray.rs
 //!   tray.rs    (menu clicks) +                         |  |
 //!   desktop.rs (systemctl)   +                         |  +--> Command channel --> client.rs
 //!   editor.rs  (schedules)   +                         |  |
@@ -27,6 +27,7 @@ mod editor;
 mod event;
 mod fans;
 mod gpu;
+mod icon;
 mod localtime;
 mod pause_file;
 mod quit_signals;
@@ -40,17 +41,23 @@ mod timetable;
 mod tray;
 mod waits;
 
-use ksni::blocking::TrayMethods;
 use std::ffi::CStr;
 use std::os::unix::net::UnixListener;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::app::{App, Flow, GpuMonitor};
 use crate::config::Paths;
-use crate::event::Event;
+use crate::event::{Event, MenuAction};
+use crate::icon::Icon;
 use crate::tray::FahTray;
+
+/// The main loop writes a line in the debug log when one event kept it busy
+/// for longer: the fans hear nothing new meanwhile.
+const SLOW_PASS: Duration = Duration::from_secs(2);
 
 /// Starts everything and runs the main loop until the user quits.
 fn main() {
@@ -113,15 +120,16 @@ fn main() {
         GpuMonitor::NoNvidiaGpu
     };
 
-    // The tray icon. assume_sni_available(true): at login we may start
-    // before Plasma's system tray is ready; wait for it instead of failing.
-    let tray = FahTray::new(event_sender.clone());
-    let handle = match tray.assume_sni_available(true).spawn() {
-        Ok(handle) => handle,
-        Err(error) => {
+    // The tray icon, on its own thread (icon.rs). Without it the tray is of
+    // no use: it quits, putting the fans back first.
+    let no_icon = Arc::new(AtomicBool::new(false));
+    let icon = {
+        let (events, no_icon) = (event_sender.clone(), no_icon.clone());
+        Icon::start(FahTray::new(event_sender.clone()), move |error| {
             eprintln!("fah-tray: cannot create the tray icon: {error}");
-            std::process::exit(1);
-        }
+            no_icon.store(true, Ordering::Relaxed);
+            let _ = events.send(Event::Menu(MenuAction::CloseTray));
+        })
     };
 
     // The main loop: handle one event at a time, then show the result. If
@@ -135,20 +143,26 @@ fn main() {
             Err(RecvTimeoutError::Timeout) => Event::Tick,
             Err(RecvTimeoutError::Disconnected) => break,
         };
+        let (name, start) = (event.name(), Instant::now());
         let flow = app.handle(event);
         // Only bother the tray (and Plasma) when something changed.
         let view = app.view();
         if shown.as_ref() != Some(&view) {
             shown = Some(view.clone());
-            handle.update(|tray| tray.view = view);
+            icon.show(view);
+        }
+        if start.elapsed() > SLOW_PASS {
+            app.note_slow_pass(&name, start.elapsed());
         }
         if flow == Flow::Quit {
             break;
         }
     }
     app.finish();
-
-    handle.shutdown().wait();
+    icon.close();
+    if no_icon.load(Ordering::Relaxed) {
+        std::process::exit(1);
+    }
 }
 
 /// Gives this process another name than "fah-tray", so that `pkill -x

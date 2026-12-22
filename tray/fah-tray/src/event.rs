@@ -62,6 +62,15 @@ pub enum Event {
     SettingsWindow { id: u64, what: WindowEvent },
 }
 
+impl Event {
+    /// What kind of event it is, without what it says: for the debug log.
+    pub fn name(&self) -> String {
+        let text = format!("{self:?}");
+        let end = text.find([' ', '(', '{']).unwrap_or(text.len());
+        text[..end].to_string()
+    }
+}
+
 /// The tray menu items. `Clone` lets every menu item keep its own copy.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MenuAction {

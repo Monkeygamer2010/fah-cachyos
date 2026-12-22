@@ -10,7 +10,7 @@ publish = false
 # System tray icon and menu over D-Bus (StatusNotifierItem). The "blocking"
 # feature gives a normal, non-async API. ksni still needs an async runtime
 # inside; "tokio" is its default and pulls in fewer crates than "async-io".
-ksni = { version = "0.3.8", features = ["blocking"] }
+ksni = { version = "0.3.9", features = ["blocking"] }
 
 # WebSocket client for talking to fah-client. Only the "handshake" feature:
 # we connect to 127.0.0.1 without TLS, so no TLS libraries are needed.
