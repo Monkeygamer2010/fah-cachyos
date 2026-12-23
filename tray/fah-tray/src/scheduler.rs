@@ -301,21 +301,20 @@ fn waiting_end(memory: &Memory) -> Option<&Change> {
 }
 
 /// The schedule that a waiting end belongs to (its place in the list): the
-/// one whose window ends at that moment, or else (its times were changed)
-/// the only one with its name.
+/// only one with its name, if that is on; or else (renamed by hand, say) the
+/// one whose window ends at that moment.
 fn owner(end: &Change, schedules: &Schedules, zone: &dyn Zone) -> Option<usize> {
-    timetable::ended_by(schedules, zone, end.at).or_else(|| {
-        let mut named =
-            (0..schedules.list.len()).filter(|index| schedules.list[*index].name == end.schedule);
-        let index = named.next()?;
-        named.next().is_none().then_some(index)
-    })
+    let mut named =
+        (0..schedules.list.len()).filter(|index| schedules.list[*index].name == end.schedule);
+    let only = named.next().filter(|_| named.next().is_none());
+    only.filter(|index| schedules.list[*index].on)
+        .or_else(|| timetable::ended_by(schedules, zone, end.at))
+        .or(only)
 }
 
 /// You edited the schedule at `index` in the tray (`new_name`: what it is
 /// called now) or deleted it (`None`). An end of it that waits goes along, or
-/// is nobody's any more: no schedule has an empty name, so a new one with the
-/// old name does not bring it back. (`schedules`: as they were before.)
+/// is dropped. (`schedules`: as they were before.)
 pub fn edited_in_the_tray(
     memory: &mut Memory,
     schedules: &Schedules,
@@ -323,9 +322,22 @@ pub fn edited_in_the_tray(
     index: usize,
     new_name: Option<&str>,
 ) {
-    let its_own = waiting_end(memory).and_then(|end| owner(end, schedules, zone)) == Some(index);
-    if let Some(pending) = memory.pending.as_mut().filter(|_| its_own) {
-        pending.change.schedule = new_name.unwrap_or_default().to_string();
+    let Some(end) = waiting_end(memory) else {
+        return;
+    };
+    if owner(end, schedules, zone) != Some(index) {
+        return;
+    }
+    let name = new_name.map(str::to_string).or_else(|| {
+        // Another one that ended at that moment, too, still wants it.
+        let mut others = schedules.clone();
+        others.list.remove(index);
+        let heir = timetable::ended_by(&others, zone, end.at)?;
+        Some(others.list[heir].name.clone())
+    });
+    match (name, memory.pending.as_mut()) {
+        (Some(name), Some(pending)) => pending.change.schedule = name,
+        _ => memory.pending = None,
     }
 }
 

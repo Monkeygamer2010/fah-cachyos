@@ -3897,6 +3897,82 @@ mod tests {
         }
     }
 
+    /// Everything in `schedules` ends at 23:00 while the client is away: that
+    /// end waits. Returns the client's state too, to connect it again.
+    fn an_end_waits(
+        dir: &TempDir,
+        schedules: &Schedules,
+    ) -> (App, Receiver<Command>, serde_json::Value) {
+        let (mut app, commands) = scheduled_app(dir, schedules, monday(22, 58), FOLDING);
+        tick_at(&mut app, monday(22, 59));
+        let client = app.state.to_json();
+        app.handle(Event::ClientDisconnected);
+        tick_at(&mut app, monday(23, 0));
+        tick_at(&mut app, monday(23, 5));
+        states(&commands);
+        (app, commands, client)
+    }
+
+    #[test]
+    fn a_deleted_schedule_s_end_does_not_go_to_a_new_one() {
+        // The new one ends at the same time of day, as every ready-made one.
+        let dir = TempDir::new("deleted-new-one");
+        let (mut app, commands, client) = an_end_waits(&dir, &every_day());
+        app.handle(Event::Menu(MenuAction::DeleteSchedule {
+            index: 0,
+            name: "Every day".to_string(),
+        }));
+        tick_at(&mut app, monday(23, 6));
+        app.handle(Event::Menu(MenuAction::AddPreset(Preset::Weekdays)));
+        connect(&mut app, client);
+        tick_at(&mut app, monday(23, 30));
+        assert_eq!(states(&commands), vec![], "its end was dropped");
+    }
+
+    #[test]
+    fn a_waiting_end_stays_with_its_own_schedule_beside_another_one() {
+        // Both end at 23:00; the first one's Finish counts.
+        let mut late = repeating("Late", &Weekday::ALL, &[window("20:00", "23:00")]);
+        late.end_action = EndAction::Pause;
+        let mut schedules = only(evenings());
+        schedules.list.push(late);
+        let edit_first = |app: &mut App| {
+            let mut new = evenings();
+            new.windows = vec![window("18:00", "22:30")];
+            app.handle(Event::EditorDone {
+                target: Target::Edit {
+                    index: 0,
+                    name: "Evenings".to_string(),
+                },
+                result: Ok(Some(new)),
+                causes: vec![],
+            });
+        };
+        let delete = |app: &mut App, index: usize, name: &str| {
+            let name = name.to_string();
+            app.handle(Event::Menu(MenuAction::DeleteSchedule { index, name }));
+        };
+        for what in ["new times", "new times, other deleted", "deleted"] {
+            let dir = TempDir::new(&format!("two-ends-{}", what.replace(' ', "-")));
+            let (mut app, commands, client) = an_end_waits(&dir, &schedules);
+            match what {
+                "deleted" => delete(&mut app, 0, "Evenings"),
+                _ => edit_first(&mut app),
+            }
+            if what.ends_with("other deleted") {
+                delete(&mut app, 1, "Late");
+            }
+            connect(&mut app, client);
+            tick_at(&mut app, monday(23, 30));
+            // With the first one deleted, the other one's end is still due.
+            let expected = match what {
+                "deleted" => FoldState::Pause,
+                _ => FoldState::Finish,
+            };
+            assert_eq!(states(&commands), vec![to_all(expected)], "{what}");
+        }
+    }
+
     #[test]
     fn an_answer_while_the_client_is_stopped_is_not_lost() {
         let dir = TempDir::new("answer-stopped");
