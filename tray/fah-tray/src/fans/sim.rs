@@ -1044,6 +1044,71 @@ fn settings_show_what_is_wanted_said_and_real() {
     assert_eq!(now(&mut laptop, 30), [""; 0]);
 }
 
+/// The debug log's lines about fans that should be up while nothing is sent.
+#[test]
+fn the_log_says_once_why_nothing_was_sent() {
+    let why = |laptop: &Laptop| -> Vec<String> {
+        let lines = laptop.log.iter();
+        let lines = lines.filter_map(|line| line.split_once("nothing was sent"));
+        lines.map(|(_, why)| why.to_string()).collect()
+    };
+    type Block = fn(&mut Laptop);
+    let cases: [(&str, Block, &str); 6] = [
+        ("nothing", |_| {}, ""),
+        ("no DAMX", |l| l.machine().down = true, NOT_RUNNING),
+        ("battery", |l| l.machine().plug(false), "on battery"),
+        (
+            "Quiet",
+            |l| l.machine().set_profile("quiet"),
+            "DAMX is in Quiet",
+        ),
+        ("refused", |l| l.machine().refused = 99, "Invalid argument"),
+        (
+            "the runner",
+            |l| l.input.active = false,
+            "logged-out runner",
+        ),
+    ];
+    for (what, block, expected) in cases {
+        for before in [true, false] {
+            let mut laptop = Laptop::new(Goal::Max, AfterFolding::Auto, true);
+            laptop.hears(|_| {});
+            laptop.run(40);
+            // In the way from the start, or while the fans are up.
+            if before {
+                block(&mut laptop);
+            } else {
+                laptop.client(Doing::Folding);
+                laptop.run(60);
+                block(&mut laptop);
+            }
+            laptop.input.doing = Some(Doing::Folding);
+            laptop.worker.set_input(laptop.input.clone());
+            laptop.run(4);
+            assert_eq!(why(&laptop), [""; 0], "{what}: too early");
+            laptop.run(300);
+            let said = why(&laptop);
+            // (Fans that are up already stay so without DAMX, too, and while
+            // the runner has them.)
+            let up = !before && ["no DAMX", "refused", "the runner"].contains(&what);
+            if what == "nothing" || up {
+                assert_eq!(said, [""; 0], "{what}, before {before}");
+            } else {
+                assert_eq!(said.len(), 1, "{what}, before {before}: {said:?}");
+                assert!(said[0].contains(expected), "{what}: {said:?}");
+            }
+        }
+    }
+    // Your own change, and a tray that starts after it.
+    let mut laptop = Laptop::folding(Goal::Max, AfterFolding::Auto, true);
+    laptop.machine().by_hand((45, 45));
+    laptop.run(120);
+    assert_eq!(why(&laptop), [" for 6 s: you changed the fans"]);
+    laptop.crash();
+    laptop.run(60);
+    assert_eq!(why(&laptop).len(), 2, "said again by the new tray");
+}
+
 /// A long time with everything happening at random moments, and a check every
 /// second that the fans are right.
 mod at_random {

@@ -477,6 +477,9 @@ pub struct Worker {
     slow: bool,
     /// When to see whether a driver has set the tray's old level again.
     old_level_at: Option<i64>,
+    /// Since when the fans should be up while nothing is sent, and the
+    /// reason that the debug log gave.
+    unsent: Option<(i64, String)>,
     /// Steering towards a target in RPM.
     correction: Option<(u32, Correction)>,
     /// A write would go elsewhere than where the tray holds the fans
@@ -591,6 +594,7 @@ impl Worker {
             doubt: None,
             slow: false,
             old_level_at: None,
+            unsent: None,
             correction: None,
             elsewhere: false,
             asked_to_measure: false,
@@ -680,8 +684,13 @@ impl Worker {
 
     /// One check. Returns a report when something to show changed.
     pub fn check(&mut self, now: i64) -> Option<FanReport> {
-        if !self.input.active || self.measuring.is_some() {
+        if self.measuring.is_some() {
             return None;
+        }
+        if !self.input.active {
+            let want = plan::wanted(&self.memory, &self.situation(now));
+            self.explain_silence(want.as_ref(), now);
+            return self.report(None).filter(|report| !report.log.is_empty());
         }
         if let Some(unreadable) = self.unreadable.take() {
             self.say(unreadable.body.clone());
@@ -698,9 +707,60 @@ impl Worker {
                 self.refresh(now);
             }
         }
+        self.explain_silence(want.as_ref(), now);
         self.line = self.line_now(want.as_ref());
         self.save();
         self.report(want.as_ref())
+    }
+
+    /// For the debug log: something wants the fans up, but nothing was sent
+    /// for a while. Says why, once for each reason.
+    fn explain_silence(&mut self, want: Option<&Want>, now: i64) {
+        let held = self.memory.held.is_some() && !self.memory.hands_off;
+        let Some(want) = want.filter(|_| !held || self.again.is_some()) else {
+            self.unsent = None;
+            return;
+        };
+        let (since, said) = self.unsent.take().unwrap_or((now, String::new()));
+        let why = match (0..SAY_WHY_AFTER).contains(&(now - since)) {
+            true => said.clone(),
+            false => self.why_unsent(want),
+        };
+        if why != said {
+            let seconds = now - since;
+            self.say(format!(
+                "the fans should be up, but nothing was sent for {seconds} s: {why}"
+            ));
+        }
+        self.unsent = Some((since, why));
+    }
+
+    /// Why the fans are not turned up now.
+    fn why_unsent(&self, want: &Want) -> String {
+        if !self.input.active {
+            return "the logged-out runner still acts on them".to_string();
+        }
+        if self.app.is_none() {
+            return self.no_app_words();
+        }
+        if self.memory.hands_off {
+            return "you changed the fans".to_string();
+        }
+        if self.battery == Some(true) {
+            return "the laptop runs on battery".to_string();
+        }
+        if let Some(quiet) = self.quiet() {
+            return quiet;
+        }
+        if self.target_for(want.goal).is_none() {
+            return "the fan speeds were not measured yet".to_string();
+        }
+        if let Some(restore) = &self.memory.restore {
+            let problem = restore.problem.clone().unwrap_or_default();
+            return format!("they must be put back first. {problem}");
+        }
+        let problem = self.problem.clone();
+        problem.unwrap_or("no reason is known".to_string())
     }
 
     /// The tray has the fans up, or still has to put them back.
@@ -718,6 +778,17 @@ impl Worker {
             && (self.sent.is_some() || self.again.is_some() || self.doubt.is_some() || self.slow)
     }
 
+    /// What decides whether the fans are wanted up now.
+    fn situation(&self, now: i64) -> Situation {
+        Situation {
+            now,
+            doing: self.input.doing,
+            window: self.input.window.clone(),
+            general: self.settings.general,
+            gap: self.runs.gap(),
+        }
+    }
+
     /// Notices what may have changed the fans, and works out what is wanted.
     fn look_around(&mut self, now: i64) -> Option<Want> {
         if !self.started {
@@ -731,13 +802,7 @@ impl Worker {
             self.disturb(Cause::Charger, now);
         }
         self.battery = Some(on_battery);
-        let situation = Situation {
-            now,
-            doing: self.input.doing,
-            window: self.input.window.clone(),
-            general: self.settings.general,
-            gap: self.runs.gap(),
-        };
+        let situation = self.situation(now);
         if plan::observe(&mut self.memory, &situation) {
             self.disturb(Cause::Sleep, now);
         }

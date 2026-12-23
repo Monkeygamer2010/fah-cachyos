@@ -85,6 +85,10 @@ pub const READ_EVERY: i64 = 30;
 /// The same while the settings window is open, which shows it.
 pub const READ_EVERY_OPEN: i64 = 10;
 
+/// The fans should be up, but nothing was sent for this long: the debug log
+/// says why.
+pub const SAY_WHY_AFTER: i64 = 5;
+
 /// A gap this long between two of the tray's checks means that the computer
 /// was asleep (or its clock was set).
 pub const GAP: i64 = 20;
