@@ -31,6 +31,12 @@ pub mod profile;
 pub mod rpm;
 #[cfg(test)]
 pub mod sim;
+/// The same tests once more, on a pretend laptop whose fans are as fast as
+/// those of a real one (sim.rs, `fans`).
+#[cfg(test)]
+#[path = "sim.rs"]
+#[allow(clippy::duplicate_mod)]
+mod sim_anv15;
 pub mod worker;
 
 use serde::{Deserialize, Serialize};

@@ -8,6 +8,9 @@
 //! refused, and a read inside DAMX can fail (it then says 0,0).
 //!
 //! Time is pretended too: `run(60)` takes no time.
+//!
+//! All of it runs twice (mod.rs): once with made-up fans, and once with the
+//! speeds of a real laptop (`fans`).
 
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -20,6 +23,7 @@ use crate::fans::damx::tests::tempdir::TempDir;
 use crate::fans::damx::{TOP_LEVEL, levels_of, setting_of};
 use crate::fans::limits::*;
 use crate::fans::plan::{self, Memory, Notice, Restore, WindowNow};
+use crate::fans::profile::tests::TOLD;
 use crate::fans::rpm::{self, FanTable, Sensor, Table};
 use crate::fans::worker::{FanInput, FanLine, FanSettings, Places, Runs, Worker};
 use crate::fans::{
@@ -29,6 +33,61 @@ use crate::scheduler::Doing;
 
 pub const MAX: (u8, u8) = (100, 100);
 pub const AUTO: (u8, u8) = (0, 0);
+
+/// How fast the two fans run, and how quickly they change, in RPM.
+struct Fans {
+    max: [f64; 2],
+    /// By themselves, on a cool laptop and on a hot one.
+    auto: [f64; 2],
+    hot: [f64; 2],
+    /// What one percent more gives (0% would be 500 RPM).
+    per_percent: f64,
+    /// A second changes them by this much at most.
+    faster: f64,
+    slower: [f64; 2],
+    /// Slower than this, they slow down more slowly.
+    calm: [f64; 2],
+    slower_then: [f64; 2],
+}
+
+const MADE_UP: Fans = Fans {
+    max: [6100.0, 5900.0],
+    auto: [2000.0, 1900.0],
+    hot: [5000.0, 4800.0],
+    per_percent: 50.0,
+    faster: 900.0,
+    slower: [700.0, 700.0],
+    calm: [0.0, 0.0],
+    slower_then: [700.0, 700.0],
+};
+
+/// An Acer Nitro V15 (ANV15-51), measured with DAMX: Max after 5 seconds;
+/// then automatic, with 7,000 and 6,594 RPM after 5 seconds, 3,978 and 3,796
+/// after 15, and 3,267 and 2,822 after 30. (`hot` and `per_percent` are made
+/// up.)
+const ANV15: Fans = Fans {
+    max: [8357.0, 7840.0],
+    auto: [3267.0, 2822.0],
+    hot: [6600.0, 6400.0],
+    per_percent: 75.0,
+    faster: 1100.0,
+    slower: [290.0, 265.0],
+    calm: [4000.0, 3850.0],
+    slower_then: [47.0, 65.0],
+};
+
+/// The fans of the pretend laptop: this file is compiled twice (mod.rs).
+fn fans() -> &'static Fans {
+    match module_path!().ends_with("anv15") {
+        true => &ANV15,
+        false => &MADE_UP,
+    }
+}
+
+/// The speed at a level in percent.
+fn rpm_at(percent: u32) -> u32 {
+    500 + fans().per_percent as u32 * percent
+}
 
 /// The laptop: its fans, its driver and DAMX's daemon.
 pub struct Machine {
@@ -42,6 +101,8 @@ pub struct Machine {
     pub profile: String,
     /// Writing a profile drops the fans to automatic; the number stays.
     pub profile_resets: bool,
+    /// The kernel tells of every profile write, also of the same one again.
+    pub tells: bool,
     /// The next fan writes change only the number.
     pub ignored: u32,
     /// The next reads fail inside the daemon: it says 0,0.
@@ -70,6 +131,7 @@ impl Machine {
     pub fn set_profile(&mut self, profile: &str) {
         self.profile = profile.to_string();
         std::fs::write(self.dir.join("platform_profile"), format!("{profile}\n")).unwrap();
+        TOLD.set(self.tells);
         if matches!(profile, "quiet" | "low-power") {
             self.by_hand(AUTO); // The driver does that.
         } else if self.profile_resets {
@@ -91,20 +153,23 @@ impl Machine {
     fn goal(&self, fan: usize) -> f64 {
         let level = if fan == 0 { self.real.0 } else { self.real.1 };
         match level {
-            _ if self.real == MAX => [6100.0, 5900.0][fan],
-            0 if self.hot => [5000.0, 4800.0][fan],
-            0 => [2000.0, 1900.0][fan],
+            _ if self.real == MAX => fans().max[fan],
+            0 if self.hot => fans().hot[fan],
+            0 => fans().auto[fan],
             1..5 => 0.0,
-            level => 500.0 + 50.0 * f64::from(level),
+            level => f64::from(rpm_at(level.into())),
         }
     }
 
-    /// A second passes: the fans speed up by at most 900 RPM, or slow down by
-    /// 700.
+    /// A second passes, and the fans get closer to their speed.
     pub fn second(&mut self) {
         for fan in 0..2 {
             let step = self.goal(fan) - self.rpm[fan];
-            self.rpm[fan] += step.clamp(-700.0, 900.0);
+            let slower = match self.rpm[fan] > fans().calm[fan] {
+                true => fans().slower[fan],
+                false => fans().slower_then[fan],
+            };
+            self.rpm[fan] += step.clamp(-slower, fans().faster);
             if step != 0.0 {
                 let rpm = self.rpm[fan] as u32;
                 rpm::tests::set_rpm(&self.dir.join("hwmon"), 0, fan as u32 + 1, rpm);
@@ -221,15 +286,17 @@ impl Laptop {
     pub fn new(goal: Goal, after: AfterFolding, measured: bool) -> Laptop {
         let dir = TempDir::new();
         let path = dir.path().to_path_buf();
-        rpm::tests::fake_hwmon(&path.join("hwmon"), &[("acer", &[(1, 2000), (2, 1900)])]);
+        let [cpu, gpu] = fans().auto.map(|rpm| rpm as u32);
+        rpm::tests::fake_hwmon(&path.join("hwmon"), &[("acer", &[(1, cpu), (2, gpu)])]);
         power::tests::laptop(&path.join("power"), true);
         let machine = Arc::new(Mutex::new(Machine {
             number: AUTO,
             real: AUTO,
-            rpm: [2000.0, 1900.0],
+            rpm: fans().auto,
             hot: false,
             profile: String::new(),
             profile_resets: false,
+            tells: false,
             ignored: 0,
             blind: 0,
             refused: 0,
@@ -245,23 +312,23 @@ impl Laptop {
         machine.lock().unwrap().set_profile("balanced-performance");
         MACHINE.with(|current| *current.borrow_mut() = Some(machine.clone()));
         if measured {
-            let fan = |label: &str, file: &str, max_mode_rpm: u32| FanTable {
+            let fan = |label: &str, file: &str, max: f64| FanTable {
                 sensor: Sensor {
                     device: "acer".to_string(),
                     file: file.to_string(),
                     label: label.to_string(),
                 },
                 points: (1..=10)
-                    .map(|n| (n * 10, 500 + 500 * u32::from(n)))
+                    .map(|n| (n * 10, rpm_at(u32::from(n) * 10)))
                     .collect(),
                 lowest_spinning: Some(5),
-                max_mode_rpm,
+                max_mode_rpm: max as u32,
             };
             let table = Table {
                 app: "damx".to_string(),
                 fans: vec![
-                    fan("CPU fan", "fan1_input", 6100),
-                    fan("GPU fan", "fan2_input", 5900),
+                    fan("CPU fan", "fan1_input", fans().max[0]),
+                    fan("GPU fan", "fan2_input", fans().max[1]),
                 ],
                 ..Table::default()
             };
@@ -383,6 +450,44 @@ impl Laptop {
     }
 }
 
+/// The real laptop's output, row by row: what was sent, and the speeds so
+/// many seconds later.
+#[test]
+fn the_pretend_fans_are_as_fast_as_the_measured_ones() {
+    if !std::ptr::eq(fans(), &ANV15) {
+        return; // Made up.
+    }
+    let mut laptop = Laptop::new(Goal::Max, AfterFolding::Auto, true);
+    type Speeds = &'static [(i64, [f64; 2])];
+    let rows: [((u8, u8), Speeds); 4] = [
+        (MAX, &[(5, [8325.0, 7784.0]), (10, [8325.0, 7840.0])]),
+        (
+            AUTO,
+            &[
+                (5, [7000.0, 6594.0]),
+                (15, [3978.0, 3796.0]),
+                (30, [3267.0, 2822.0]),
+            ],
+        ),
+        (MAX, &[(8, [8325.0, 7728.0])]),
+        (AUTO, &[(12, [4911.0, 4647.0])]),
+    ];
+    for (level, speeds) in rows {
+        laptop.machine().by_hand(level);
+        let start = laptop.now;
+        for (after, measured) in speeds {
+            laptop.run(start + after - laptop.now);
+            for (fan, measured) in measured.iter().enumerate() {
+                let rpm = laptop.machine().rpm[fan];
+                assert!(
+                    (rpm / measured - 1.0).abs() < 0.03,
+                    "{level:?}, {after} s: {rpm}, not {measured}"
+                );
+            }
+        }
+    }
+}
+
 /// The two ways back, with measured fans and without.
 const WAYS: [(AfterFolding, bool); 4] = [
     (AfterFolding::Auto, true),
@@ -490,7 +595,7 @@ fn automatic_fans_that_are_loud_on_a_hot_laptop_are_no_alarm() {
         laptop.client(Doing::Paused);
         laptop.run(300);
         assert_eq!(laptop.machine().real, AUTO);
-        // Sent once: 5,000 RPM is loud, but not the tray's speed.
+        // Sent once: that is loud, but not the tray's speed.
         let autos = laptop
             .machine()
             .writes
@@ -509,14 +614,18 @@ fn a_profile_written_again_does_not_leave_the_fans_down() {
             // Another profile, and the same one again, which the file does
             // not show: DAMX's window sends it whenever it opens.
             for profile in ["performance", "balanced-performance"] {
-                let mut laptop = Laptop::folding(Goal::Max, after, measured);
-                laptop.machine().profile_resets = resets;
-                laptop.machine().set_profile(profile);
-                laptop.run(1);
-                laptop.takes(MAX, SPEED_EVERY + 8);
-                laptop.run(200);
-                assert_eq!(laptop.machine().real, MAX);
-                assert_eq!(laptop.notices, []);
+                // The kernel tells of it; if not, the speed shows it.
+                for (tells, within) in [(true, CHECK_EVERY), (false, SPEED_EVERY + 8)] {
+                    let mut laptop = Laptop::folding(Goal::Max, after, measured);
+                    laptop.machine().profile_resets = resets;
+                    laptop.machine().tells = tells;
+                    laptop.machine().set_profile(profile);
+                    laptop.run(1);
+                    laptop.takes(MAX, within);
+                    laptop.run(200);
+                    assert_eq!(laptop.machine().real, MAX);
+                    assert_eq!(laptop.notices, []);
+                }
             }
         }
     }
@@ -893,12 +1002,16 @@ fn settings_show_what_is_wanted_said_and_real() {
         laptop.run(seconds);
         laptop.now_lines.clone()
     };
+    let [cpu, gpu] = fans()
+        .auto
+        .map(|rpm| rpm::commas((rpm as u32 + 25) / 50 * 50));
+    let real = format!("Real speed: CPU fan {cpu} RPM, GPU fan {gpu} RPM");
     assert_eq!(
         now(&mut laptop, 10),
         [
             "The tray wants: nothing: the client does not fold, or no setting turns the fans up",
             "DAMX says: automatic",
-            "Real speed: CPU fan 2,000 RPM, GPU fan 1,900 RPM",
+            real.as_str(),
         ]
     );
     // The firmware does not follow: that is what it shows.
@@ -909,7 +1022,7 @@ fn settings_show_what_is_wanted_said_and_real() {
         [
             "The tray wants: Max (the client folds)",
             "DAMX says: Max",
-            "Real speed: CPU fan 2,000 RPM, GPU fan 1,900 RPM",
+            real.as_str(),
         ]
     );
     laptop.client(Doing::Paused);
@@ -1015,13 +1128,14 @@ mod at_random {
         let goals = [
             (Goal::Max, MAX),
             (Goal::Percent(60), (60, 60)),
-            (Goal::Rpm(4000), (70, 70)),
+            (Goal::Rpm(rpm_at(70)), (70, 70)),
         ];
         // Without a table a level can only be checked once it was seen.
         let pick = |dice: &mut Dice| goals[if measured { dice.below(3) as usize } else { 0 }];
         let (goal, general) = pick(&mut dice);
         let mut laptop = Laptop::new(goal, after, measured);
         laptop.machine().profile_resets = resets;
+        laptop.machine().tells = seed.is_multiple_of(2);
         let mut judge = Judge {
             after,
             general,
@@ -1475,7 +1589,8 @@ mod found_later {
         let file = laptop.dir.path().join("state").join(rpm::TABLE_FILE);
         let mut table = rpm::load_table(&file).unwrap();
         for fan in &mut table.fans {
-            fan.max_mode_rpm = 7300; // They reach 6,100 and 5,900 now: 83%.
+            // They reach 83% of that now.
+            fan.max_mode_rpm = (fans().max[0] / 0.835) as u32;
         }
         rpm::save_table(&table, &file).unwrap();
         laptop.run(40);
@@ -1491,7 +1606,9 @@ mod found_later {
     #[test]
     fn automatic_as_fast_as_the_target_is_no_alarm() {
         // A slow target, and a fast one on a laptop that is still warm.
-        for (goal, warm) in [(Goal::Rpm(2000), false), (Goal::Rpm(4900), true)] {
+        let (slow, fast) = (fans().auto[0] as u32, fans().hot[1] as u32 + 100);
+        for (rpm, warm) in [(slow, false), (fast, true)] {
+            let goal = Goal::Rpm(rpm);
             let mut laptop = Laptop::new(goal, AfterFolding::Auto, true);
             let temperature = laptop.dir.path().join("hwmon/hwmon0/temp1_input");
             std::fs::write(temperature, "76000\n").unwrap();
@@ -1631,8 +1748,8 @@ mod found_later {
                 rpm::tests::set_rpm(&hwmon, 0, 2, 65535);
             }
             if second == 13 {
-                rpm::tests::set_rpm(&hwmon, 0, 1, 6100);
-                rpm::tests::set_rpm(&hwmon, 0, 2, 5900);
+                rpm::tests::set_rpm(&hwmon, 0, 1, fans().max[0] as u32);
+                rpm::tests::set_rpm(&hwmon, 0, 2, fans().max[1] as u32);
             }
             laptop.now += 1;
             if laptop.now % CHECK_EVERY == 0 {
@@ -1653,14 +1770,15 @@ mod found_later {
     #[test]
     fn hot_fans_that_do_not_slow_down_are_no_alarm_and_cool_ones_are() {
         for (degrees, notices) in [(88, 0), (45, 1)] {
-            let mut laptop = Laptop::new(Goal::Rpm(4900), AfterFolding::Auto, true);
+            let goal = Goal::Rpm(fans().hot[1] as u32 + 100);
+            let mut laptop = Laptop::new(goal, AfterFolding::Auto, true);
             let temperature = laptop.dir.path().join("hwmon/hwmon0/temp1_input");
             std::fs::write(temperature, format!("{degrees}000\n")).unwrap();
             laptop.run(40);
             laptop.client(Doing::Folding);
             laptop.run(120);
             if degrees > 80 {
-                laptop.machine().hot = true; // 5,000 and 4,800 RPM by itself.
+                laptop.machine().hot = true; // About as fast by itself.
             } else {
                 laptop.machine().ignored = 1000;
             }
@@ -1697,9 +1815,9 @@ mod found_later {
         let mut laptop = Laptop::folding(Goal::Max, AfterFolding::Auto, true);
         let hwmon = laptop.dir.path().join("hwmon");
         for _ in 0..12 {
-            rpm::tests::set_rpm(&hwmon, 0, 1, 2000);
+            rpm::tests::set_rpm(&hwmon, 0, 1, fans().auto[0] as u32);
             laptop.run(2);
-            rpm::tests::set_rpm(&hwmon, 0, 1, 6100);
+            rpm::tests::set_rpm(&hwmon, 0, 1, fans().max[0] as u32);
             laptop.run(10);
         }
         assert_eq!(laptop.machine().writes.len(), 1, "{:?}", laptop.log);

@@ -41,7 +41,7 @@ impl Watch {
     pub fn look(&mut self) -> bool {
         let told = self.file.as_ref().is_some_and(was_written);
         if self.file.is_none() {
-            self.file = File::open(&self.path).ok();
+            self.file = open(&self.path);
         }
         // Read from the start each time, or the kernel does not tell again.
         let mut text = String::new();
@@ -59,9 +59,20 @@ impl Watch {
     }
 }
 
+/// Opens the file: from now on the kernel tells of every write.
+fn open(path: &Path) -> Option<File> {
+    #[cfg(test)]
+    tests::TOLD.set(false);
+    File::open(path).ok()
+}
+
 /// True if the kernel says that the file was written since it was last read
 /// ("sysfs_notify").
 fn was_written(file: &File) -> bool {
+    #[cfg(test)]
+    if tests::TOLD.take() {
+        return true;
+    }
     let mut poll = libc::pollfd {
         fd: file.as_raw_fd(),
         events: libc::POLLPRI,
@@ -73,9 +84,29 @@ fn was_written(file: &File) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use crate::fans::damx::tests::tempdir::TempDir;
+
+    thread_local! {
+        /// The kernel tells of a write. A test sets it: nobody tells of a
+        /// write to a plain file, as the tests have it.
+        pub static TOLD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    #[test]
+    fn the_same_profile_written_again_is_noticed() {
+        let dir = TempDir::new();
+        let path = dir.path().join("platform_profile");
+        std::fs::write(&path, "performance\n").unwrap();
+        let mut watch = Watch::new(&path);
+        TOLD.set(true); // Before it was opened: that does not count.
+        assert!(!watch.look());
+        assert!(!watch.look());
+        TOLD.set(true);
+        assert!(watch.look());
+        assert!(!watch.look(), "once");
+    }
 
     #[test]
     fn a_changed_profile_is_noticed_once() {
