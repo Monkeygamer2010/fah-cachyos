@@ -66,6 +66,7 @@ impl Block {
         let ends = self.runs.iter().flat_map(|run| [run.start, run.end]);
         let mut moments: Vec<i64> = ends.filter(|at| *at > after && *at < self.end).collect();
         moments.sort();
+        moments.dedup(); // Often one run starts where another one ends.
         moments
     }
 }

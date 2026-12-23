@@ -200,13 +200,12 @@ pub fn read_result(output: &str, causes: &[String]) -> Result<Option<Schedule>, 
 
 /// Why `qml6` could not be started, in plain words. Only a missing program
 /// is about installing anything; "Too many open files" means the tray has
-/// run out of them, which restarting it clears.
+/// run out of them, which restarting it clears. (ENFILE, when the whole
+/// computer has, is not about the tray.)
 pub fn qml6_problem(error: &std::io::Error) -> String {
     if error.kind() == std::io::ErrorKind::NotFound {
         "qml6 is not installed (install the qt6-declarative package)".to_string()
-    } else if error.raw_os_error() == Some(libc::EMFILE)
-        || error.raw_os_error() == Some(libc::ENFILE)
-    {
+    } else if error.raw_os_error() == Some(libc::EMFILE) {
         format!(
             "the tray has too many files open ({error}); restart the tray: choose Close tray \
              only, then start Folding@home Tray again from the application launcher"

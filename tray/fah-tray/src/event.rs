@@ -70,10 +70,23 @@ pub enum Event {
 
 impl Event {
     /// What kind of event it is, without what it says: for the debug log.
-    pub fn name(&self) -> String {
-        let text = format!("{self:?}");
-        let end = text.find([' ', '(', '{']).unwrap_or(text.len());
-        text[..end].to_string()
+    pub fn name(&self) -> &'static str {
+        match self {
+            Event::ClientConnected => "ClientConnected",
+            Event::ClientMessage(_) => "ClientMessage",
+            Event::ClientDisconnected => "ClientDisconnected",
+            Event::Gpu(_) => "Gpu",
+            Event::BootStart(_) => "BootStart",
+            Event::Tick => "Tick",
+            Event::Menu(_) => "Menu",
+            Event::ServiceDone { .. } => "ServiceDone",
+            Event::EditorDone { .. } => "EditorDone",
+            Event::MissedAnswer { .. } => "MissedAnswer",
+            Event::LoggedOut(_) => "LoggedOut",
+            Event::LoggedOutSwitched(_) => "LoggedOutSwitched",
+            Event::Fans(_) => "Fans",
+            Event::SettingsWindow { .. } => "SettingsWindow",
+        }
     }
 }
 

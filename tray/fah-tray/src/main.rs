@@ -152,7 +152,7 @@ fn main() {
             icon.show(view);
         }
         if start.elapsed() > SLOW_PASS {
-            app.note_slow_pass(&name, start.elapsed());
+            app.note_slow_pass(name, start.elapsed());
         }
         if flow == Flow::Quit {
             break;
