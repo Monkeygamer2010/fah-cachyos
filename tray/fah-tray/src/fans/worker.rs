@@ -304,36 +304,17 @@ impl Runs {
     }
 }
 
-/// What came of putting the fans back with an app that is not in use any
-/// more (`Memory::others`).
-enum PutBack {
-    Done,
-    /// The app shows something else than the tray's level: you changed it.
-    Yours,
-    Failed(String),
-}
-
-/// Puts the fans back with `app`: reads first if only the tray's own level
-/// may be replaced.
-fn put_back_with(app: &mut dyn FanApp, restore: &Restore) -> PutBack {
-    match app.read() {
-        Err(problem) => return PutBack::Failed(problem),
-        Ok(reading) => {
-            if let Some(why) = reading.hold_off {
-                return PutBack::Failed(format!("not now: {why}"));
-            }
-            if let (Some(only_if), Some(shown)) = (&restore.only_if, &reading.setting)
-                && !app.same(shown, only_if)
-                && !app.back(shown, &restore.to)
-            {
-                return PutBack::Yours;
-            }
-        }
+/// Asks `app` whether `restore` may be done now. False if the app shows
+/// something else than the tray's level: you changed it.
+fn may_put_back(app: &mut dyn FanApp, restore: &Restore) -> Result<bool, String> {
+    let reading = app.read()?;
+    if let Some(why) = reading.hold_off {
+        return Err(format!("not now: {why}"));
     }
-    match app.set(&restore.to, None) {
-        Ok(()) => PutBack::Done,
-        Err(problem) => PutBack::Failed(problem),
-    }
+    let (Some(only_if), Some(shown)) = (&restore.only_if, &reading.setting) else {
+        return Ok(true);
+    };
+    Ok(app.same(shown, only_if) || app.back(shown, &restore.to))
 }
 
 /// Where the tray holds the fans, as the app showed it: after the last
@@ -1925,39 +1906,59 @@ impl Worker {
     /// Tries the put-backs of other fan apps (or other custom commands)
     /// that are due, each with its own app.
     fn retry_others(&mut self, now: i64) {
-        let waiting = std::mem::take(&mut self.memory.others);
-        for mut restore in waiting {
+        let mut index = 0;
+        while let Some(restore) = self.memory.others.get(index).cloned() {
             if waits(restore.next_try, now) {
-                self.memory.others.push(restore);
+                index += 1;
                 continue;
             }
             let name = restore.app.name();
-            let mut setup = self.places.setup.clone();
-            if let Some(custom) = &restore.custom {
-                setup.custom = custom.clone();
-            }
-            let result = match (self.open)(restore.app, &setup) {
-                (None, _) => PutBack::Failed(format!("{name} is not available")),
-                (Some(mut app), _) => put_back_with(&mut *app, &restore),
-            };
-            match result {
-                PutBack::Done => self.say(format!(
-                    "fans put back with {name}: {}",
-                    setting_words(&restore.to)
-                )),
-                PutBack::Yours => self.say(format!(
-                    "you changed the fans in {name} meanwhile: not putting them back"
-                )),
-                PutBack::Failed(problem) => {
+            match self.put_back_other(index, &restore) {
+                Ok(words) => {
+                    self.say(words);
+                    self.memory.others.remove(index);
+                }
+                Err(problem) => {
                     self.say(format!(
                         "putting the fans back with {name} failed: {problem}"
                     ));
-                    let notice = restore.failed(problem, now, name);
+                    let notice = self.memory.others[index].failed(problem, now, name);
                     self.notice = notice.or(self.notice.take());
-                    self.memory.others.push(restore);
+                    index += 1;
                 }
             }
         }
+    }
+
+    /// Does the put-back `restore`, which is `memory.others[index]`, with its
+    /// own app. Returns what came of it, for the debug log.
+    fn put_back_other(&mut self, index: usize, restore: &Restore) -> Result<String, String> {
+        let name = restore.app.name();
+        let mut setup = self.places.setup.clone();
+        if let Some(custom) = &restore.custom {
+            setup.custom = custom.clone();
+        }
+        let (Some(mut app), _) = (self.open)(restore.app, &setup) else {
+            return Err(format!("{name} is not available"));
+        };
+        if !may_put_back(&mut *app, restore)? {
+            return Ok(format!(
+                "you changed the fans in {name} meanwhile: not putting them back"
+            ));
+        }
+        // As in `put_back`: from here on whatever the fans show is the tray's
+        // doing, also if it stops halfway (an app may set one fan after the
+        // other). After a failure, that is what it shows now.
+        self.memory.others[index].only_if = None;
+        let _ = self.save_now();
+        if let Err(problem) = app.set(&restore.to, None) {
+            self.memory.others[index].only_if = app.read().ok().and_then(|now| now.setting);
+            return Err(problem);
+        }
+        Ok(format!(
+            "fans put back with {name}: {}",
+            setting_words(&restore.to)
+        ))
     }
 
     /// The level to set for a goal, and the RPM for an app that takes RPM
@@ -2108,11 +2109,15 @@ impl Worker {
             Steer::Wait => self.correction = Some((target, correction)),
             Steer::Set(levels) => {
                 let setting = Setting::Levels(levels);
+                // As in `send_up`: until it is confirmed, whatever the fans
+                // show is the tray's doing.
+                if let Some(held) = self.memory.held.as_mut() {
+                    held.pending = true;
+                }
+                let _ = self.save_now();
                 let Some(app) = self.app.as_mut() else { return };
                 if let Err(problem) = app.set(&setting, Some(target)) {
-                    self.say(format!("could not correct the speed: {problem}"));
-                    self.again = Some("the last correction failed".to_string());
-                    return;
+                    return self.refused(&setting, problem, now);
                 }
                 self.say(format!(
                     "the fans run at {speeds}, wanted {} RPM: corrected to {}",
@@ -3891,6 +3896,94 @@ mod tests {
         let disk = rig.state.lock().unwrap().disk.clone();
         let restore = disk.last().unwrap().restore.clone().expect("on disk");
         assert_eq!(restore.only_if, None, "in progress: no condition");
+    }
+
+    #[test]
+    fn another_app_s_half_done_put_back_is_finished() {
+        // NBFC sets one fan after the other, and fails after the first one.
+        for yours in [false, true] {
+            let mut rig = Rig::new(Some(Goal::Max));
+            let (tray, before) = (Setting::Levels(vec![70, 70]), Setting::Levels(vec![30, 30]));
+            let other = Arc::new(Mutex::new(Fake {
+                setting: tray.clone(),
+                hwmon: rig.dir.path().join("hwmon"),
+                half_sets: 1,
+                memory_file: Some(memory_file(&rig)),
+                ..Fake::default()
+            }));
+            OTHER.with(|next| *next.borrow_mut() = Some(other.clone()));
+            let mut memory = Memory::default();
+            let restore = Restore::new(AppKind::Nbfc, before.clone(), Some(tray), T);
+            memory.others.push(restore);
+            plan::save(&memory, &memory_file(&rig)).unwrap();
+            rig.worker = Rig::worker(&rig.dir, Some(Goal::Max));
+            rig.run_for(2);
+            let half = Setting::Levels(vec![30, 70]);
+            assert_eq!(other.lock().unwrap().setting, half);
+            // After a crash just then, they are not taken for yours either.
+            let disk = other.lock().unwrap().disk.clone();
+            assert_eq!(disk[0].others[0].only_if, None, "in progress");
+            // Unless you set them now.
+            let mut expected = before;
+            if yours {
+                expected = Setting::Levels(vec![50, 50]);
+                other.lock().unwrap().setting = expected.clone();
+            }
+            rig.run_for(30);
+            assert_eq!(other.lock().unwrap().setting, expected);
+            assert!(rig.worker.memory.others.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_half_done_correction_is_not_your_change() {
+        for yours in [false, true] {
+            let mut rig = Rig::new(Some(Goal::Rpm(3500)));
+            rig.measured();
+            rig.worker.settings.after = AfterFolding::Back;
+            rig.state.lock().unwrap().setting = Setting::Levels(vec![30, 30]);
+            rig.doing(Doing::Folding);
+            rig.run_for(2);
+            assert_eq!(rig.setting(), Setting::Levels(vec![60, 60]));
+            // The fans are slower than measured, and the first correction
+            // reaches one of them only.
+            let mut state = rig.state.lock().unwrap();
+            state.half_sets = 1;
+            state.memory_file = Some(memory_file(&rig));
+            drop(state);
+            for _ in 0..30 {
+                rig.spin(400);
+                rig.run_for(2);
+                if rig.state.lock().unwrap().half_sets == 0 {
+                    break;
+                }
+            }
+            let Setting::Levels(half) = rig.setting() else {
+                panic!()
+            };
+            assert!(half[0] > 60 && half[1] == 60, "{half:?}");
+            let disk = rig.state.lock().unwrap().disk.clone();
+            let held = disk.last().unwrap().held.clone().unwrap();
+            assert!(held.pending, "after a crash just then, too");
+            if yours {
+                rig.state.lock().unwrap().setting = Setting::Levels(vec![45, 45]);
+            }
+            for _ in 0..30 {
+                rig.spin(400);
+                rig.run_for(2);
+            }
+            let Setting::Levels(levels) = rig.setting() else {
+                panic!()
+            };
+            let right = if yours { 45..=45 } else { 67..=69 };
+            assert!(levels.iter().all(|l| right.contains(l)), "{levels:?}");
+            assert_eq!(rig.worker.memory.hands_off, yours);
+            // And they go back to how they were, unless they are yours now.
+            rig.doing(Doing::Paused);
+            rig.run_for(60);
+            let back = if yours { 45 } else { 30 };
+            assert_eq!(rig.setting(), Setting::Levels(vec![back, back]));
+        }
     }
 
     #[test]
