@@ -125,8 +125,9 @@ passkeys first (see [`docs/images/README.md`](docs/images/README.md)).
 ## Quick start
 
 On an up-to-date Arch Linux or CachyOS with KDE Plasma (these commands work
-in fish and bash; leave out `opencl-nvidia ocl-icd` if you have no NVIDIA
-GPU):
+in fish and bash). Without an NVIDIA GPU, leave out `opencl-nvidia` but keep
+`ocl-icd`; which driver an AMD or Intel GPU needs is in the
+[installation guide](docs/INSTALL.md#1-what-you-need).
 
 ```bash
 sudo pacman -S --needed base-devel git opencl-nvidia ocl-icd

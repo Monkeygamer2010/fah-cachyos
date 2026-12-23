@@ -3,11 +3,13 @@
 //! read. DAMX's window, KDE's power settings, `game-performance` and the
 //! laptop's own key all write it.
 //!
-//! Writing a profile may make the firmware forget how the fans were set,
-//! without the fan app noticing. So the tray sets the fans again after every
-//! write, also one that sets the profile it has already (DAMX's window does
-//! that when it opens). Reading the file does not show such a write, but the
-//! kernel tells whoever has the file open: `poll` then says so.
+//! On some laptops, writing a profile may make the firmware forget how the
+//! fans were set, without the fan app noticing. (The one that was measured, an
+//! Acer Nitro V15 ANV15-51, does not.) So, to be safe, the tray sets the fans
+//! again after every write, also one that sets the profile it has already
+//! (DAMX's window does that when it opens). Reading the file does not show
+//! such a write, but the kernel tells whoever has the file open: `poll` then
+//! says so.
 
 use std::fs::File;
 use std::io::{Read, Seek};

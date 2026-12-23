@@ -17,8 +17,9 @@
 //! 3. **Is there a difference?** Then the setting is sent (again). After
 //!    TRIES times you are told, and it is tried every KEEP_TRYING seconds.
 //!
-//! Some things may change the fans without the app noticing: a new thermal
-//! profile (profile.rs), sleep, the charger, a restart of the app's service.
+//! Some things may change the fans without the app noticing, on some laptops:
+//! a new thermal profile (profile.rs), sleep, the charger, a restart of the
+//! app's service.
 //! After each of them the setting is sent again at once, and what the app
 //! shows then is not taken for your change. Anything else it shows, twice in
 //! a row, is: then the tray leaves the fans alone.

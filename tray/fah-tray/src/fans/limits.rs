@@ -1,10 +1,13 @@
 //! Every time and speed limit the fan control goes by, in one place.
 //!
 //! How fast a laptop's fans follow, and what its firmware does with them,
-//! differs from one model to the next and is not written down anywhere. So
-//! the numbers in the first part are careful guesses: what a real laptop
-//! shows is a reason to change them here, and nowhere else. (tray/README.md
-//! names some of them.)
+//! differs from one model to the next and is not written down anywhere. The
+//! numbers in the first part were careful guesses. One laptop has been
+//! measured since, an Acer Nitro V15 (ANV15-51) with DAMX, and is well within
+//! them: Max was reached within 5 seconds and stayed within 2% of its speed,
+//! and 5 seconds after automatic was set the fans had slowed down by 16%.
+//! What another laptop shows is a reason to change them here, and nowhere
+//! else. (tray/README.md names some of them.)
 
 use std::time::Duration;
 

@@ -4,7 +4,7 @@ An Arch Linux / CachyOS package for the [Folding@home](https://foldingathome.org
 v8 client, `fah-client`. It builds from Folding@home's official source and
 replaces the AUR `foldingathome` package (`provides`/`conflicts`).
 
-Current version: **8.5.6.1** (package release 1). This is not a
+Current version: **8.5.6.1** (package release 2). This is not a
 Folding@home release: it is this package's name for a snapshot of
 Folding@home's unreleased development version, which reports itself as
 8.5.7. See [8.5.6.1: a snapshot of upstream master](#8561-a-snapshot-of-upstream-master).

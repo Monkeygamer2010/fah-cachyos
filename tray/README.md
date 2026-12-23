@@ -357,9 +357,10 @@ for a cause while its windows last:
   is not running (schedules never start it)". Changes wait until it runs
   again. They are then checked against the schedules as they are by that
   time: a start still counts if any window is open, and an end if its
-  schedule is still on. (You may rename it or change its times meanwhile,
-  but not both at once: then the tray takes it for another one.) A one-time
-  schedule stays on until its end was made.
+  schedule is still on. You may rename that schedule and change its times
+  meanwhile; if you delete it, its end is dropped. (Edited by hand in the
+  file, do not change its name and its times at once: the tray then takes it
+  for another one.) A one-time schedule stays on until its end was made.
 - **Overlapping windows**, of one schedule or several, fold until the last
   of them ends, and that window's end action (Finish or Pause) is used.
   The editor warns about overlaps.
@@ -587,17 +588,21 @@ do, and closes the difference:
   tried again, without a notification.)
 - **While the fans are up**, it looks at their speed every 10 seconds and
   asks the app every 30 seconds.
-- **A thermal profile write may reset the fans** without the app noticing.
-  DAMX's window writes the profile when it opens, and so do KDE's power
-  profiles, `game-performance` and the laptop's own key. The tray watches
-  `/sys/firmware/acpi/platform_profile` and sends its setting again after
-  each write. The same after sleep, a charger change or a restart of the fan
-  app's service.
+- **Some laptops may reset the fans when the thermal profile is written**,
+  without the app noticing. DAMX's window writes the profile when it opens,
+  and so do KDE's power profiles, `game-performance` and the laptop's own
+  key. The tray watches `/sys/firmware/acpi/platform_profile` and sends its
+  setting again after each write. The same after sleep, a charger change or a
+  restart of the fan app's service.
 - **Some drivers set an old fan level again** when the charger changes: if
   that is the tray's own level and nothing wants the fans up, they go back.
 
-These times and limits are careful guesses that should fit most laptops.
-They are all in one place, `fah-tray/src/fans/limits.rs`.
+Much of this is a safety net. On the one laptop measured so far (an Acer
+Nitro V15, ANV15-51, with DAMX) the fans did what they were told every time:
+Max took at most 5 seconds, automatic left it within 5 and needed half a
+minute to calm down, and writing the Balanced or Performance profile changed
+nothing. Quiet, the charger and sleep were not measured. Other laptops may
+differ; all times and limits are in one place, `fah-tray/src/fans/limits.rs`.
 
 **Settings… → Fans** shows all three under "Right now", while the window is
 open: what the tray wants, what the app says, and the real speed.
@@ -815,7 +820,8 @@ window (Settings… in the tray menu). The tray then writes one line per event t
   new fan setting), everything it sends and why, with the real speed
   before and after, what it did not take for your change, measuring step by
   step (each level and every fan's speed, the result and the put-back), and
-  the put-back when the tray quits
+  the put-back when the tray quits. If the fans should be up and nothing was
+  sent for 5 seconds, it says why ("nothing was sent for 6 s: …")
 - "slow: the tray needed 2.4 s for one event (…)" if something held up the
   tray's main loop
 - how many files the tray has open, of how many it may have ("open files:

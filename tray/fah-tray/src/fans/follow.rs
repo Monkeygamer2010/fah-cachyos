@@ -25,8 +25,10 @@ pub enum Expect {
 
 impl Expect {
     /// What `sent` should give, while the tray holds the fans up. `seen`:
-    /// the speeds the fans had at this very setting before, which count more
-    /// than an older table.
+    /// the speeds the fans had at this very setting before. For a level they
+    /// count more than the table. Max goes by the table if there is one: its
+    /// `seen` can be from before that was measured, and measuring again must
+    /// help when the fans have become slower.
     pub fn up(sent: &Setting, seen: &[u32], table: Option<&Table>) -> Expect {
         if matches!(sent, Setting::Max) {
             let max = |table: &Table| table.fans.iter().map(|fan| fan.max_rpm()).collect();

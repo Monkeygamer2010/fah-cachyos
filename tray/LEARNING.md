@@ -1058,16 +1058,20 @@ setting again. Read `check`, then `act`, then `keep` and `put_back`.
 
 The pieces around it are small files. `follow.rs` says what the speeds should
 look like after a setting was sent (`Expect`) and whether they do.
-`profile.rs` notices every write of the thermal profile: the kernel tells
-whoever waits on that file with `poll`, also when the same profile is written
-again. `limits.rs` has every time and limit in one place.
+`profile.rs` notices every write of the thermal profile, which may reset the
+fans on some laptops: the kernel tells whoever waits on that file with `poll`,
+also when the same profile is written again. `limits.rs` has every time and
+limit in one place.
 
 The main loop in `app.rs` tells the fan thread when the client does something
 else; the fan thread sends `Event::Fans` back for the settings window and the
 tooltip, through the same Event channel as everything else. So a fan app that
 is slow to answer never freezes the menu. `ToFans::Quit` carries a
-`Sender<Vec<String>>`: the main loop waits on it (at most 15 seconds) for the
-last lines of the debug log, so the fans are put back before the tray exits.
+`Sender<Vec<String>>`: the main loop waits on it for the last lines of the
+debug log, which gives the fan thread time to put the fans back. It waits 15
+seconds at most, so they may not be back when the tray exits. Then
+`fan-state.json` still says so, and the next start (or the logged-out runner)
+goes on with it.
 [Using Message Passing to Transfer Data Between
 Threads](https://doc.rust-lang.org/book/ch16-02-message-passing.html)
 
@@ -1113,6 +1117,10 @@ pretend time pass on it, with things happening at random moments (always the
 same ones for the same `seed`, so a failure can be repeated), and compares
 the fans every second with a `Judge` that works out for itself what they
 should be. Such a test finds the combinations nobody thinks of.
+
+`fans/mod.rs` compiles the file twice, the second time as `sim_anv15`, whose
+fans are as fast as those of a real laptop that was measured. So every test
+runs with both.
 
 ## Running the tests
 

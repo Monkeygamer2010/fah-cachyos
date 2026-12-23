@@ -24,25 +24,32 @@ To update, see [Updating](docs/INSTALL.md#8-updating).
 ### Tray 0.5.1
 
 - **The fans are now kept right all the time, not just set.** Max sometimes
-  did not come on, or the fans did not go back after a pause, until you
-  opened Settings. Every 2 seconds the tray now compares what the fans
-  should be with what they really do, and closes the difference:
-  - It reads the **real speed** after every change, for Max and automatic
-    too, because DAMX only reports the last number it was given. Fans that do
-    not follow get the setting again, 3 times; then a notification says so,
-    and it is sent every 2 minutes.
-  - It notices when the **thermal profile** is written (DAMX's window
-    opening, KDE's power profiles, `game-performance`, the laptop's own key),
-    which may reset the fans, and sets them again.
+  did not come on, or the fans did not go back after a pause. In a test on
+  the laptop where that happened, DAMX and the fans did what they were told
+  every time, so most likely the tray had not told them: it waited 20, 30 or
+  60 seconds in several cases, could take something else for a change of
+  yours, and stood still while Plasma did not answer. Every 2 seconds it now
+  compares what the fans should be with what they really do, and closes the
+  difference:
+  - **Faster**: up within a few seconds, also right after the tray starts or
+    the charger is plugged in (it waited 20), and back 10 seconds after
+    folding stops (it waited 60). After Finish, they go back once the last
+    work unit is computed, not after its upload.
   - **"To auto" is always automatic**, also after you changed the fans while
     folding. "Back to how they were" still leaves your change alone.
   - "You changed the fans" is believed only when the app says so twice, and
     automatic only once the fans have slowed down: DAMX also says automatic
     when it could not read them.
-  - **Faster**: up within a few seconds, also right after the tray starts or
-    the charger is plugged in (it waited 20), and back 10 seconds after
-    folding stops (it waited 60). After Finish, they go back once the last
-    work unit is computed, not after its upload.
+  - **A safety net for other laptops:** it reads the **real speed** after
+    every change, because DAMX only reports the last number it was given.
+    Fans that do not follow get the setting again, 3 times; then a
+    notification says so, and it is sent every 2 minutes. It also sets them
+    again after the **thermal profile** was written (DAMX's window opening,
+    KDE's power profiles, `game-performance`, the laptop's own key), in case
+    that resets them. On the laptop it was tested on, neither was needed.
+  - Why Max sometimes came on only when Settings was opened is still not
+    known. If the fans should be up and nothing is sent for 5 seconds, the
+    debug log now says why.
   - **Settings… → Fans → Right now** shows what the tray wants, what the app
     says and the real speed; the tooltip shows the real speed too, and the
     debug log why each thing was sent and the speeds before and after.
@@ -83,8 +90,9 @@ To update, see [Updating](docs/INSTALL.md#8-updating).
 - **Less work when nothing happens.** The fans' memory file was written, and
   synced to the disk, every 2 seconds, about 43,000 times a day, even with
   the fans Off; now only when something changes. The fan sensors are read
-  only when a speed is set. DAMX is asked every 30 seconds, not every 2,
-  while putting the fans back waits for its Quiet profile to end.
+  only after a change, every 10 seconds while the tray has the fans up, and
+  while the settings window is open. DAMX is asked every 30 seconds, not
+  every 2, while putting the fans back waits for its Quiet profile to end.
 - **Auto-pause:** one failed GPU reading no longer ends your choice to fold
   while a game runs, and old readings and messages go away when readings
   stop. The rows under "Programs using the GPU now" keep their place, so a
@@ -96,17 +104,19 @@ To update, see [Updating](docs/INSTALL.md#8-updating).
 - **Schedules:** a change that waits for the stopped client is checked
   against your schedules as they are when it is made. A Finish goes when you
   switch its schedule off or delete it (also if the tray crashed just then),
-  but not when you rename it, and a start stays as long as any window is
-  open. Finish as the answer to a missed start says that a paused client has
-  nothing to finish. A missed Finish is no longer taken as done while one
-  group still folds beside an auto-paused one.
+  but not when you give it another name or other times, and a start stays as
+  long as any window is open. Finish as the answer to a missed start says
+  that a paused client has nothing to finish. A missed Finish is no longer
+  taken as done while one group still folds beside an auto-paused one.
 - **Schedules, smaller things:** a mistake in the schedule file for a moment
   no longer folds over your pause or loses a question's answer, and an end
   during it counts as missed. Changing only a schedule's cause no longer
   starts folding. An answer given while the client is stopped is asked for
   again, not lost. What you change while the logged-out runner is still busy,
   just after logging in, now counts. Two schedules never get the same name
-  ("Weekdays (2)").
+  ("Weekdays (2)"). Nothing is saved over a schedule file with a mistake any
+  more, not by an answer to a question either, and a question's button never
+  does something else than it says, also if the schedule was edited meanwhile.
 - Waking up from sleep no longer drops the connection to the client for a
   second. "Start the tray at login" shows a change made in System Settings.
   While you are logged out, the journal no longer gets the same line about

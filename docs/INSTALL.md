@@ -871,11 +871,17 @@ Hover over the tray icon: a line starting with "Fans:" says why.
   measure them again.
 - **Inside a schedule's window**, the window's own Fans choice counts, not
   the general setting. "Don't change the fans" means the tray does nothing.
+- **None of these?** Turn on **Debug log** in Settings…. If the fans should be
+  up and the tray sent nothing for 5 seconds, it writes why:
+
+  ```bash
+  grep "nothing was sent" ~/.local/state/fah-tray/debug.log
+  ```
 
 To see the real fan speeds (what the tray measures):
 
 ```bash
-find /sys/class/hwmon/*/ -maxdepth 1 -name 'fan*_input' -exec grep -H . {} +
+find -L /sys/class/hwmon -maxdepth 2 -name 'fan*_input' -exec grep -H . {} +
 ```
 
 No output means this computer has no fan speed sensor that Linux can read;
@@ -885,16 +891,17 @@ the tray then offers levels in percent instead of RPM.
 
 DAMX 1.0.2-h1 sometimes fails to set the fans back to automatic on newer
 kernels (CachyOS's 7.2 among them) with the error "Invalid argument". This
-is a bug in DAMX's daemon, fixed on DAMX's main branch on 16 November 2026
-(pull request 261) but not yet in a release. The tray tries three times,
-five seconds apart, then shows "Fans not put back" and keeps trying
-every two minutes. The same notification comes when DAMX says that the fans
-are back but they still run at the tray's speed. Meanwhile:
+is a bug in DAMX's daemon, fixed on 16 November 2026 (pull request 261). The
+fix is in the test version 1.1.0-pre of 17 December, but not in a stable
+release yet. The tray tries three times, five seconds apart, then shows "Fans
+not put back" and keeps trying every two minutes. The same notification comes
+when DAMX says that the fans are back but they still run at the tray's speed.
+Meanwhile:
 
 - In DAMX, choose the **Quiet** profile, then your usual one again: in
   Quiet the driver puts the fans on automatic by itself.
 - Or choose **Auto** in DAMX's fan settings (this can hit the same bug).
-- A newer DAMX release with the fix ends the problem.
+- A DAMX version with the fix ends the problem.
 
 The tray remembers that the fans still have to go back
 (`~/.local/state/fah-tray/fan-state.json`), also across a restart, until it
@@ -1044,11 +1051,12 @@ the fans in DAMX while the tray has them up, the tray leaves them alone. If
 putting the fans back fails with "Invalid argument", see
 [Fans not put back](#fans-not-put-back-damx-and-invalid-argument).
 
-DAMX reports the last fan level it was given, whatever the fans do. Opening
-its window, KDE's power profiles, `game-performance` and the NitroSense
-(turbo) key write the laptop's thermal profile, which may change the fans
-without DAMX noticing. The tray therefore watches the profile and the real
-speed, and sets the fans again when needed.
+DAMX reports the last fan level it was given, whatever the fans do. On the
+laptop above the fans did what DAMX said every time. Other laptops may not:
+opening DAMX's window, KDE's power profiles, `game-performance` and the
+NitroSense (turbo) key write the laptop's thermal profile, and that could
+change the fans without DAMX noticing. As a safety net the tray watches the
+profile and the real speed, and sets the fans again when needed.
 
 ### NBFC-Linux
 

@@ -2,10 +2,10 @@
 //!
 //! What DAMX says and what the fans do are two things here, as on a real
 //! laptop: the driver keeps the last number it was given, whatever the
-//! firmware makes of it. What a real firmware does is not known in every
-//! detail, so each doubtful thing is a switch, and the tests run with it on
-//! and off: a profile write can drop the fan mode, a write can be ignored or
-//! refused, and a read inside DAMX can fail (it then says 0,0).
+//! firmware makes of it. What could go wrong there is a switch, and the tests
+//! run with it on and off: a profile write can drop the fan mode, a write can
+//! be ignored or refused, and a read inside DAMX can fail (it then says 0,0).
+//! The one real laptop that was measured did none of that; others may.
 //!
 //! Time is pretended too: `run(60)` takes no time.
 //!
