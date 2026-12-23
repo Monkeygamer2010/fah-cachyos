@@ -360,6 +360,14 @@ pub fn changes_between(
     Timetable::new(schedules, zone, after, until).changes(after, until)
 }
 
+/// The schedule (its place in the list) that decides what happens at the end
+/// of folding at `moment`; `None` if no folding ends then.
+pub fn ended_by(schedules: &Schedules, zone: &dyn Zone, moment: i64) -> Option<usize> {
+    let timetable = Timetable::new(schedules, zone, moment, moment);
+    let block = timetable.blocks.iter().find(|block| block.end == moment)?;
+    Some(block.last.schedule)
+}
+
 /// The first change after `now`, if there is one within LOOK_AHEAD.
 pub fn next_change(schedules: &Schedules, zone: &dyn Zone, now: i64) -> Option<Change> {
     changes_between(schedules, zone, now, now + LOOK_AHEAD)

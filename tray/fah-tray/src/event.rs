@@ -12,6 +12,7 @@ use crate::editor::Target;
 use crate::gpu::GpuProcess;
 use crate::runner::{LoggedOut, Switched};
 use crate::schedule::{IfMissed, Schedule};
+use crate::scheduler::Act;
 use crate::settings::{BootStart, Change};
 use crate::settings_window::WindowEvent;
 
@@ -48,8 +49,13 @@ pub enum Event {
         causes: Vec<String>,
     },
     /// The answer to the question about the missed change at `at`
-    /// (desktop::ask_missed); `None` if it was closed without one.
-    MissedAnswer { at: i64, choice: Option<IfMissed> },
+    /// (desktop::ask_missed); `None` if it was closed without one. `act`:
+    /// what its "Apply" button said.
+    MissedAnswer {
+        at: i64,
+        act: Act,
+        choice: Option<IfMissed>,
+    },
     /// Whether schedules run when logged out, as systemd answered
     /// (runner.rs).
     LoggedOut(LoggedOut),

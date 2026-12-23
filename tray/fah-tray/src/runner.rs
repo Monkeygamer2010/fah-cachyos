@@ -127,6 +127,7 @@ pub fn run(lock: Option<String>) -> i32 {
             return 1;
         }
     };
+    let loaded = schedules.clone();
     let memory_file = state_dir.join(scheduler::MEMORY_FILE);
     let mut memory = scheduler::load_memory(&memory_file);
 
@@ -167,7 +168,9 @@ pub fn run(lock: Option<String>) -> i32 {
         memory.reports.push(report);
     }
 
+    // Not over an edit that you made by hand just now: the next run sees it.
     if outcome.schedules_changed
+        && schedule::load(&schedule_file, &causes).is_ok_and(|now| now == loaded)
         && let Err(error) = schedule::save(&schedules, &schedule_file)
     {
         say(

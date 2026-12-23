@@ -548,11 +548,20 @@ impl App {
                 self.on_window(id, what);
                 Flow::Continue
             }
-            Event::MissedAnswer { at, choice } => {
+            Event::MissedAnswer { at, act, choice } => {
                 self.log.write(&format!(
                     "answer about the missed schedule: {}",
                     choice.map_or("none (closed)", |choice| choice.name())
                 ));
+                // An answer may delete a schedule, and that is saved. Asked
+                // again once the file has no mistake any more.
+                if !self.may_save_schedules() {
+                    let pending = self.memory.pending.as_mut();
+                    if let Some(pending) = pending.filter(|p| p.change.at == at) {
+                        pending.asked = false;
+                    }
+                    return Flow::Continue;
+                }
                 let (zone, now) = self.schedule_time();
                 let client = self.client_for_schedules();
                 let situation = Situation {
@@ -568,9 +577,11 @@ impl App {
                     &mut self.schedules,
                     &situation,
                     at,
+                    act,
                     choice,
                 );
                 self.carry_out(outcome);
+                self.check_schedules_now = true;
                 Flow::Continue
             }
         };
@@ -1680,6 +1691,17 @@ impl App {
 
     /// A click in the Schedule menu.
     fn on_schedule_menu(&mut self, action: MenuAction) {
+        let edits = matches!(
+            action,
+            MenuAction::SchedulesOn(_)
+                | MenuAction::ScheduleOn { .. }
+                | MenuAction::DeleteSchedule { .. }
+                | MenuAction::AddPreset(_)
+                | MenuAction::IfMissed(_)
+        );
+        if edits && !self.may_save_schedules() {
+            return;
+        }
         let mut new = self.schedules.clone();
         match action {
             MenuAction::SchedulesOn(on) => new.on = on,
@@ -1702,15 +1724,22 @@ impl App {
                 if find(&mut new, index, &name).is_none() {
                     return;
                 }
-                new.list.remove(index);
+                self.delete_schedule(&mut new, index);
             }
             MenuAction::AddSchedule => {
                 return self.open_editor(Target::Add, editor::new_schedule());
             }
             MenuAction::AddPreset(preset) => {
                 let mut schedule = preset_schedule(preset);
-                // Clicked twice: once is enough.
-                if !new.list.contains(&schedule) {
+                // Clicked twice: once is enough, whatever name it has now.
+                let same = |old: &Schedule| {
+                    let name = schedule.name.clone();
+                    Schedule {
+                        name,
+                        ..old.clone()
+                    } == schedule
+                };
+                if !new.list.iter().any(same) {
                     schedule.name = schedule::free_name(schedule.name, &new.list);
                     new.list.push(schedule);
                 }
@@ -1738,6 +1767,7 @@ impl App {
             }
             MenuAction::ResetSchedules => {
                 self.schedule_problem = None;
+                self.memory.pending = None;
                 new = Schedules::default();
             }
             MenuAction::RunWhenLoggedOut(on) => {
@@ -1754,18 +1784,37 @@ impl App {
         self.use_schedules(new);
     }
 
+    /// Takes the schedule at `index` out of `new`, together with an end of it
+    /// that still waits.
+    fn delete_schedule(&mut self, new: &mut Schedules, index: usize) {
+        let (zone, _) = self.schedule_time();
+        scheduler::edited_in_the_tray(&mut self.memory, new, &*zone, index, None);
+        new.list.remove(index);
+    }
+
+    /// To ask before every change that is saved to the schedule file: reads
+    /// it again if you changed it by hand just now. False while it has a
+    /// mistake: saving would throw away what is in it. Then you are told.
+    fn may_save_schedules(&mut self) -> bool {
+        let (zone, now) = self.schedule_time();
+        self.reload_schedules_if_edited(&*zone, now);
+        let Some(problem) = &self.schedule_problem else {
+            return true;
+        };
+        self.log
+            .write("not changed: the schedule file has a mistake; fix it or start over");
+        (self.notify)(
+            "The schedule file has a mistake",
+            &format!("{problem}. Nothing was changed: fix the file first."),
+            "fah-tray-error",
+        );
+        false
+    }
+
     /// Starts using `new` schedules after an edit in the menu or editor,
-    /// and saves them. What they want now takes effect at once (see
-    /// scheduler::schedules_edited).
+    /// and saves them (see `may_save_schedules`). What they want now takes
+    /// effect at once (see scheduler::schedules_edited).
     fn use_schedules(&mut self, new: Schedules) {
-        // Saving would throw away what is in a file with a mistake; the
-        // menu offers nothing that edits then (only "Start over", which
-        // clears the problem first), so this is just a safety net.
-        if self.schedule_problem.is_some() {
-            self.log
-                .write("not changed: the schedule file has a mistake; fix it or start over");
-            return;
-        }
         let (zone, now) = self.schedule_time();
         scheduler::schedules_edited(&mut self.memory, &self.schedules, &new, &*zone, now);
         self.schedules = new;
@@ -1849,6 +1898,9 @@ impl App {
             "schedule \"{}\" saved in the editor",
             schedule.name
         ));
+        if !self.may_save_schedules() {
+            return;
+        }
         let mut new = self.schedules.clone();
         match target {
             Target::Add => {
@@ -1859,9 +1911,12 @@ impl App {
             Target::Until => {
                 // Earlier "Fold until" schedules that have run are replaced,
                 // so they do not pile up in the menu.
-                new.list.retain(|old| {
-                    !(old.date.is_some() && !old.on && old.name.starts_with("Fold until "))
-                });
+                for index in (0..new.list.len()).rev() {
+                    let old = &new.list[index];
+                    if old.date.is_some() && !old.on && old.name.starts_with("Fold until ") {
+                        self.delete_schedule(&mut new, index);
+                    }
+                }
                 schedule.name = schedule::free_name(schedule.name, &new.list);
                 new.list.push(schedule);
                 new.on = true;
@@ -1874,6 +1929,12 @@ impl App {
                     new.list.remove(index);
                 }
                 schedule.name = schedule::free_name(schedule.name, &new.list);
+                if found {
+                    let (zone, _) = self.schedule_time();
+                    let new_name = Some(schedule.name.as_str());
+                    let old = &self.schedules;
+                    scheduler::edited_in_the_tray(&mut self.memory, old, &*zone, index, new_name);
+                }
                 new.list.insert(at, schedule);
             }
         }
@@ -3646,12 +3707,194 @@ mod tests {
         bodies();
         app.handle(Event::MissedAnswer {
             at: questions[0].at,
+            act: questions[0].act,
             choice: Some(IfMissed::Apply),
         });
         assert_eq!(
             (states(&commands), bodies().len()),
             (vec![to_all(FoldState::Finish)], 1)
         );
+    }
+
+    /// The evenings' Finish is missed (the computer slept), and the tray
+    /// asks: returns the app and the question's moment.
+    fn asked_about_a_missed_end(
+        dir: &TempDir,
+        schedules: &Schedules,
+    ) -> (App, Receiver<Command>, i64) {
+        let last = Memory {
+            last_checked: Some(monday(22, 0)),
+            ..Memory::default()
+        };
+        remembered(dir, &last);
+        let (mut app, commands) = scheduled_app(dir, schedules, monday(23, 30), FOLDING);
+        tick_at(&mut app, monday(23, 30) + 1);
+        let questions = QUESTIONS.with(|list| list.take());
+        assert_eq!(questions.len(), 1);
+        bodies();
+        (app, commands, questions[0].at)
+    }
+
+    #[test]
+    fn nothing_is_saved_over_a_schedule_file_with_a_mistake() {
+        // 7 December, once.
+        let date = Date::parse("2026-12-07").unwrap();
+        let once = only(once("Once", date, &[window("18:00", "23:00")]));
+        type Do = fn(&mut App, i64);
+        let ways: [(&str, Do); 4] = [
+            ("Skip", |app, at| {
+                app.handle(Event::MissedAnswer {
+                    at,
+                    act: Act::Finish,
+                    choice: Some(IfMissed::Skip),
+                });
+            }),
+            ("the menu", |app, _| {
+                app.handle(Event::Menu(MenuAction::SchedulesOn(false)));
+            }),
+            ("a ready-made one", |app, _| {
+                app.handle(Event::Menu(MenuAction::AddPreset(Preset::EveryDay)));
+            }),
+            ("the editor", |app, _| {
+                app.handle(Event::EditorDone {
+                    target: Target::Add,
+                    result: Ok(Some(evenings())),
+                    causes: vec![],
+                });
+            }),
+        ];
+        for (what, act) in ways {
+            // Seen by a check already, or broken just now.
+            for seen in [true, false] {
+                let dir = TempDir::new(&format!("mistake-{}-{seen}", what.replace(' ', "-")));
+                let (mut app, _commands, at) = asked_about_a_missed_end(&dir, &once);
+                let file = paths_in(&dir).schedule_file.unwrap();
+                let broken = format!("{}\nx", fs::read_to_string(&file).unwrap());
+                fs::write(&file, &broken).unwrap();
+                if seen {
+                    tick_at(&mut app, monday(23, 31));
+                }
+                bodies();
+                act(&mut app, at);
+                let kept = fs::read_to_string(&file).unwrap() == broken;
+                assert!(kept, "{what}, seen {seen}: the file was replaced");
+                assert_eq!(bodies().len(), 1, "{what}, seen {seen}: and you are told");
+                // Once it is repaired, the question comes again.
+                fs::write(&file, broken.trim_end_matches("\nx")).unwrap();
+                tick_at(&mut app, monday(23, 32));
+                let again = QUESTIONS.with(|list| list.take()).len();
+                assert_eq!(again, usize::from(what == "Skip"), "{what}, seen {seen}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_button_never_does_something_else_than_it_says() {
+        let dir = TempDir::new("other-action");
+        let mut schedule = evenings();
+        schedule.end_action = EndAction::Pause;
+        let (mut app, commands, at) = asked_about_a_missed_end(&dir, &only(schedule.clone()));
+        // The button says "Apply (pause)"; then the schedule is changed.
+        schedule.end_action = EndAction::Finish;
+        let target = Target::Edit {
+            index: 0,
+            name: schedule.name.clone(),
+        };
+        app.handle(Event::EditorDone {
+            target,
+            result: Ok(Some(schedule)),
+            causes: vec![],
+        });
+        tick_at(&mut app, monday(23, 31));
+        let apply = |act| Event::MissedAnswer {
+            at,
+            act,
+            choice: Some(IfMissed::Apply),
+        };
+        app.handle(apply(Act::Pause));
+        tick_at(&mut app, monday(23, 32));
+        assert_eq!(states(&commands), vec![], "not what the button said");
+        let questions = QUESTIONS.with(|list| list.take());
+        assert_eq!(questions.len(), 1, "asked again");
+        assert_eq!(questions[0].act, Act::Finish);
+        app.handle(apply(Act::Finish));
+        assert_eq!(states(&commands), vec![to_all(FoldState::Finish)]);
+    }
+
+    #[test]
+    fn a_waiting_end_follows_its_schedule_through_edits_in_the_tray() {
+        type Edit = fn(&mut App);
+        let edit = |schedule: Schedule| Event::EditorDone {
+            target: Target::Edit {
+                index: 0,
+                name: "Evenings".to_string(),
+            },
+            result: Ok(Some(schedule)),
+            causes: vec![],
+        };
+        fn add(app: &mut App, name: &str) {
+            let mut schedule = evenings();
+            schedule.name = name.to_string();
+            schedule.windows = vec![window("06:00", "07:00")];
+            app.handle(Event::EditorDone {
+                target: Target::Add,
+                result: Ok(Some(schedule)),
+                causes: vec![],
+            });
+        }
+        fn delete(app: &mut App) {
+            app.handle(Event::Menu(MenuAction::DeleteSchedule {
+                index: 0,
+                name: "Evenings".to_string(),
+            }));
+        }
+        let cases: [(&str, Edit, bool); 4] = [
+            ("new name and times at once", |_| {}, true),
+            ("deleted", delete, false),
+            (
+                "deleted, and a new one with its name",
+                |app| {
+                    delete(app);
+                    add(app, "Evenings");
+                },
+                false,
+            ),
+            ("another one added", |app| add(app, "Mornings"), true),
+        ];
+        for (what, change, counts) in cases {
+            for crash in [false, true] {
+                let dir = TempDir::new(&format!("follows-{}-{crash}", what.replace(' ', "-")));
+                let schedules = only(evenings());
+                let (mut app, _commands) = scheduled_app(&dir, &schedules, monday(22, 58), FOLDING);
+                tick_at(&mut app, monday(22, 59));
+                let client = app.state.to_json();
+                app.handle(Event::ClientDisconnected); // on battery, say
+                tick_at(&mut app, monday(23, 0));
+                tick_at(&mut app, monday(23, 5));
+                if what.starts_with("new name") {
+                    let mut new = evenings();
+                    new.name = "Nights".to_string();
+                    new.windows = vec![window("18:00", "22:30")];
+                    app.handle(edit(new));
+                }
+                change(&mut app);
+                let (mut app, commands) = if crash {
+                    drop(app);
+                    let schedules = saved_schedules(&dir);
+                    scheduled_app(&dir, &schedules, monday(23, 30), FOLDING)
+                } else {
+                    connect(&mut app, client);
+                    (app, _commands)
+                };
+                tick_at(&mut app, monday(23, 31));
+                let expected = if counts {
+                    vec![to_all(FoldState::Finish)]
+                } else {
+                    vec![]
+                };
+                assert_eq!(states(&commands), expected, "{what}, crash {crash}");
+            }
+        }
     }
 
     #[test]
@@ -3670,6 +3913,7 @@ mod tests {
         bodies();
         app.handle(Event::MissedAnswer {
             at,
+            act: Act::Finish,
             choice: Some(IfMissed::Apply),
         });
         connect(&mut app, client);
@@ -5153,6 +5397,7 @@ mod tests {
                 assert_eq!(if_missed, IfMissed::Ask);
                 app.handle(Event::MissedAnswer {
                     at: question.at,
+                    act: question.act,
                     choice: Some(IfMissed::Apply),
                 });
             }
@@ -5252,6 +5497,7 @@ mod tests {
         bodies();
         app.handle(Event::MissedAnswer {
             at: questions[0].at,
+            act: questions[0].act,
             choice: Some(IfMissed::Apply),
         });
         assert_eq!(sent(&commands), vec![to_all(FoldState::Fold)]);
@@ -5313,6 +5559,23 @@ mod tests {
         let memory = scheduler::load_memory(&file);
         assert_eq!(memory.reports, Vec::<String>::new());
         assert_eq!(memory.last_checked, Some(monday(7, 0) + 5));
+    }
+
+    #[test]
+    fn a_preset_is_added_once_also_when_its_name_was_taken() {
+        let dir = TempDir::new("preset-name-taken");
+        let mut yours = evenings();
+        yours.name = "Every day".to_string();
+        let (mut app, _commands) = scheduled_app(&dir, &only(yours), monday(10, 0), PAUSED);
+        for _ in 0..3 {
+            app.handle(Event::Menu(MenuAction::AddPreset(Preset::EveryDay)));
+        }
+        let names: Vec<String> = saved_schedules(&dir)
+            .list
+            .into_iter()
+            .map(|schedule| schedule.name)
+            .collect();
+        assert_eq!(names, ["Every day", "Every day (2)"]);
     }
 
     #[test]
