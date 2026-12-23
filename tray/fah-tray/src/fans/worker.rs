@@ -728,7 +728,7 @@ impl Worker {
             false => self.why_unsent(want),
         };
         if why != said {
-            let seconds = now - since;
+            let seconds = (now - since).max(0); // (Set back, maybe.)
             self.say(format!(
                 "the fans should be up, but nothing was sent for {seconds} s: {why}"
             ));
@@ -755,6 +755,10 @@ impl Worker {
         }
         if self.target_for(want.goal).is_none() {
             return "the fan speeds were not measured yet".to_string();
+        }
+        if self.memory.held.is_some() && self.elsewhere {
+            let name = self.name();
+            return format!("{name} is on another profile, or has a new channel");
         }
         if let Some(restore) = &self.memory.restore {
             let problem = restore.problem.clone().unwrap_or_default();
@@ -1967,6 +1971,14 @@ impl Worker {
             memory.others.push(restore);
         }
         memory.last.take_if(|last| foreign(last.app, &last.custom));
+        // You switched back to an app that still owes a put-back: it is this
+        // worker's own again, so that turning the fans up knows of it.
+        if self.app.is_some() && memory.held.is_none() && memory.restore.is_none() {
+            let its_own = |restore: &Restore| !foreign(restore.app, &restore.custom);
+            if let Some(index) = memory.others.iter().position(its_own) {
+                memory.restore = Some(memory.others.remove(index));
+            }
+        }
     }
 
     /// Tries the put-backs of other fan apps (or other custom commands)
@@ -2018,7 +2030,9 @@ impl Worker {
         self.memory.others[index].only_if = None;
         let _ = self.save_now();
         if let Err(problem) = app.set(&restore.to, None) {
-            self.memory.others[index].only_if = app.read().ok().and_then(|now| now.setting);
+            // (Automatic can also mean that it could not be read.)
+            let shown = app.read().ok().and_then(|now| now.setting);
+            self.memory.others[index].only_if = shown.filter(|shown| *shown != Setting::Auto);
             return Err(problem);
         }
         Ok(format!(
@@ -2183,7 +2197,9 @@ impl Worker {
                 let _ = self.save_now();
                 let Some(app) = self.app.as_mut() else { return };
                 if let Err(problem) = app.set(&setting, Some(target)) {
-                    return self.refused(&setting, problem, now);
+                    self.refused(&setting, problem, now);
+                    self.problem = None; // They are up, at the level before.
+                    return;
                 }
                 self.say(format!(
                     "the fans run at {speeds}, wanted {} RPM: corrected to {}",
@@ -3999,6 +4015,101 @@ mod tests {
             assert_eq!(other.lock().unwrap().setting, expected);
             assert!(rig.worker.memory.others.is_empty());
         }
+    }
+
+    /// The fan app you choose in the settings window.
+    fn choose_app(rig: &mut Rig, app: AppKind) {
+        let settings = FanSettings {
+            general: Some(Goal::Max),
+            app,
+            ..FanSettings::default()
+        };
+        rig.worker.use_settings(settings, rig.now);
+    }
+
+    /// Max while folding with DAMX, which then refuses to put the fans back
+    /// when you choose NBFC.
+    fn damx_left_with_the_fans_up() -> Rig {
+        let mut rig = Rig::new(Some(Goal::Max));
+        rig.run_for(30);
+        rig.doing(Doing::Folding);
+        rig.run_for(30);
+        assert_eq!(rig.setting(), Setting::Max);
+        let other = Fake {
+            hwmon: rig.dir.path().join("hwmon"),
+            ..Fake::default()
+        };
+        OTHER.with(|next| *next.borrow_mut() = Some(Arc::new(Mutex::new(other))));
+        rig.state.lock().unwrap().fail_sets = 1000;
+        choose_app(&mut rig, AppKind::Nbfc);
+        rig.run_for(10);
+        assert_eq!(rig.worker.memory.others.len(), 1);
+        rig
+    }
+
+    #[test]
+    fn a_moment_without_readings_does_not_lose_another_app_s_put_back() {
+        let mut rig = damx_left_with_the_fans_up();
+        // At one of the next tries it cannot read them either: "automatic".
+        rig.state.lock().unwrap().setting = Setting::Auto;
+        rig.run_for(KEEP_TRYING);
+        // Then all is well again: it says what they really are, and obeys.
+        rig.state.lock().unwrap().setting = Setting::Max;
+        rig.state.lock().unwrap().fail_sets = 0;
+        rig.run_for(2 * KEEP_TRYING);
+        let log: Vec<_> = rig.reports.iter().flat_map(|r| r.log.clone()).collect();
+        assert_eq!(rig.setting(), Setting::Auto, "{log:#?}");
+    }
+
+    #[test]
+    fn back_to_the_first_app_while_folding_leaves_its_fans_up() {
+        let mut rig = damx_left_with_the_fans_up();
+        rig.state.lock().unwrap().fail_sets = 0;
+        choose_app(&mut rig, AppKind::Damx);
+        rig.run_for(3 * KEEP_TRYING);
+        let log: Vec<_> = rig.reports.iter().flat_map(|r| r.log.clone()).collect();
+        assert_eq!(rig.setting(), Setting::Max, "{log:#?}");
+        assert!(rig.worker.memory.others.is_empty());
+        // And they still go back to how they were before all that.
+        rig.doing(Doing::Paused);
+        rig.run_for(60);
+        assert_eq!(rig.setting(), Setting::Auto);
+    }
+
+    #[test]
+    fn a_refused_correction_does_not_say_that_the_fans_are_not_up() {
+        let mut rig = Rig::new(Some(Goal::Rpm(3500)));
+        rig.measured();
+        rig.state.lock().unwrap().setting = Setting::Levels(vec![30, 30]);
+        rig.doing(Doing::Folding);
+        rig.run_for(2);
+        rig.state.lock().unwrap().fail_setting = Some(Setting::Levels(vec![68, 68]));
+        for _ in 0..30 {
+            rig.spin(400);
+            rig.run_for(2);
+            let level = Setting::Levels(vec![60, 60]);
+            assert_eq!(rig.setting(), level, "up all the time");
+            let line = rig.line();
+            assert!(matches!(line, FanLine::Up { .. }), "{line:?}");
+        }
+    }
+
+    #[test]
+    fn the_log_knows_why_nothing_is_sent_on_another_profile() {
+        let mut rig = Rig::new(Some(Goal::Max));
+        let profile = rig.dir.path().join("platform_profile");
+        std::fs::write(&profile, "balanced\n").unwrap();
+        rig.run_for(30);
+        rig.doing(Doing::Folding);
+        rig.run_for(30);
+        // You switch asusctl's profile, which writes the thermal profile.
+        rig.state.lock().unwrap().elsewhere = true;
+        std::fs::write(&profile, "performance\n").unwrap();
+        rig.run_for(60);
+        let log = rig.reports.iter().flat_map(|report| report.log.iter());
+        let why: Vec<_> = log.filter(|l| l.contains("nothing was sent")).collect();
+        assert_eq!(why.len(), 1, "{why:?}");
+        assert!(why[0].contains("another profile"), "{why:?}");
     }
 
     #[test]

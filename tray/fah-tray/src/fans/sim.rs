@@ -50,7 +50,7 @@ struct Fans {
     slower_then: [f64; 2],
 }
 
-const MADE_UP: Fans = Fans {
+static MADE_UP: Fans = Fans {
     max: [6100.0, 5900.0],
     auto: [2000.0, 1900.0],
     hot: [5000.0, 4800.0],
@@ -65,7 +65,7 @@ const MADE_UP: Fans = Fans {
 /// then automatic, with 7,000 and 6,594 RPM after 5 seconds, 3,978 and 3,796
 /// after 15, and 3,267 and 2,822 after 30. (`hot` and `per_percent` are made
 /// up.)
-const ANV15: Fans = Fans {
+static ANV15: Fans = Fans {
     max: [8357.0, 7840.0],
     auto: [3267.0, 2822.0],
     hot: [6600.0, 6400.0],

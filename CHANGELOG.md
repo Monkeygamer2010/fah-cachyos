@@ -100,7 +100,10 @@ To update, see [Updating](docs/INSTALL.md#8-updating).
   was shown when you pressed the button.
 - **Fans:** a clock that is set back no longer stops the checks (fans that
   were up stayed up), and DAMX starting late after a power cut no longer
-  counts as "you changed them".
+  counts as "you changed them". Choosing another fan app and then the first
+  one again, while that one still had to put the fans back, no longer turns
+  them down while folding. A setting that an app took for one fan only is
+  finished, not taken for yours.
 - **Schedules:** a change that waits for the stopped client is checked
   against your schedules as they are when it is made. A Finish goes when you
   switch its schedule off or delete it (also if the tray crashed just then),
