@@ -11,17 +11,20 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::Duration;
 
-/// Runs `fah-tray <argument> <its home folder>`, with a home folder of its
-/// own, and returns the name the process had and what it printed, on both
-/// outputs.
+/// Runs `fah-tray <argument> <a name of this test's own>` in a home folder
+/// with that name (an empty folder for the GPU, a schedule lock that no tray
+/// of yours holds), and returns the name the process had and what it printed,
+/// on both outputs.
 fn run(argument: &str) -> (String, String, String) {
-    let home = std::env::temp_dir().join(format!("fah-tray{argument}-{}", std::process::id()));
+    let own_name = format!("fah-tray{argument}-{}", std::process::id());
+    let home = std::env::temp_dir().join(&own_name);
     let config = home.join(".config/fah-tray");
     fs::create_dir_all(&config).unwrap();
     fs::write(config.join("schedule.toml"), "a mistake").unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_fah-tray"))
         .arg(argument)
-        .arg(&home)
+        .arg(&own_name)
+        .current_dir(std::env::temp_dir())
         .env("HOME", &home)
         .env_remove("XDG_CONFIG_HOME")
         .env_remove("XDG_STATE_HOME")
@@ -65,9 +68,5 @@ fn read_gpu_prints_one_reading_and_ends() {
 fn a_schedule_check_has_a_name_of_its_own() {
     let (name, _, said) = run("--run-schedule");
     assert_eq!(name, "fah-tray-sched");
-    // Nothing at all if a tray of yours runs: that one checks the schedules.
-    assert!(
-        said.is_empty() || said.contains("no schedule is used"),
-        "{said}"
-    );
+    assert!(said.contains("no schedule is used"), "{said}");
 }

@@ -74,7 +74,7 @@ fn main() {
         // (runner.rs).
         Some("--run-schedule") => {
             rename_this_process(c"fah-tray-sched");
-            std::process::exit(runner::run());
+            std::process::exit(runner::run(std::env::args().nth(2)));
         }
         // `fah-tray --read-gpu`: one reading of the GPU, by the tray's helper
         // process (gpu.rs), so that NVIDIA's library never runs in the tray.

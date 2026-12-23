@@ -70,7 +70,11 @@ pub struct ScheduleLock {
 impl ScheduleLock {
     /// Takes the lock, or `None` if the tray or a run holds it.
     pub fn take() -> Option<ScheduleLock> {
-        claim("fah-tray-schedule").map(|listener| ScheduleLock {
+        ScheduleLock::named("fah-tray-schedule")
+    }
+
+    fn named(name: &str) -> Option<ScheduleLock> {
+        claim(name).map(|listener| ScheduleLock {
             _held: Some(listener),
         })
     }
@@ -85,9 +89,14 @@ impl ScheduleLock {
 // --- One run ------------------------------------------------------------------
 
 /// `fah-tray --run-schedule`: one check of the schedules. Returns the exit
-/// code: 0, or 1 if the schedule file cannot be used.
-pub fn run() -> i32 {
-    let Some(_lock) = ScheduleLock::take() else {
+/// code: 0, or 1 if the schedule file cannot be used. `lock`: a name for the
+/// schedule lock; only a test gives one, to run beside your own tray.
+pub fn run(lock: Option<String>) -> i32 {
+    let taken = match lock {
+        Some(name) => ScheduleLock::named(&name),
+        None => ScheduleLock::take(),
+    };
+    let Some(_lock) = taken else {
         // The tray runs (or another run): it checks the schedules.
         return 0;
     };
@@ -225,7 +234,7 @@ fn check_fans(
     window: Option<crate::fans::plan::WindowNow>,
     doing: Option<Doing>,
 ) -> Vec<String> {
-    use crate::fans::limits::{CHECK_EVERY, RUNNER_STAYS};
+    use crate::fans::limits::RUNNER_STAYS;
     use crate::fans::worker::{FanInput, Places, Runs, Worker};
     let (config, _) = crate::config::load(paths.config_file.as_deref());
     let settings = config.fan_settings();
@@ -252,8 +261,17 @@ fn check_fans(
         window,
         active: true,
     });
-    // One check, and a few more until the fans were seen to follow. (Not
-    // longer: the next run, or the tray, may be waiting.)
+    check_until_they_follow(&mut worker, RUNNER_STAYS)
+}
+
+/// Checks the fans once, and again until they were seen to follow. No check
+/// starts after `stays`: one can take long, and the next run, or the tray,
+/// may be waiting for the schedule lock.
+fn check_until_they_follow(
+    worker: &mut crate::fans::worker::Worker,
+    stays: Duration,
+) -> Vec<String> {
+    let every = Duration::from_secs(crate::fans::limits::CHECK_EVERY as u64);
     let mut lines = Vec::new();
     let start = Instant::now();
     loop {
@@ -263,10 +281,13 @@ fn check_fans(
                 lines.push(format!("NOTICE {}: {}", notice.title, notice.body));
             }
         }
-        if !worker.unfinished() || start.elapsed() >= RUNNER_STAYS {
+        if !worker.unfinished() {
             return lines;
         }
-        thread::sleep(Duration::from_secs(CHECK_EVERY as u64));
+        thread::sleep(every.min(stays.saturating_sub(start.elapsed())));
+        if start.elapsed() >= stays {
+            return lines;
+        }
     }
 }
 
@@ -542,6 +563,24 @@ mod tests {
             text: String::new(),
         })];
         assert_eq!(commands_for(&ask, Doing::Paused), (vec![], vec![]));
+    }
+
+    #[test]
+    fn the_fans_get_one_check_and_no_more_after_the_time_limit() {
+        use crate::fans::sim::Laptop;
+        use crate::fans::{AfterFolding, Goal};
+        for stays in [0, 1] {
+            // (No time passes on the pretend laptop: its fans never follow.)
+            let mut laptop = Laptop::new(Goal::Max, AfterFolding::Auto, true);
+            laptop.client(Doing::Folding);
+            laptop.crash();
+            let start = Instant::now();
+            check_until_they_follow(&mut laptop.worker, Duration::from_secs(stays));
+            let took = start.elapsed().as_secs_f32();
+            assert!(took < stays as f32 + 0.5, "{took} s instead of {stays}");
+            assert!(laptop.worker.unfinished());
+            assert_eq!(laptop.machine().number, crate::fans::sim::MAX);
+        }
     }
 
     #[test]

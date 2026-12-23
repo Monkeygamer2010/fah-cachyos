@@ -1,13 +1,16 @@
 //! `--run-schedule` with a mistake in the schedule file: it ends before it
 //! asks the client anything, still puts the fans back (here with a command of
-//! your own that fails), and keeps its notice beside the earlier ones.
+//! your own that fails), and keeps its notice beside the earlier ones. It has
+//! a schedule lock of its own, so a tray of yours that runs does not matter.
 
 use std::fs;
 use std::process::Command;
 
 #[test]
 fn a_mistake_in_the_schedule_file_still_puts_the_fans_back_and_keeps_every_notice() {
-    let home = std::env::temp_dir().join(format!("fah-tray-logged-out-{}", std::process::id()));
+    // A folder's name can have spaces and quotes in it.
+    let own_name = format!("fah-tray 'logged' \"out\" {}", std::process::id());
+    let home = std::env::temp_dir().join(&own_name);
     let (config, state) = (
         home.join(".config/fah-tray"),
         home.join(".local/state/fah-tray"),
@@ -15,20 +18,21 @@ fn a_mistake_in_the_schedule_file_still_puts_the_fans_back_and_keeps_every_notic
     fs::create_dir_all(&config).unwrap();
     fs::create_dir_all(&state).unwrap();
     fs::write(config.join("schedule.toml"), "a mistake").unwrap();
-    let down = format!("touch {}/tried; false", home.display());
+    let down = r#"touch "$HOME/tried"; false"#;
     fs::write(
         config.join("config.toml"),
-        format!("fan_app = \"custom\"\nfan_command_up = \"true\"\nfan_command_down = \"{down}\"\n"),
+        format!("fan_app = 'custom'\nfan_command_up = 'true'\nfan_command_down = '{down}'\n"),
     )
     .unwrap();
     // Two tries failed before: the third one tells you.
+    let restore = serde_json::json!({
+        "app": "custom", "to": "auto", "only_if": null, "attempts": 2,
+        "next_try": 0, "told": false, "problem": null,
+        "custom": {"up": "true", "down": down, "read": ""},
+    });
     fs::write(
         state.join("fan-state.json"),
-        format!(
-            r#"{{"restore": {{"app": "custom", "to": "auto", "only_if": null, "attempts": 2,
-                "next_try": 0, "told": false, "problem": null,
-                "custom": {{"up": "true", "down": "{down}", "read": ""}}}}}}"#
-        ),
+        serde_json::json!({ "restore": restore }).to_string(),
     )
     .unwrap();
     fs::write(
@@ -37,7 +41,7 @@ fn a_mistake_in_the_schedule_file_still_puts_the_fans_back_and_keeps_every_notic
     )
     .unwrap();
     let run = Command::new(env!("CARGO_BIN_EXE_fah-tray"))
-        .arg("--run-schedule")
+        .args(["--run-schedule", &own_name])
         .env("HOME", &home)
         .env_remove("XDG_CONFIG_HOME")
         .env_remove("XDG_STATE_HOME")
@@ -49,9 +53,6 @@ fn a_mistake_in_the_schedule_file_still_puts_the_fans_back_and_keeps_every_notic
     let tried = home.join("tried").exists();
     let memory = fs::read_to_string(state.join("schedule-state.json")).unwrap();
     let _ = fs::remove_dir_all(&home);
-    if run.status.code() == Some(0) && said.is_empty() {
-        return; // A tray of yours runs: that one checks the schedules.
-    }
     assert_eq!(run.status.code(), Some(1), "{said}");
     assert!(tried, "{said}");
     let memory: serde_json::Value = serde_json::from_str(&memory).unwrap();
