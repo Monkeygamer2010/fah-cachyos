@@ -871,8 +871,10 @@ Hover over the tray icon: a line starting with "Fans:" says why.
   measure them again.
 - **Inside a schedule's window**, the window's own Fans choice counts, not
   the general setting. "Don't change the fans" means the tray does nothing.
-- **None of these?** Turn on **Debug log** in Settings…. If the fans should be
-  up and the tray sent nothing for 5 seconds, it writes why:
+- **None of these?** Turn on **Debug log** in Settings…. If something keeps
+  the tray from turning the fans up for 5 seconds, it writes why. Press **Open
+  debug log** there and look for "nothing was sent". Or in a terminal, if the
+  log is in its usual place (`XDG_STATE_HOME` is not set):
 
   ```bash
   grep "nothing was sent" ~/.local/state/fah-tray/debug.log

@@ -358,9 +358,11 @@ for a cause while its windows last:
   again. They are then checked against the schedules as they are by that
   time: a start still counts if any window is open, and an end if its
   schedule is still on. You may rename that schedule and change its times
-  meanwhile; if you delete it, its end is dropped. (Edited by hand in the
-  file, do not change its name and its times at once: the tray then takes it
-  for another one.) A one-time schedule stays on until its end was made.
+  meanwhile. If you delete it, its end is dropped, unless another schedule
+  that is on ends at the same moment: then that one's end is made. (Edited by
+  hand in the file, do not change its name and its times at once: the tray
+  then takes it for another one.) A one-time schedule stays on until its end
+  was made.
 - **Overlapping windows**, of one schedule or several, fold until the last
   of them ends, and that window's end action (Finish or Pause) is used.
   The editor warns about overlaps.
@@ -820,8 +822,9 @@ window (Settings… in the tray menu). The tray then writes one line per event t
   new fan setting), everything it sends and why, with the real speed
   before and after, what it did not take for your change, measuring step by
   step (each level and every fan's speed, the result and the put-back), and
-  the put-back when the tray quits. If the fans should be up and nothing was
-  sent for 5 seconds, it says why ("nothing was sent for 6 s: …")
+  the put-back when the tray quits. If something keeps the tray from turning
+  the fans up, or from setting them again, for 5 seconds, it says why
+  ("nothing was sent for 6 s: …")
 - "slow: the tray needed 2.4 s for one event (…)" if something held up the
   tray's main loop
 - how many files the tray has open, of how many it may have ("open files:

@@ -11,7 +11,7 @@ What changed in each version of the two packages, newest first.
 
 To update, see [Updating](docs/INSTALL.md#8-updating).
 
-## 2026-12-21: tray 0.5.1, client 8.5.6.1-2
+## 2026-12-24: tray 0.5.1, client 8.5.6.1-2
 
 ### Client 8.5.6.1-2
 
