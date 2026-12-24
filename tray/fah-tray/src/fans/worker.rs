@@ -126,6 +126,8 @@ pub enum ToFans {
     /// The settings window, which shows what the fans do, is open now (or
     /// closed again).
     Watched(bool),
+    /// The debug log was turned on.
+    LogStarted,
     /// Put the fans back and end; sends what it did (for the debug log)
     /// on the sender when done.
     Quit(Sender<Vec<String>>),
@@ -625,6 +627,14 @@ impl Worker {
     /// The settings window, which shows what the fans do, opened or closed.
     pub fn set_watched(&mut self, watched: bool) {
         self.watched = watched;
+    }
+
+    /// The debug log was turned on: what it was told before went nowhere, so
+    /// the next check says again why nothing is sent (explain_silence).
+    pub fn log_started(&mut self) {
+        if let Some((_, said)) = self.unsent.as_mut() {
+            said.clear();
+        }
     }
 
     /// New settings. A change of fan app (or of your commands) while the
@@ -2833,6 +2843,7 @@ fn run_by(
             Ok(ToFans::Input(input)) => worker.set_input(input),
             Ok(ToFans::Settings(settings)) => worker.use_settings(settings, now),
             Ok(ToFans::Watched(watched)) => worker.set_watched(watched),
+            Ok(ToFans::LogStarted) => worker.log_started(),
             Ok(ToFans::Measure) => worker.measure(now, &control, &events, &mut later),
             Ok(ToFans::StopMeasuring) => {}
             Ok(ToFans::Quit(done)) => {

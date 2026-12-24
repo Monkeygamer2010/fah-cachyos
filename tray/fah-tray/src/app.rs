@@ -1596,6 +1596,9 @@ impl App {
             self.log = DebugLog::new(self.paths.state_dir.clone(), self.config.debug);
             if self.config.debug {
                 self.log.write("debug log turned on");
+                if let Some(fans) = &self.fans {
+                    let _ = fans.send(ToFans::LogStarted);
+                }
             }
         }
         if old.fan_settings() != self.config.fan_settings()
@@ -6015,6 +6018,23 @@ mod tests {
         let input = fan_inputs().pop().expect("an input");
         assert_eq!(input.window, None);
         assert_eq!(input.doing, Some(Doing::Folding));
+    }
+
+    #[test]
+    fn the_fan_thread_hears_when_the_debug_log_is_turned_on() {
+        let dir = TempDir::new("fan-log");
+        let (mut app, _commands) =
+            scheduled_app(&dir, &Schedules::default(), monday(9, 0), FOLDING);
+        let mut told = |change: Change| {
+            fan_messages();
+            app.handle(setting(change));
+            let messages = fan_messages();
+            let started = |message: &&ToFans| matches!(message, ToFans::LogStarted);
+            messages.iter().filter(started).count()
+        };
+        assert_eq!(told(Change::Switch(Switch::Debug, true)), 1);
+        assert_eq!(told(Change::Switch(Switch::Notifications, false)), 0);
+        assert_eq!(told(Change::Switch(Switch::Debug, false)), 0);
     }
 
     #[test]

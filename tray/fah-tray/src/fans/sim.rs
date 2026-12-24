@@ -1107,6 +1107,17 @@ fn the_log_says_once_why_nothing_was_sent() {
     laptop.crash();
     laptop.run(60);
     assert_eq!(why(&laptop).len(), 2, "said again by the new tray");
+    // The debug log is turned on only now: it gets the reason once, too.
+    laptop.worker.log_started();
+    laptop.run(2);
+    assert_eq!(why(&laptop).len(), 3);
+    laptop.run(300);
+    assert_eq!(why(&laptop).len(), 3);
+    // Nothing is in the way: nothing to say.
+    let mut laptop = Laptop::folding(Goal::Max, AfterFolding::Auto, true);
+    laptop.worker.log_started();
+    laptop.run(300);
+    assert_eq!(why(&laptop), [""; 0]);
 }
 
 /// A long time with everything happening at random moments, and a check every
