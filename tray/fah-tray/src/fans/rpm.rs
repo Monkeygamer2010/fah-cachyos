@@ -45,8 +45,8 @@ pub struct Sensor {
     pub label: String,
 }
 
-/// The fan sensors on this computer, the "acer" device's first.
-pub fn find_sensors(hwmon: &Path) -> Vec<Sensor> {
+/// Every hwmon device's name and folder, in name order.
+fn devices(hwmon: &Path) -> Vec<(String, PathBuf)> {
     let mut devices: Vec<(String, PathBuf)> = fs::read_dir(hwmon)
         .into_iter()
         .flatten()
@@ -57,6 +57,12 @@ pub fn find_sensors(hwmon: &Path) -> Vec<Sensor> {
         })
         .collect();
     devices.sort();
+    devices
+}
+
+/// The fan sensors on this computer, the "acer" device's first.
+pub fn find_sensors(hwmon: &Path) -> Vec<Sensor> {
+    let devices = devices(hwmon);
     let acer: Vec<&(String, PathBuf)> = devices.iter().filter(|(name, _)| name == "acer").collect();
     let chosen: Vec<&(String, PathBuf)> = if acer.is_empty() {
         devices
@@ -122,19 +128,8 @@ fn fan_number(file: &str) -> u32 {
 
 /// Reads each sensor's RPM now (`None` for one that cannot be read).
 pub fn read_rpm(hwmon: &Path, sensors: &[Sensor]) -> Vec<Option<u32>> {
-    // The device folders, found again each time (cheap: a few files), in
-    // the same order as `find_sensors`: of two with the same name, the
-    // first is the one it chose.
-    let mut devices: Vec<(String, PathBuf)> = fs::read_dir(hwmon)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|entry| {
-            let name = fs::read_to_string(entry.path().join("name")).ok()?;
-            Some((name.trim().to_string(), entry.path()))
-        })
-        .collect();
-    devices.sort();
+    // The device folders, found again each time (cheap: a few files).
+    let devices = devices(hwmon);
     sensors
         .iter()
         .map(|sensor| {
@@ -148,8 +143,34 @@ pub fn read_rpm(hwmon: &Path, sensors: &[Sensor]) -> Vec<Option<u32>> {
             fs::read_to_string(path.join(&sensor.file))
                 .ok()
                 .and_then(|text| text.trim().parse().ok())
+                // (65,535, say, is no speed but a sensor that failed.)
+                .filter(|rpm| *rpm <= crate::fans::RPM_RANGE.1)
         })
         .collect()
+}
+
+/// The highest temperature (°C) that the fan sensors' own device shows.
+pub fn hottest(hwmon: &Path, sensors: &[Sensor]) -> Option<i64> {
+    let devices = devices(hwmon);
+    let ours = |name: &str| sensors.iter().any(|sensor| sensor.device == name);
+    devices
+        .iter()
+        .filter(|(name, _)| ours(name))
+        .flat_map(|(_, path)| fs::read_dir(path).into_iter().flatten().flatten())
+        .filter(|entry| {
+            let file = entry.file_name();
+            let file = file.to_string_lossy();
+            file.starts_with("temp") && file.ends_with("_input")
+        })
+        .filter_map(|entry| {
+            fs::read_to_string(entry.path())
+                .ok()?
+                .trim()
+                .parse::<i64>()
+                .ok()
+        })
+        .max()
+        .map(|thousandths| thousandths / 1000)
 }
 
 /// One fan's measurements.

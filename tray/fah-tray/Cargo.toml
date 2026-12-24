@@ -1,6 +1,6 @@
 [package]
 name = "fah-tray"
-version = "0.5.0"
+version = "0.5.1"
 edition = "2024"
 description = "KDE Plasma system tray icon for the Folding@home v8 client"
 license = "GPL-3.0-or-later"
@@ -10,7 +10,7 @@ publish = false
 # System tray icon and menu over D-Bus (StatusNotifierItem). The "blocking"
 # feature gives a normal, non-async API. ksni still needs an async runtime
 # inside; "tokio" is its default and pulls in fewer crates than "async-io".
-ksni = { version = "0.3.8", features = ["blocking"] }
+ksni = { version = "0.3.9", features = ["blocking"] }
 
 # WebSocket client for talking to fah-client. Only the "handshake" feature:
 # we connect to 127.0.0.1 without TLS, so no TLS libraries are needed.
@@ -23,7 +23,8 @@ serde_json = "1.0.154"
 toml = "1.2.3"
 
 # NVIDIA's NVML library, loaded at run time from libnvidia-ml.so.1
-# (nvidia-utils). Used only to see which programs are using the GPU.
+# (nvidia-utils). Used only to see which programs are using the GPU, and
+# only in the short-lived `fah-tray --read-gpu` helper, never in the tray.
 nvml-wrapper = "0.13.0"
 
 # The C library's time functions (localtime_r, strftime), for the

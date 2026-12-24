@@ -52,17 +52,33 @@ pub trait Commands: Send + Sync {
 /// Runs real programs, stopping them after `limit`.
 pub struct RealCommands {
     pub limit: Duration,
+    /// What `ps` and the messages here call the program; `None`: as it was
+    /// started.
+    pub shown_as: Option<&'static str>,
+}
+
+impl RealCommands {
+    /// With another time limit than TIME_LIMIT.
+    pub fn stopping_after(limit: Duration) -> RealCommands {
+        RealCommands {
+            limit,
+            shown_as: None,
+        }
+    }
 }
 
 impl Default for RealCommands {
     fn default() -> RealCommands {
-        RealCommands { limit: TIME_LIMIT }
+        RealCommands::stopping_after(TIME_LIMIT)
     }
 }
 
 impl Commands for RealCommands {
     fn run(&self, program: &str, args: &[String], input: Option<&str>) -> Result<Output, String> {
+        let name = self.shown_as.unwrap_or(program);
         let mut child = Command::new(program)
+            // The first word of its command line, in `ps`.
+            .arg0(name)
             .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -75,9 +91,9 @@ impl Commands for RealCommands {
                 // A folder in PATH that cannot be read makes a missing
                 // program fail with "Permission denied" instead.
                 if error.kind() == std::io::ErrorKind::NotFound || !on_path(program) {
-                    format!("{program} is not installed")
+                    format!("{name} is not installed")
                 } else {
-                    format!("could not start {program}: {error}")
+                    format!("could not start {name}: {error}")
                 }
             })?;
         let deadline = Instant::now() + self.limit;
@@ -90,13 +106,13 @@ impl Commands for RealCommands {
         }
         result.map_err(|problem| match problem {
             Problem::TooLong => format!(
-                "{program} did not finish within {} seconds",
+                "{name} did not finish within {} seconds",
                 self.limit.as_secs()
             ),
             Problem::LeftRunning => {
-                format!("{program} ended, but left a program running that keeps its output open")
+                format!("{name} ended, but left a program running that keeps its output open")
             }
-            Problem::Other(error) => format!("{program}: {error}"),
+            Problem::Other(error) => format!("{name}: {error}"),
         })
     }
 }
@@ -431,9 +447,7 @@ mod tests {
     fn a_program_that_hangs_is_stopped() {
         let dir = crate::fans::damx::tests::tempdir::TempDir::new();
         let pid_file = dir.path().join("pid");
-        let commands = RealCommands {
-            limit: Duration::from_secs(1),
-        };
+        let commands = RealCommands::stopping_after(Duration::from_secs(1));
         let started = Instant::now();
         // The shell waits for a program it started: both must be stopped.
         let script = format!("sleep 30 & echo $! > {}; wait", pid_file.display());
@@ -449,9 +463,7 @@ mod tests {
     fn a_program_left_holding_the_output_does_not_hang_the_runner() {
         let dir = crate::fans::damx::tests::tempdir::TempDir::new();
         let pid_file = dir.path().join("pid");
-        let commands = RealCommands {
-            limit: Duration::from_secs(1),
-        };
+        let commands = RealCommands::stopping_after(Duration::from_secs(1));
         let started = Instant::now();
         // The shell ends at once, but `sleep` keeps its output open (as
         // `(sleep 30; myfans auto) &` would, which never puts the fans back).
@@ -470,9 +482,7 @@ mod tests {
 
     #[test]
     fn a_program_that_never_stops_printing_is_stopped_on_time() {
-        let commands = RealCommands {
-            limit: Duration::from_secs(1),
-        };
+        let commands = RealCommands::stopping_after(Duration::from_secs(1));
         let started = Instant::now();
         let problem = commands
             .run("sh", &["-c".to_string(), "yes".to_string()], None)
@@ -485,9 +495,7 @@ mod tests {
     fn a_program_that_left_the_group_and_holds_the_output_is_given_up_on() {
         let dir = crate::fans::damx::tests::tempdir::TempDir::new();
         let pid_file = dir.path().join("pid");
-        let commands = RealCommands {
-            limit: Duration::from_secs(1),
-        };
+        let commands = RealCommands::stopping_after(Duration::from_secs(1));
         let started = Instant::now();
         // setsid: out of the process group, so stopping the group does not
         // close the output it holds.

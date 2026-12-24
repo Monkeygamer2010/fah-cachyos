@@ -124,10 +124,13 @@ passkeys first (see [`docs/images/README.md`](docs/images/README.md)).
 
 ## Quick start
 
-On Arch Linux or CachyOS with KDE Plasma, `base-devel` and `git` installed
-(these commands work in fish and bash):
+On an up-to-date Arch Linux or CachyOS with KDE Plasma (these commands work
+in fish and bash). Without an NVIDIA GPU, leave out `opencl-nvidia` but keep
+`ocl-icd`; which driver an AMD or Intel GPU needs is in the
+[installation guide](docs/INSTALL.md#1-what-you-need).
 
 ```bash
+sudo pacman -S --needed base-devel git opencl-nvidia ocl-icd
 git clone https://github.com/Monkeygamer2010/fah-cachyos.git
 cd fah-cachyos/client
 makepkg -si
@@ -158,10 +161,11 @@ plus `fah-tray`) once the tray is published there.
 
 ## Credits
 
-- The code, the packaging and the analysis behind them were written by Claude (Opus 5.5) in Claude Code.
+- The code, the packaging and the analysis behind them were written by
+  Claude (Opus 5.5 and Opus 5.6) in Claude Code.
 - [Monkeygamer2010](https://github.com/Monkeygamer2010) directed the project
-  and tested it on real hardware (a hybrid-graphics/Anv15-51 Acer Nitro V15 laptop with an NVIDIA
-  GPU, running CachyOS and KDE Plasma).
+  and tested it on real hardware: an Acer Nitro V15 (ANV15-51) laptop with
+  hybrid graphics, running CachyOS and KDE Plasma.
 - [Folding@home](https://foldingathome.org/) makes the client
   ([fah-client-bastet](https://github.com/foldingathome/fah-client-bastet)),
   the science cores and the research behind them.

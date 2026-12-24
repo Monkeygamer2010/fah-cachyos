@@ -266,11 +266,8 @@ impl FanApp for Asusctl {
         }
     }
 
-    fn fan_names(&self) -> Vec<String> {
-        self.curves
-            .iter()
-            .map(|curve| format!("{} fan", curve.fan.to_uppercase()))
-            .collect()
+    fn fan_count(&self) -> usize {
+        self.curves.len()
     }
 
     /// Two readings compare exactly. A reading and what the tray asked for
@@ -380,7 +377,7 @@ GPU: enabled: false, 30c:1%,49c:2%,59c:3%,69c:4%,79c:31%,89c:49%,99c:56%,109c:58
         let Some(Setting::Saved(saved)) = asusctl.read().unwrap().setting else {
             panic!("expected saved curves");
         };
-        assert_eq!(asusctl.fan_names(), vec!["CPU fan", "GPU fan"]);
+        assert_eq!(asusctl.fan_count(), 2);
         asusctl.set(&Setting::Levels(vec![60, 60]), None).unwrap();
         asusctl.set(&Setting::Saved(saved), None).unwrap();
         let lines = fake.lines();

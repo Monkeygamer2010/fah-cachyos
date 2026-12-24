@@ -4,7 +4,7 @@ An Arch Linux / CachyOS package for the [Folding@home](https://foldingathome.org
 v8 client, `fah-client`. It builds from Folding@home's official source and
 replaces the AUR `foldingathome` package (`provides`/`conflicts`).
 
-Current version: **8.5.6.1** (package release 1). This is not a
+Current version: **8.5.6.1** (package release 2). This is not a
 Folding@home release: it is this package's name for a snapshot of
 Folding@home's unreleased development version, which reports itself as
 8.5.7. See [8.5.6.1: a snapshot of upstream master](#8561-a-snapshot-of-upstream-master).
@@ -152,11 +152,12 @@ client waits an hour before it restarts one).
 **Going back to 8.5.6.** This is safe: the database format did not change,
 and 8.5.6 carried on with a work unit that 8.5.7 had been running, with the
 same identity and settings. In the folder you cloned, build the 8.5.6-5
-PKGBUILD and put the current one back afterwards. `-C` starts from a clean
-`src/` folder; the 8.5.6-5 PKGBUILD does not clean it itself:
+PKGBUILD, with the one other file that has changed since, and put the
+current ones back afterwards. `-C` starts from a clean `src/` folder; the
+8.5.6-5 PKGBUILD does not clean it itself:
 
 ```bash
-git checkout eacebf4 -- client/PKGBUILD
+git checkout eacebf4 -- client/PKGBUILD client/fah-client.sysusers
 ```
 
 ```bash
@@ -168,10 +169,10 @@ makepkg -Csi
 ```
 
 ```bash
-git checkout HEAD -- PKGBUILD
+git checkout HEAD -- PKGBUILD fah-client.sysusers
 ```
 
-pacman says `downgrading package fah-cachyos-client (8.5.6.1-1 =>
+pacman says `downgrading package fah-cachyos-client (8.5.6.1-2 =>
 8.5.6-5)`. Then `sudo systemctl try-restart fah-client`. The next
 `makepkg -si` of the current PKGBUILD upgrades again.
 
@@ -354,8 +355,9 @@ work with the AUR's `foldingathome`. See
 You don't have to: the tray works with the AUR package too. If you switch,
 `makepkg -si` offers to remove `foldingathome`. Then:
 
-- The existing `fah-client` user is kept with the same UID. sysusers only
-  adds it to `render`.
+- Removing the AUR package deletes the `fah-client` user. This package makes
+  it again with the same number (UID), the one that owns
+  `/var/lib/fah-client`, so the client can still open its files.
 - `/var/lib/fah-client` (your identity, settings and work units) is not
   touched.
 - If you had edited `/etc/fah-client/config.xml`, pacman saves your copy as

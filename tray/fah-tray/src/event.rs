@@ -12,6 +12,7 @@ use crate::editor::Target;
 use crate::gpu::GpuProcess;
 use crate::runner::{LoggedOut, Switched};
 use crate::schedule::{IfMissed, Schedule};
+use crate::scheduler::Act;
 use crate::settings::{BootStart, Change};
 use crate::settings_window::WindowEvent;
 
@@ -48,8 +49,13 @@ pub enum Event {
         causes: Vec<String>,
     },
     /// The answer to the question about the missed change at `at`
-    /// (desktop::ask_missed); `None` if it was closed without one.
-    MissedAnswer { at: i64, choice: Option<IfMissed> },
+    /// (desktop::ask_missed); `None` if it was closed without one. `act`:
+    /// what its "Apply" button said.
+    MissedAnswer {
+        at: i64,
+        act: Act,
+        choice: Option<IfMissed>,
+    },
     /// Whether schedules run when logged out, as systemd answered
     /// (runner.rs).
     LoggedOut(LoggedOut),
@@ -60,6 +66,28 @@ pub enum Event {
     /// What the settings window said (settings_window.rs); `id` is the
     /// window's number.
     SettingsWindow { id: u64, what: WindowEvent },
+}
+
+impl Event {
+    /// What kind of event it is, without what it says: for the debug log.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Event::ClientConnected => "ClientConnected",
+            Event::ClientMessage(_) => "ClientMessage",
+            Event::ClientDisconnected => "ClientDisconnected",
+            Event::Gpu(_) => "Gpu",
+            Event::BootStart(_) => "BootStart",
+            Event::Tick => "Tick",
+            Event::Menu(_) => "Menu",
+            Event::ServiceDone { .. } => "ServiceDone",
+            Event::EditorDone { .. } => "EditorDone",
+            Event::MissedAnswer { .. } => "MissedAnswer",
+            Event::LoggedOut(_) => "LoggedOut",
+            Event::LoggedOutSwitched(_) => "LoggedOutSwitched",
+            Event::Fans(_) => "Fans",
+            Event::SettingsWindow { .. } => "SettingsWindow",
+        }
+    }
 }
 
 /// The tray menu items. `Clone` lets every menu item keep its own copy.

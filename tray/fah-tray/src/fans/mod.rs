@@ -21,11 +21,22 @@ pub mod commands;
 pub mod coolercontrol;
 pub mod custom;
 pub mod damx;
+pub mod follow;
+pub mod limits;
 pub mod measure;
 pub mod nbfc;
 pub mod plan;
 pub mod power;
+pub mod profile;
 pub mod rpm;
+#[cfg(test)]
+pub mod sim;
+/// The same tests once more, on a pretend laptop whose fans are as fast as
+/// those of a real one (sim.rs, `fans`).
+#[cfg(test)]
+#[path = "sim.rs"]
+#[allow(clippy::duplicate_mod)]
+mod sim_anv15;
 pub mod worker;
 
 use serde::{Deserialize, Serialize};
@@ -50,40 +61,6 @@ pub enum Setting {
     /// CoolerControl's channel settings, what a custom read command
     /// printed). It can be put back exactly as it was.
     Saved(String),
-}
-
-impl Setting {
-    /// "automatic", "Max", "70%", "CPU 60%, GPU 70%", "as saved".
-    pub fn words(&self, fan_names: &[String]) -> String {
-        match self {
-            Setting::Auto => "automatic".to_string(),
-            Setting::Max => "Max".to_string(),
-            Setting::Levels(levels) if levels.iter().all(|level| *level == levels[0]) => {
-                match levels.first() {
-                    Some(0) => "automatic".to_string(),
-                    Some(level) => format!("{level}%"),
-                    None => "no fans".to_string(),
-                }
-            }
-            Setting::Levels(levels) => levels
-                .iter()
-                .enumerate()
-                .map(|(index, level)| {
-                    let name = fan_names
-                        .get(index)
-                        .cloned()
-                        .unwrap_or_else(|| format!("fan {}", index + 1));
-                    if *level == 0 {
-                        format!("{name} automatic")
-                    } else {
-                        format!("{name} {level}%")
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join(", "),
-            Setting::Saved(_) => "its own settings".to_string(),
-        }
-    }
 }
 
 /// The lowest and highest RPM target accepted.
@@ -271,8 +248,8 @@ pub trait FanApp: Send {
     /// Sets the fans. `rpm` is the target in RPM when there is one, for a
     /// custom command that takes RPM itself (`{rpm}`).
     fn set(&mut self, setting: &Setting, rpm: Option<u32>) -> Result<(), String>;
-    /// The fans' names in the order of `Setting::Levels`, as far as known.
-    fn fan_names(&self) -> Vec<String>;
+    /// How many fans it sets: the length of `Setting::Levels`.
+    fn fan_count(&self) -> usize;
     /// True if two readings mean the same. Apps that store levels
     /// differently from how they show them (asusctl: 0-255) allow for the
     /// rounding.
@@ -285,6 +262,11 @@ pub trait FanApp: Send {
     /// profile): that is not your change, but not done either.
     fn back(&self, shows: &Setting, to: &Setting) -> bool {
         self.same(shows, to)
+    }
+    /// Why this app keeps the fans quiet in this thermal profile, if it does
+    /// (DAMX in Quiet and Low-power): the tray then leaves them alone.
+    fn quiet_in(&self, _profile: &str) -> Option<String> {
+        None
     }
     /// True if the app takes a target in RPM itself (a custom command with
     /// `{rpm}` and no `{percent}`): then no measured table is needed.
@@ -629,16 +611,5 @@ mod tests {
             "Fans: the general setting (Max)"
         );
         assert_eq!(ScheduleFans::Leave.words(None), "Fans: not changed");
-    }
-
-    #[test]
-    fn settings_in_words() {
-        let names = vec!["CPU fan".to_string(), "GPU fan".to_string()];
-        assert_eq!(Setting::Auto.words(&names), "automatic");
-        assert_eq!(Setting::Levels(vec![70, 70]).words(&names), "70%");
-        assert_eq!(
-            Setting::Levels(vec![0, 70]).words(&names),
-            "CPU fan automatic, GPU fan 70%"
-        );
     }
 }

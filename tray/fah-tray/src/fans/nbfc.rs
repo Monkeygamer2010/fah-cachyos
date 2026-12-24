@@ -36,16 +36,13 @@ const TIME_LIMIT: Duration = Duration::from_secs(5);
 
 pub struct Nbfc {
     socket: PathBuf,
-    /// The fans' names from the last status.
-    names: Vec<String>,
+    /// How many fans the last status named.
+    fans: usize,
 }
 
 impl Nbfc {
     pub fn new(socket: PathBuf) -> Nbfc {
-        Nbfc {
-            socket,
-            names: Vec::new(),
-        }
+        Nbfc { socket, fans: 0 }
     }
 
     /// Sends one message and returns the answer, or what went wrong.
@@ -143,17 +140,7 @@ impl FanApp for Nbfc {
         if status.get("ReadOnly").and_then(Value::as_bool) == Some(true) {
             return Err("NBFC's service runs read-only, so it cannot set the fans".to_string());
         }
-        self.names = fans
-            .iter()
-            .enumerate()
-            .map(|(index, fan)| {
-                fan.get("Name")
-                    .and_then(Value::as_str)
-                    .filter(|name| !name.trim().is_empty())
-                    .map(str::to_string)
-                    .unwrap_or_else(|| format!("fan {}", index + 1))
-            })
-            .collect();
+        self.fans = fans.len();
         // Per fan: 0 for automatic, else the speed it was asked for.
         let levels: Vec<u8> = fans
             .iter()
@@ -209,8 +196,8 @@ impl FanApp for Nbfc {
         Ok(())
     }
 
-    fn fan_names(&self) -> Vec<String> {
-        self.names.clone()
+    fn fan_count(&self) -> usize {
+        self.fans
     }
 }
 
@@ -289,13 +276,13 @@ mod tests {
     }
 
     #[test]
-    fn reads_automatic_fans_and_their_names() {
+    fn reads_automatic_fans_and_how_many() {
         let service = FakeService::start(false);
         let mut nbfc = Nbfc::new(service.socket.clone());
         let reading = nbfc.read().unwrap();
         assert_eq!(reading.setting, Some(Setting::Auto));
         assert_eq!(reading.instance.as_deref(), Some("4242"));
-        assert_eq!(nbfc.fan_names(), vec!["Fan #1", "Fan #2"]);
+        assert_eq!(nbfc.fan_count(), 2);
     }
 
     #[test]

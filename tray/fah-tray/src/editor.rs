@@ -19,11 +19,11 @@ use std::time::Duration;
 use crate::causes;
 use crate::event::Event;
 use crate::fans::Goal;
-use crate::localtime::{Clock, DAY, Date};
+use crate::localtime::{Clock, Date};
 use crate::schedule::{self, EndAction, Schedule, Schedules, TimeOfDay, Window};
 
 /// The form, built into the program and written to a file when needed.
-const EDITOR_QML: &str = include_str!("editor.qml");
+pub const EDITOR_QML: &str = include_str!("editor.qml");
 
 /// The line of the form's output that holds the saved schedule.
 const RESULT_MARK: &str = "FAH-TRAY-RESULT ";
@@ -198,6 +198,23 @@ pub fn read_result(output: &str, causes: &[String]) -> Result<Option<Schedule>, 
     Ok(check.list.into_iter().next())
 }
 
+/// Why `qml6` could not be started, in plain words. Only a missing program
+/// is about installing anything; "Too many open files" means the tray has
+/// run out of them, which restarting it clears. (ENFILE, when the whole
+/// computer has, is not about the tray.)
+pub fn qml6_problem(error: &std::io::Error) -> String {
+    if error.kind() == std::io::ErrorKind::NotFound {
+        "qml6 is not installed (install the qt6-declarative package)".to_string()
+    } else if error.raw_os_error() == Some(libc::EMFILE) {
+        format!(
+            "the tray has too many files open ({error}); restart the tray: choose Close tray \
+             only, then start Folding@home Tray again from the application launcher"
+        )
+    } else {
+        format!("qml6 could not be started: {error}")
+    }
+}
+
 /// The style that makes the form (and the settings window) look like KDE:
 /// Plasma's own, if its QML module is installed (qqc2-desktop-style),
 /// otherwise Qt's Fusion.
@@ -266,9 +283,7 @@ fn run_form(
         .env("QT_MESSAGE_PATTERN", "%{message}")
         .env("QT_FORCE_STDERR_LOGGING", "1")
         .output()
-        .map_err(|error| {
-            format!("cannot run qml6 ({error}); install the qt6-declarative package")
-        })?;
+        .map_err(|error| qml6_problem(&error))?;
     let _ = fs::remove_file(&file);
     let text = String::from_utf8_lossy(&output.stderr);
     let result = read_result(&text, causes);
@@ -278,12 +293,6 @@ fn run_form(
         return Err(format!("the editor did not open: {}", why.join(" ")));
     }
     result
-}
-
-/// The local day and minute now, for a `Request`.
-pub fn today_and_minute(zone: &dyn crate::localtime::Zone, now: i64) -> (i64, u32) {
-    let local = crate::localtime::to_local(zone, now);
-    (local.div_euclid(DAY), (local.rem_euclid(DAY) / 60) as u32)
 }
 
 #[cfg(test)]
@@ -310,6 +319,29 @@ mod tests {
                 percent_only: false,
             },
         }
+    }
+
+    #[test]
+    fn why_qml6_did_not_start_in_plain_words() {
+        use std::io::{Error, ErrorKind};
+        // Only a missing qml6 is about installing anything.
+        assert_eq!(
+            qml6_problem(&Error::from(ErrorKind::NotFound)),
+            "qml6 is not installed (install the qt6-declarative package)"
+        );
+        let too_many = qml6_problem(&Error::from_raw_os_error(libc::EMFILE));
+        assert!(
+            too_many.starts_with("the tray has too many files open"),
+            "{too_many}"
+        );
+        assert!(too_many.contains("restart the tray"), "{too_many}");
+        assert!(!too_many.contains("qt6-declarative"), "{too_many}");
+        let denied = qml6_problem(&Error::from_raw_os_error(libc::EACCES));
+        assert!(
+            denied.starts_with("qml6 could not be started: Permission denied"),
+            "{denied}"
+        );
+        assert!(!denied.contains("qt6-declarative"), "{denied}");
     }
 
     #[test]

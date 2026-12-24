@@ -76,8 +76,13 @@ body:
     id: tooltip
     attributes:
       label: Tray tooltip
-      description: Hover over the tray icon and copy what the tooltip says. It often says what the client is waiting for.
+      description: Hover over the tray icon and type over what the tooltip says (it cannot be copied; a screenshot works too). It often says what the client is waiting for.
       render: text
+  - type: textarea
+    id: fans
+    attributes:
+      label: Fans
+      description: Only if the problem is about the fans. Your laptop's model, the fan app and its version (for example DAMX 1.0.2-h1), and what the settings window lists under Fan app.
   - type: dropdown
     id: web-control
     attributes:
@@ -102,7 +107,7 @@ body:
       description: |
         The client's log: see [Saving the client's log](https://github.com/Monkeygamer2010/fah-cachyos/blob/main/docs/INSTALL.md#saving-the-clients-log) for where it is and how to copy it. Paste the part around the problem, not the whole file.
 
-        If the tray's debug log is on, open it from the tray with Settings → Debug log → Open debug log (shown once the debug log is on), and add the lines around the problem. That always opens the right file (usually `~/.local/state/fah-tray/debug.log`).
+        The tray's debug log: open **Settings…** in the tray menu and tick **Debug log** (under General). Make the problem happen again, press **Open debug log** next to it, and add the lines around the problem. That always opens the right file (usually `~/.local/state/fah-tray/debug.log`).
 
         **Remove your passkey, machine names, user names, e-mail and IP addresses first.**
       render: text
