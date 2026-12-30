@@ -34,6 +34,10 @@ ApplicationWindow {
     readonly property var dayNames: ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
     readonly property int nowMinute: parseTime(input.now)
 
+    // The wheel scrolls the form, also over a list. (KDE's style would
+    // change the choice.)
+    component PickList: ComboBox { wheelEnabled: false }
+
     // --- What is being edited -------------------------------------------------
 
     // Bumped on every change, so the checks below are worked out again.
@@ -287,7 +291,7 @@ ApplicationWindow {
             RowLayout {
                 visible: untilMode
                 Layout.leftMargin: 32
-                ComboBox {
+                PickList {
                     id: untilBox
                     model: times
                     textRole: "text"
@@ -368,7 +372,7 @@ ApplicationWindow {
                     ButtonGroup.group: whenGroup
                     onToggled: { once = checked; revision++ }
                 }
-                ComboBox {
+                PickList {
                     id: dateBox
                     enabled: once
                     model: input.dates
@@ -401,7 +405,7 @@ ApplicationWindow {
                     Layout.leftMargin: 24
                     Layout.rightMargin: 16
                     spacing: 6
-                    ComboBox {
+                    PickList {
                         model: times
                         textRole: "text"
                         valueRole: "value"
@@ -410,7 +414,7 @@ ApplicationWindow {
                         onActivated: { windowModel.setProperty(windowRow.index, "start", currentValue); revision++ }
                     }
                     Label { text: "to" }
-                    ComboBox {
+                    PickList {
                         model: times
                         textRole: "text"
                         valueRole: "value"
@@ -472,7 +476,7 @@ ApplicationWindow {
                 Layout.leftMargin: 16
                 Layout.topMargin: 6
             }
-            ComboBox {
+            PickList {
                 id: causeBox
                 Layout.leftMargin: 24
                 model: input.causes
@@ -505,7 +509,7 @@ ApplicationWindow {
             RowLayout {
                 Layout.leftMargin: 24
                 spacing: 8
-                ComboBox {
+                PickList {
                     id: fansBox
                     model: [
                         { key: "general", text: "Use the general setting (" + input.fans.general + ")" },
@@ -522,6 +526,7 @@ ApplicationWindow {
                     id: speedBox
                     visible: fansBox.currentValue === "speed"
                     editable: true
+                    wheelEnabled: false
                     from: fansInPercent ? 1 : 500
                     // Up to the measured top speed, or the speed the schedule
                     // has already (saving it unchanged must not lower it).

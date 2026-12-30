@@ -11,6 +11,134 @@ What changed in each version of the two packages, newest first.
 
 To update, see [Updating](docs/INSTALL.md#8-updating).
 
+## 2026-12-24: tray 0.5.1, client 8.5.6.1-2
+
+### Client 8.5.6.1-2
+
+- Only for moving from the AUR's `foldingathome`: the new `fah-client` user
+  gets the number (UID) of the old one, so the client can open the identity,
+  settings and work units it left behind. With another number it could not.
+  If you have 8.5.6.1-1 installed, nothing changes for you; there is no need
+  to rebuild.
+
+### Tray 0.5.1
+
+- **The fans are now kept right all the time, not just set.** Max sometimes
+  did not come on, or the fans did not go back after a pause. In a test on
+  the laptop where that happened, DAMX and the fans did what they were told
+  every time, so most likely the tray had not told them: it waited 20, 30 or
+  60 seconds in several cases, could take something else for a change of
+  yours, and stood still while Plasma did not answer. Every 2 seconds it now
+  compares what the fans should be with what they really do, and closes the
+  difference:
+  - **Faster**: up within a few seconds, also right after the tray starts or
+    the charger is plugged in (it waited 20), and back 10 seconds after
+    folding stops (it waited 60). After Finish, they go back once the last
+    work unit is computed, not after its upload.
+  - **"To auto" is always automatic**, also after you changed the fans while
+    folding. "Back to how they were" still leaves your change alone.
+  - "You changed the fans" is believed only when the app says so twice, and
+    automatic only once the fans have slowed down: DAMX also says automatic
+    when it could not read them.
+  - **A safety net for other laptops:** it reads the **real speed** after
+    every change, because DAMX only reports the last number it was given.
+    Fans that do not follow get the setting again, 3 times; then a
+    notification says so, and it is sent every 2 minutes. It also sets them
+    again after the **thermal profile** was written (DAMX's window opening,
+    KDE's power profiles, `game-performance`, the laptop's own key), in case
+    that resets them. On the laptop it was tested on, neither was needed.
+  - Why Max sometimes came on only when Settings was opened is still not
+    known. If the fans should be up and nothing is sent for 5 seconds, the
+    debug log now says why.
+  - **Settings… → Fans → Right now** shows what the tray wants, what the app
+    says and the real speed; the tooltip shows the real speed too, and the
+    debug log why each thing was sent and the speeds before and after.
+  - While the tray has the fans up, their speeds cannot be measured any more:
+    pause folding first.
+- **Plasma can no longer hold up the tray.** While Plasma's panel restarted,
+  the whole tray waited for it, and the fans heard nothing meanwhile. The
+  icon now has a thread of its own. ksni 0.3.9, the library for the icon,
+  also fixes tooltips and icons that were not updated.
+- **Fixed: after a few hours of folding the tray ran out of open files.**
+  With NVIDIA driver 620.85.02, the GPU readings for auto-pause left open
+  files ("eventfds") behind in NVIDIA's NVML library, about a thousand in a
+  few hours, until the tray reached its limit of 1024 and Settings… failed
+  with "Too many open files". The tray no longer loads NVIDIA's library at
+  all: each reading is done by a short-lived helper, the tray's own program
+  started as `fah-tray --read-gpu` (called `fah-tray-gpu` in `ps`), which
+  prints the answer and exits, taking anything the library left behind with
+  it. The GPU's power state is still checked first, from `/sys`, so no helper
+  starts while the GPU sleeps. A helper that gives no answer, or takes more
+  than 10 seconds (it is then stopped), counts as a failed reading, as before.
+  What was measured: loading and unloading the library 50 times left 50
+  eventfds open, and with the library kept loaded 2; all-smi, another GPU
+  monitor, saw the same with driver 580.178.04
+  ([its issue 489](https://github.com/lablup/all-smi/issues/489)). 20 readings
+  with the helper took 0.351 seconds, 0.225 of them processor time. See
+  [tray/README.md](tray/README.md#a-helper-process-for-each-reading).
+- **Security fix in the battery check.** It runs as root, but Python loaded
+  files from the home folder of the client's user, `/var/lib/fah-client`:
+  whatever controlled that user (which has no other rights) could have run
+  its own code as root. It now loads nothing from there.
+- **Folding no longer goes on all night after a game.** If a schedule's
+  window ended while you played and the laptop slept, the missed end was
+  taken as done, and folding started again after the game.
+- **Restarting the tray always leaves one running.** The new one gave up
+  after 2 seconds, while the old one may take up to 15 to put the fans back.
+- **The mouse wheel no longer changes settings** in the settings window and
+  the schedule form when the mouse is over a list: it scrolls.
+- **Less work when nothing happens.** The fans' memory file was written, and
+  synced to the disk, every 2 seconds, about 43,000 times a day, even with
+  the fans Off; now only when something changes. The fan sensors are read
+  only after a change, every 10 seconds while the tray has the fans up, and
+  while the settings window is open. DAMX is asked every 30 seconds, not
+  every 2, while putting the fans back waits for its Quiet profile to end.
+- **Auto-pause:** one failed GPU reading no longer ends your choice to fold
+  while a game runs, and old readings and messages go away when readings
+  stop. The rows under "Programs using the GPU now" keep their place, so a
+  click on Ignore no longer gets lost, and it always ignores the program that
+  was shown when you pressed the button.
+- **Fans:** a clock that is set back no longer stops the checks (fans that
+  were up stayed up), and DAMX starting late after a power cut no longer
+  counts as "you changed them". Choosing another fan app and then the first
+  one again, while that one still had to put the fans back, no longer turns
+  them down while folding. A setting that an app took for one fan only is
+  finished, not taken for yours.
+- **Schedules:** a change that waits for the stopped client is checked
+  against your schedules as they are when it is made. A Finish goes when you
+  switch its schedule off or delete it (also if the tray crashed just then),
+  but not when you give it another name or other times, and a start stays as
+  long as any window is open. Finish as the answer to a missed start says
+  that a paused client has nothing to finish. A missed Finish is no longer
+  taken as done while one group still folds beside an auto-paused one.
+- **Schedules, smaller things:** a mistake in the schedule file for a moment
+  no longer folds over your pause or loses a question's answer, and an end
+  during it counts as missed. Changing only a schedule's cause no longer
+  starts folding. An answer given while the client is stopped is asked for
+  again, not lost. What you change while the logged-out runner is still busy,
+  just after logging in, now counts. Two schedules never get the same name
+  ("Weekdays (2)"). Nothing is saved over a schedule file with a mistake any
+  more, not by an answer to a question either, and a question's button never
+  does something else than it says, also if the schedule was edited meanwhile.
+- Waking up from sleep no longer drops the connection to the client for a
+  second. "Start the tray at login" shows a change made in System Settings.
+  While you are logged out, the journal no longer gets the same line about
+  the fan app every minute.
+- **`makepkg` builds the commit you have checked out**, also after switching
+  branches and for a commit that is on no branch; before, it could go on
+  building the first branch without a word.
+- **A safety net for open files.** The debug log says how many files the
+  tray has open, of how many it may have ("open files: 41 of 1024"): at
+  start-up, every 10 minutes, and whenever the number has grown by 100. If
+  it passes 80% of the limit, one notification says the tray is leaking
+  open files, that restarting the tray clears it, and asks for a report
+  with the debug log.
+- **"Settings window did not open" says what went wrong.** Only a missing
+  `qml6` suggests installing `qt6-declarative` ("qml6 is not installed").
+  "Too many open files" now says to restart the tray, and any other problem
+  is given as it is ("qml6 could not be started: …"). The schedule editor
+  uses the same words.
+
 ## 2026-12-15: tray 0.5.0
 
 ### Tray 0.5.0

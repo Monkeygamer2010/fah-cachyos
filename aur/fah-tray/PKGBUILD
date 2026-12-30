@@ -9,7 +9,7 @@
 # then makepkg --printsrcinfo > .SRCINFO.
 
 pkgname=fah-tray
-pkgver=0.5.0
+pkgver=0.5.1
 pkgrel=1
 pkgdesc='KDE Plasma tray icon for Folding@home: schedules, fans while folding, auto-pause while games use the NVIDIA GPU, stop on battery'
 arch=(x86_64)
@@ -36,7 +36,7 @@ optdepends=('nvidia-utils: auto-pause when another program uses the NVIDIA GPU (
 conflicts=(fah-cachyos-tray)
 _tag="tray-v$pkgver"
 source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/$_tag.tar.gz")
-# SKIP only until the tag tray-v0.5.0 exists on GitHub: then run updpkgsums
+# SKIP only until the tag tray-v0.5.1 exists on GitHub: then run updpkgsums
 # to put the tarball's real checksum here, before uploading.
 sha256sums=('SKIP')
 

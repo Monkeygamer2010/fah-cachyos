@@ -117,7 +117,9 @@ pub const FANS_NAME: &str = "Fans while folding";
 pub const FANS_DESCRIPTION: &str = "How fast the fans run while the client folds; schedules can \
      choose their own.";
 pub const FANS_AFTER_NAME: &str = "After folding, fans go";
-pub const FANS_AFTER_DESCRIPTION: &str = "Where the fans go about a minute after folding stops.";
+pub const FANS_AFTER_DESCRIPTION: &str = "Where the fans go about 10 seconds after folding stops. \
+     If you changed them meanwhile, \"back to how they were\" leaves them as they are, \"to auto\" \
+     does not.";
 pub const FAN_APP_NAME: &str = "Fan app";
 pub const FAN_APP_DESCRIPTION: &str = "The app the tray asks to change the fans; only DAMX has \
      been tried on a real laptop.";

@@ -49,6 +49,8 @@ pub struct Unit {
     pub ppd: u64,
     /// True while the unit is allowed to run (it has no "pause_reason").
     pub active: bool,
+    /// Its computing is over: the result is being uploaded, or cleaned up.
+    pub computed: bool,
     /// True if one of its GPUs is an NVIDIA GPU.
     pub uses_nvidia: bool,
     /// The resource group it belongs to.
@@ -300,6 +302,7 @@ fn read_units(units: &Value, gpus_info: &Value) -> Vec<Unit> {
                 ppd: unit["ppd"].as_f64().unwrap_or(0.0).round() as u64,
                 // The client adds "pause_reason" whenever a unit may not run.
                 active: unit.get("pause_reason").is_none(),
+                computed: matches!(unit["state"].as_str(), Some("UPLOAD" | "DUMP" | "DONE")),
                 uses_nvidia,
                 group: text(&unit["group"]),
                 number: unit["number"].as_u64().unwrap_or(0),

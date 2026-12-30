@@ -179,6 +179,7 @@ pub fn ask_missed(question: Question, events: Sender<Event>) {
         let choice = answer.as_deref().and_then(missed_choice);
         let _ = events.send(Event::MissedAnswer {
             at: question.at,
+            act: question.act,
             choice,
         });
     });

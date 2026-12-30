@@ -145,6 +145,14 @@ pub fn measure(probe: &mut dyn Probe, measuring: &Measuring) -> Result<Table, St
     })
 }
 
+/// A step in words: "40%", "Max".
+fn step_words(setting: &Setting) -> String {
+    match setting {
+        Setting::Levels(levels) => format!("{}%", levels[0]),
+        _ => "Max".to_string(),
+    }
+}
+
 /// The same level for every fan of the app.
 fn levels_of(measuring: &Measuring, level: u8) -> Setting {
     Setting::Levels(vec![level; measuring.app_fans.max(1)])
@@ -172,7 +180,7 @@ fn step(
     }
     probe.progress(&format!(
         "Measuring fan speeds: step {done} of {total} ({})",
-        setting.words(&[])
+        step_words(setting)
     ));
     probe.set(setting).map_err(Stopped::Failed)?;
     let count = measuring.sensors.len();
@@ -211,7 +219,7 @@ fn step(
     }
     probe.log(format!(
         "measuring step {done} of {total}, {}: {}",
-        setting.words(&[]),
+        step_words(setting),
         speeds_words(measuring, &history, &missing)
     ));
     if let Some(fan) =

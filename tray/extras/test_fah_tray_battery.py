@@ -6,6 +6,7 @@
 import json
 import os
 import shutil
+import subprocess
 import tempfile
 import unittest
 
@@ -25,6 +26,28 @@ RECORDING = os.path.join(HERE, "..", "fah-tray", "src", "testdata", "fah-client-
 def group(on_battery):
     """A resource group as the client reports it, with only what matters."""
     return {"config": {"on_battery": on_battery, "paused": False}}
+
+
+class RunningAsRoot(unittest.TestCase):
+    def test_nothing_is_loaded_from_the_home_folder(self):
+        # As fah-client.service starts it: with the client's home folder,
+        # where the client's user could leave files for Python to load.
+        script = os.path.join(HERE, "fah_tray_battery.py")
+        with open(script) as file:
+            command = file.readline().removeprefix("#!").split()
+        with tempfile.TemporaryDirectory() as home:
+            env = {"HOME": home, "PATH": "/usr/bin"}
+            ask = "import site; print(site.getusersitepackages())"
+            folder = subprocess.check_output([command[0], "-c", ask], env=env, text=True).strip()
+            self.assertTrue(folder.startswith(home), folder)
+            os.makedirs(folder)
+            with open(os.path.join(folder, "usercustomize.py"), "w") as file:
+                file.write("print('LOADED FROM HOME')\n")
+            # A command it does not know: nothing asks the service or the client.
+            run = subprocess.run([*command, script, "nothing"], env=env, text=True, capture_output=True)
+        self.assertEqual(run.returncode, 2, run.stderr)
+        self.assertIn("usage:", run.stderr)
+        self.assertNotIn("LOADED FROM HOME", run.stdout + run.stderr)
 
 
 class ReadingTheSetting(unittest.TestCase):

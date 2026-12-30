@@ -70,8 +70,6 @@ pub fn save_token(path: &Path, token: &str) -> std::io::Result<()> {
 struct Channel {
     device: String,
     name: String,
-    /// "Laptop fan1", for messages.
-    label: String,
 }
 
 pub struct CoolerControl {
@@ -206,8 +204,7 @@ impl CoolerControl {
         let devices = self.call("GET", "/devices", None)?;
         let mut channels = Vec::new();
         for device in devices["devices"].as_array().into_iter().flatten() {
-            let (Some(uid), Some(device_name)) = (device["uid"].as_str(), device["name"].as_str())
-            else {
+            let Some(uid) = device["uid"].as_str() else {
                 continue;
             };
             let Some(map) = device["info"]["channels"].as_object() else {
@@ -221,7 +218,6 @@ impl CoolerControl {
                     channels.push(Channel {
                         device: uid.to_string(),
                         name: name.clone(),
-                        label: format!("{device_name} {name}"),
                     });
                 }
             }
@@ -434,11 +430,8 @@ impl FanApp for CoolerControl {
         Ok(())
     }
 
-    fn fan_names(&self) -> Vec<String> {
-        self.channels
-            .iter()
-            .map(|channel| channel.label.clone())
-            .collect()
+    fn fan_count(&self) -> usize {
+        self.channels.len()
     }
 
     /// Compared channel by channel, on the channels both have: a channel
@@ -601,7 +594,7 @@ mod tests {
             Setting::Saved("abc123\tfan1\tauto\nabc123\tfan2\tauto".to_string())
         );
         assert!(app.same(&reading, &Setting::Auto));
-        assert_eq!(app.fan_names(), vec!["Laptop fan1", "Laptop fan2"]);
+        assert_eq!(app.fan_count(), 2);
     }
 
     #[test]

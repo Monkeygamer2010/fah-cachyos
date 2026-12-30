@@ -4,7 +4,11 @@
 # Mirrors upstream's install/debian/preinst: a fah-client user with its own
 # fah-client group, home /var/lib/fah-client, no login shell, and membership
 # in the video and render groups so it can open GPU device nodes.
+#
+# The path in third place: if that folder is there already, the user gets its
+# owner's number. The AUR's foldingathome deletes the user when it is removed
+# but leaves the folder, which a new number could not open.
 
-u fah-client - "Folding@home client" /var/lib/fah-client
+u fah-client /var/lib/fah-client "Folding@home client" /var/lib/fah-client
 m fah-client video
 m fah-client render

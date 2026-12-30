@@ -15,7 +15,6 @@ use serde::{Deserialize, Deserializer};
 use std::fs;
 use std::io;
 use std::path::Path;
-use std::time::SystemTime;
 
 use crate::fans::ScheduleFans;
 use crate::localtime::{Clock, Date, Weekday};
@@ -477,6 +476,16 @@ const FILE_HEADER: &str = "\
 
 ";
 
+/// `name`, or "name (2)", "name (3)"... if a schedule in `others` has it: the
+/// name tells schedules apart in the menu, and which one a waiting change is
+/// from. (In a file edited by hand, two can still share one.)
+pub fn free_name(name: String, others: &[Schedule]) -> String {
+    let taken = |name: &str| others.iter().any(|other| other.name == name);
+    let numbered = (2..).map(|number| format!("{name} ({number})"));
+    let mut names = std::iter::once(name.clone()).chain(numbered);
+    names.find(|name| !taken(name)).unwrap_or(name)
+}
+
 /// Reads the schedule file at `path`. A missing file means no schedules
 /// (the tray then creates it). On a mistake, returns what is wrong in one
 /// line; the caller then runs no schedules and must not save over the file.
@@ -498,12 +507,6 @@ pub fn save(schedules: &Schedules, path: &Path) -> io::Result<()> {
     let temporary = path.with_extension("toml.tmp");
     fs::write(&temporary, file_text(schedules))?;
     fs::rename(&temporary, path)
-}
-
-/// When the file at `path` was last changed, to notice edits made by hand
-/// (or by the background runner). `None` if it does not exist.
-pub fn modified(path: &Path) -> Option<SystemTime> {
-    fs::metadata(path).and_then(|data| data.modified()).ok()
 }
 
 #[cfg(test)]
@@ -551,6 +554,18 @@ pub mod tests {
             days: Vec::new(),
             date: Some(date),
             ..repeating(name, &[], windows)
+        }
+    }
+
+    #[test]
+    fn a_name_that_is_taken_gets_a_number() {
+        let window = window("06:00", "23:00");
+        let mut list = vec![repeating("Weekdays", &[Weekday::Mon], &[window])];
+        assert_eq!(free_name("Weekends".to_string(), &list), "Weekends");
+        for name in ["Weekdays (2)", "Weekdays (3)"] {
+            let next = free_name("Weekdays".to_string(), &list);
+            assert_eq!(next, name);
+            list.push(repeating(&next, &[Weekday::Mon], &[window]));
         }
     }
 
@@ -711,7 +726,6 @@ pub mod tests {
         let path = dir.join("fah-tray/schedule.toml");
         save(&schedules, &path).unwrap();
         assert_eq!(load(&path, &causes()), Ok(schedules));
-        assert!(modified(&path).is_some());
         assert!(!path.with_extension("toml.tmp").exists());
         fs::remove_dir_all(&dir).unwrap();
     }

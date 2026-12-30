@@ -2,7 +2,7 @@
 
 Screenshots for the documentation go in this folder, as PNG files with
 short, descriptive names (for example `tray-menu.png` or
-`settings-menu.png`). There are none yet.
+`settings-window.png`). There are none yet.
 
 Before you add one, check it for anything private and hide it:
 

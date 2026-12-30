@@ -1,6 +1,7 @@
-//! An optional log of what auto-pause sees and does, for finding out why
-//! folding paused, or did not resume. Off unless the config file says
-//! `debug = true`.
+//! An optional log of what the tray sees and does (auto-pause, schedules,
+//! fans, settings), for finding out why something did or did not happen.
+//! Off unless "Debug log" is ticked in the settings window (`debug = true`
+//! in the config file).
 //!
 //! It is written to `~/.local/state/fah-tray/debug.log` (see
 //! `config::Paths`). Once it is bigger than MAX_SIZE it is renamed to

@@ -111,8 +111,8 @@ impl FanApp for Custom {
         self.run("turn-up", &command).map(|_| ())
     }
 
-    fn fan_names(&self) -> Vec<String> {
-        vec!["fans".to_string()]
+    fn fan_count(&self) -> usize {
+        1
     }
 
     fn takes_rpm(&self) -> bool {

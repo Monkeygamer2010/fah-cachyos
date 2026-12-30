@@ -3,7 +3,7 @@
 //!
 //! A signal handler may only do a few things safely; this one only writes
 //! a byte to a pipe. A thread reads the pipe and asks the main loop to close
-//! the tray, like the menu's Quit.
+//! the tray, like Close tray only in the menu.
 //!
 //! Why not block the signals and wait for them with sigwait: a blocked
 //! signal stays blocked in every program the tray starts (the browser, an

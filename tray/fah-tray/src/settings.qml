@@ -49,6 +49,8 @@ ApplicationWindow {
     // bring it to the front.
     property int sent: 0
     property int raised: 0
+    // The most programs using the GPU that were shown at once.
+    property int programRows: 0
     // The settings file has a mistake: the settings kept in it cannot be
     // changed until it is fixed or reset.
     readonly property bool locked: s !== null && s.file_problem !== null
@@ -86,6 +88,7 @@ ApplicationWindow {
         const raise = s !== null && next.raise !== raised
         raised = next.raise
         s = next
+        programRows = Math.max(programRows, s.auto_pause.ignore.using_gpu.length)
         // Until the tray has handled every change sent from here, the
         // controls keep what was just chosen in them, so it does not flick
         // back for a moment.
@@ -290,6 +293,9 @@ ApplicationWindow {
                 textRole: "text"
                 valueRole: "value"
                 enabled: !choiceRow.lockedOut
+                // The wheel scrolls the window, also over a list. (KDE's
+                // style would change the setting.)
+                wheelEnabled: false
                 onActivated: index => {
                     if (currentValue === choiceRow.customMark) {
                         choiceRow.startEditing()
@@ -540,15 +546,34 @@ ApplicationWindow {
                     Layout.topMargin: 6
                     text: "Programs using the GPU now:"
                 }
+                // The number of rows is the model, not the list itself: new
+                // percentages (every 2 seconds) would make every row anew, and
+                // a click on the old one would get lost. So would another
+                // number: rows that are not needed are only hidden.
                 Repeater {
-                    model: root.s ? root.s.auto_pause.ignore.using_gpu : []
+                    id: programList
+                    model: root.programRows
                     delegate: RowLayout {
-                        required property var modelData
+                        required property int index
+                        visible: index < root.s.auto_pause.ignore.using_gpu.length
+                        readonly property var program: root.s.auto_pause.ignore.using_gpu[index]
+                                                       || { name: "", text: "" }
+                        // The program shown when the button went down: a new
+                        // reading may put another one in this row before it
+                        // comes up again.
+                        property string held: ""
+                        function hold() { held = program.name }
+                        function chosen() { return held || program.name }
                         spacing: 8
-                        Label { text: modelData.text; Layout.preferredWidth: 220 }
+                        Label { text: parent.program.text; Layout.preferredWidth: 220 }
                         Button {
                             text: "Ignore"
-                            onClicked: root.send({ ignore_add: modelData.name })
+                            onPressed: parent.hold()
+                            onCanceled: parent.held = ""
+                            onClicked: {
+                                root.send({ ignore_add: parent.chosen() })
+                                parent.held = ""
+                            }
                         }
                     }
                 }
@@ -581,6 +606,24 @@ ApplicationWindow {
             // --- Fans ---
             Heading { visible: root.s !== null; text: root.s ? root.s.fans.name : "" }
             Note { text: root.s ? root.s.fans.description : "" }
+            // What the fans do now: the tray, the app and the real speed.
+            Name { visible: nowList.count > 0; text: "Right now" }
+            ColumnLayout {
+                visible: nowList.count > 0
+                Layout.fillWidth: true
+                Layout.leftMargin: 12
+                spacing: 2
+                Repeater {
+                    id: nowList
+                    model: root.s ? root.s.fans.now.length : 0
+                    delegate: Label {
+                        required property int index
+                        Layout.fillWidth: true
+                        wrapMode: Text.Wrap
+                        text: root.s.fans.now[index] || ""
+                    }
+                }
+            }
             ChoiceRow {
                 visible: root.s !== null
                 w: root
@@ -770,6 +813,28 @@ ApplicationWindow {
 
     function runSelfTest() {
         console.log("FAH-TRAY-SELFTEST start")
+        // New percentages must not make the programs' rows anew.
+        const row = programList.itemAt(0)
+        const news = JSON.parse(lastText)
+        for (const program of news.auto_pause.ignore.using_gpu)
+            program.text = program.name + " (99%)"
+        s = news
+        console.log("FAH-TRAY-SELFTEST program rows kept: " + (row === programList.itemAt(0)))
+        const fewer = JSON.parse(lastText)
+        fewer.auto_pause.ignore.using_gpu = []
+        s = fewer
+        const hidden = row === programList.itemAt(0) && !row.visible
+        s = news
+        console.log("FAH-TRAY-SELFTEST program rows hidden, not removed: "
+                    + (hidden && row === programList.itemAt(0) && row.visible))
+        // Another program in the row while its button is held down.
+        const pressed = row.program.name
+        row.hold()
+        const others = JSON.parse(lastText)
+        others.auto_pause.ignore.using_gpu[0] = { name: "other", text: "other (50%)" }
+        s = others
+        console.log("FAH-TRAY-SELFTEST ignores the program pressed: " + (row.chosen() === pressed))
+        s = news
         selfTestNow()
         if (ignoreList.count > 0 && ignoreSection.enabled) {
             const last = ignoreList.itemAt(ignoreList.count - 1)

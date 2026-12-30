@@ -81,6 +81,9 @@ pub struct FanView {
     pub app: Option<String>,
     /// What auto-detect (or the chosen app) found, one line per app.
     pub found: Vec<String>,
+    /// What the tray wants, what the app says and the real speeds, one line
+    /// each (only while the settings window is open).
+    pub now: Vec<String>,
     /// The measured speeds: "CPU fan up to 5,400 RPM (Max mode 6,100)".
     pub table: Vec<String>,
     /// The fastest the fans went when measured, if they were.
@@ -350,6 +353,7 @@ pub fn state_json(view: &SettingsView, extras: &Extras) -> String {
         "fans": {
             "name": settings::FANS_GROUP_NAME,
             "description": settings::FANS_GROUP_DESCRIPTION,
+            "now": fans.now,
             "while_folding": fans_setting(config.fans_while_folding, fans),
             "after": choice_setting(
                 "fans_after_folding",
@@ -575,8 +579,8 @@ impl Stop {
 /// file, in KDE's style. The window reads the state file with an
 /// XMLHttpRequest, which Qt allows for local files only when
 /// QML_XHR_ALLOW_FILE_READ is set.
-fn command(qml_file: &Path, state_file: &Path) -> Command {
-    let mut command = Command::new("qml6");
+fn command(program: &str, qml_file: &Path, state_file: &Path) -> Command {
+    let mut command = Command::new(program);
     command
         .arg(qml_file)
         .arg("--")
@@ -594,16 +598,24 @@ fn command(qml_file: &Path, state_file: &Path) -> Command {
 /// Writes the window's QML file and starts it; a thread of its own then
 /// reads what it says (`watch`). The state file must be written first.
 pub fn open(start: &Start, events: Sender<Event>) -> Result<Stop, String> {
-    fs::write(&start.qml_file, WINDOW_QML)
-        .map_err(|error| format!("{}: {error}", start.qml_file.display()))?;
-    let mut child = command(&start.qml_file, &start.state_file)
+    open_with("qml6", start, events)
+}
+
+/// `open` with another program in qml6's place (a stand-in in the tests).
+pub fn open_with(program: &str, start: &Start, events: Sender<Event>) -> Result<Stop, String> {
+    fs::write(&start.qml_file, WINDOW_QML).map_err(|error| {
+        if error.raw_os_error() == Some(libc::EMFILE) {
+            crate::editor::qml6_problem(&error)
+        } else {
+            format!("{}: {error}", start.qml_file.display())
+        }
+    })?;
+    let mut child = command(program, &start.qml_file, &start.state_file)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|error| {
-            format!("cannot run qml6 ({error}); install the qt6-declarative package")
-        })?;
+        .map_err(|error| crate::editor::qml6_problem(&error))?;
     // Without its output (or a thread to read it), the window would run
     // untracked: it is ended at once instead.
     let end = |mut child: Child, problem: String| {
@@ -726,6 +738,14 @@ mod tests {
             .iter()
             .map(|choice| choice["text"].as_str().unwrap().to_string())
             .collect()
+    }
+
+    #[test]
+    fn what_the_fans_do_now_is_shown_line_by_line() {
+        let mut view = laptop();
+        assert_eq!(state(&view)["fans"]["now"], json!([]));
+        view.fans.now = vec!["DAMX says: Max".to_string()];
+        assert_eq!(state(&view)["fans"]["now"], json!(["DAMX says: Max"]));
     }
 
     #[test]
@@ -1175,6 +1195,21 @@ mod tests {
         assert!(!format!("{message:?}").contains("cc_secret"));
     }
 
+    #[test]
+    fn the_mouse_wheel_scrolls_and_changes_nothing() {
+        // KDE's style lets the wheel change a list or a number under the
+        // mouse; each of them here must say no.
+        for (name, qml) in [
+            ("settings.qml", WINDOW_QML),
+            ("editor.qml", crate::editor::EDITOR_QML),
+        ] {
+            let count = |text: &str| qml.matches(text).count();
+            let controls = count("ComboBox {") + count("SpinBox {");
+            assert!(controls > 0, "{name}");
+            assert_eq!(count("wheelEnabled: false"), controls, "{name}");
+        }
+    }
+
     // --- The window itself, offscreen ---------------------------------------
 
     /// Runs the window's own test (the end of settings.qml) with qml6,
@@ -1201,7 +1236,7 @@ mod tests {
         };
         fs::write(&start.state_file, state_json(view, &extras)).unwrap();
         fs::write(&start.qml_file, WINDOW_QML).unwrap();
-        let child = command(&start.qml_file, &start.state_file)
+        let child = command("qml6", &start.qml_file, &start.state_file)
             .arg("selftest")
             .env("QT_QPA_PLATFORM", "offscreen")
             .stdin(Stdio::null())
@@ -1288,6 +1323,11 @@ mod tests {
             ]
         );
         let has = |wanted: &str| lines.iter().any(|line| line.starts_with(wanted));
+        assert!(has("FAH-TRAY-SELFTEST program rows kept: true"));
+        assert!(has(
+            "FAH-TRAY-SELFTEST program rows hidden, not removed: true"
+        ));
+        assert!(has("FAH-TRAY-SELFTEST ignores the program pressed: true"));
         assert!(has("FAH-TRAY-SELFTEST measure question shown: true"));
         assert!(has("FAH-TRAY-SELFTEST reset question shown: true"));
         let delete = format!(

@@ -21,7 +21,7 @@ use crate::gpu::{self, GpuProcess};
 use crate::localtime::{self, Clock, LocalZone, Utc, Weekday, Zone};
 use crate::pause_file::{self, SavedGroup, SavedPause, SavedUnit};
 use crate::runner::{self, LoggedOut, ScheduleLock, Switched};
-use crate::schedule::{self, EndAction, Schedule, Schedules, TimeOfDay, Window};
+use crate::schedule::{self, Schedule, Schedules};
 use crate::scheduler::{
     self, Act, ClientNow, Doing, MEMORY_FILE, Memory, Outcome, Question, Situation, Step,
 };
@@ -59,7 +59,51 @@ const MEMORY_SAVE_INTERVAL: Duration = Duration::from_secs(60);
 
 /// How long to wait, when the tray quits, for the fan thread to put the
 /// fans back.
-const FAN_QUIT_WAIT: Duration = Duration::from_secs(15);
+pub const FAN_QUIT_WAIT: Duration = Duration::from_secs(15);
+
+/// The tray's count of open files (descriptors) goes to the debug log this
+/// often, and whenever it grew by DESCRIPTOR_JUMP since the last such line.
+/// Past DESCRIPTOR_WARN_PERCENT of the limit, a notification says so once:
+/// something leaks them, and at the limit nothing can be opened any more
+/// (no settings window, no files).
+const DESCRIPTOR_LOG_EVERY: Duration = Duration::from_secs(600);
+const DESCRIPTOR_JUMP: usize = 100;
+const DESCRIPTOR_WARN_PERCENT: usize = 80;
+
+/// The safety net's memory (see DESCRIPTOR_LOG_EVERY).
+#[derive(Debug, Default)]
+struct DescriptorWatch {
+    /// When the count was last looked at (at most once a second).
+    checked_at: Option<Instant>,
+    /// The count in the last debug log line, and when it was written.
+    logged: Option<(usize, Instant)>,
+    /// The notification was shown.
+    warned: bool,
+}
+
+/// How many files (descriptors) this process has open, from /proc/self/fd.
+pub fn open_descriptors() -> Option<usize> {
+    // The folder's own descriptor, open while it is read, is not counted.
+    Some(
+        std::fs::read_dir("/proc/self/fd")
+            .ok()?
+            .count()
+            .saturating_sub(1),
+    )
+}
+
+/// How many files this process may have open (its soft limit).
+pub fn descriptor_limit() -> Option<usize> {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: getrlimit only fills in `limit`, which lives for the call.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
+        return None;
+    }
+    usize::try_from(limit.rlim_cur).ok()
+}
 
 /// Starts the fan thread (fans/worker.rs) and returns its channel.
 pub fn start_fans(
@@ -172,8 +216,6 @@ pub struct App {
     log: DebugLog,
     /// Where the tray keeps its files.
     paths: Paths,
-    /// The tray starts at login (desktop::autostart_enabled).
-    autostart: bool,
     /// The client starts at boot, as systemd last said.
     boot_start: BootStart,
     /// When we last asked systemd about that.
@@ -185,8 +227,8 @@ pub struct App {
     /// The fan thread's channel, once started (with the first event).
     fans: Option<Sender<ToFans>>,
     fans_started: bool,
-    /// What was last sent to it, and when.
-    fan_input_sent: Option<(FanInput, Instant)>,
+    /// What was last sent to it.
+    fan_input_sent: Option<FanInput>,
     /// Asked once whether to measure the fan speeds.
     asked_to_measure: bool,
     /// Starts the fan thread (start_fans); swapped in tests, with how long
@@ -208,6 +250,11 @@ pub struct App {
     window: Option<OpenWindow>,
     windows_opened: u64,
     open_window: fn(&Start, Sender<Event>) -> Result<Stop, String>,
+    /// The safety net for open files, and how the count and the limit are
+    /// read (open_descriptors, descriptor_limit); swapped in tests.
+    descriptors: DescriptorWatch,
+    count_descriptors: fn() -> Option<usize>,
+    descriptor_limit: fn() -> Option<usize>,
     /// Asks systemd whether the client starts at boot, and changes it
     /// (desktop.rs); swapped in tests too.
     read_boot: fn(Sender<Event>),
@@ -220,7 +267,7 @@ pub struct App {
     /// is used, and nothing is saved over the file until it is fixed.
     schedule_problem: Option<String>,
     /// When the schedule file was last changed, to notice edits by hand.
-    schedule_modified: Option<SystemTime>,
+    schedule_modified: Option<FileStamp>,
     /// What the schedules remember, and the same as last saved (and when).
     memory: Memory,
     saved_memory: Memory,
@@ -305,13 +352,9 @@ impl App {
                 ),
             }
         ));
-        let autostart = paths
-            .autostart_file
-            .as_deref()
-            .is_some_and(desktop::autostart_enabled);
         let causes = causes::known(paths.cause_cache.as_deref());
         let (schedules, schedule_problem) = load_schedules(paths.schedule_file.as_deref(), &causes);
-        let schedule_modified = paths.schedule_file.as_deref().and_then(schedule::modified);
+        let schedule_modified = paths.schedule_file.as_deref().and_then(file_stamp);
         let config_modified = paths.config_file.as_deref().and_then(file_stamp);
         let app = App {
             config,
@@ -335,7 +378,6 @@ impl App {
             now: Instant::now(),
             log,
             paths,
-            autostart,
             boot_start: BootStart::Unknown,
             boot_checked_at: None,
             fan_view: FanView::default(),
@@ -353,6 +395,9 @@ impl App {
             window: None,
             windows_opened: 0,
             open_window: settings_window::open,
+            descriptors: DescriptorWatch::default(),
+            count_descriptors: open_descriptors,
+            descriptor_limit,
             read_boot: desktop::read_boot_start,
             change_boot: desktop::change_boot_start,
             schedules,
@@ -503,13 +548,22 @@ impl App {
                 self.on_window(id, what);
                 Flow::Continue
             }
-            Event::MissedAnswer { at, choice } => {
+            Event::MissedAnswer { at, act, choice } => {
                 self.log.write(&format!(
                     "answer about the missed schedule: {}",
                     choice.map_or("none (closed)", |choice| choice.name())
                 ));
+                // An answer may delete a schedule, and that is saved. Asked
+                // again once the file has no mistake any more.
+                if !self.may_save_schedules() {
+                    let pending = self.memory.pending.as_mut();
+                    if let Some(pending) = pending.filter(|p| p.change.at == at) {
+                        pending.asked = false;
+                    }
+                    return Flow::Continue;
+                }
                 let (zone, now) = self.schedule_time();
-                let client = self.client_now();
+                let client = self.client_for_schedules();
                 let situation = Situation {
                     zone: &*zone,
                     clock: &self.clock,
@@ -523,9 +577,11 @@ impl App {
                     &mut self.schedules,
                     &situation,
                     at,
+                    act,
                     choice,
                 );
                 self.carry_out(outcome);
+                self.check_schedules_now = true;
                 Flow::Continue
             }
         };
@@ -539,7 +595,65 @@ impl App {
         self.check_schedules();
         self.feed_fans();
         self.update_window();
+        self.watch_descriptors();
         flow
+    }
+
+    /// The safety net for open files (see DESCRIPTOR_LOG_EVERY): looks at
+    /// most once a second.
+    fn watch_descriptors(&mut self) {
+        let watch = &mut self.descriptors;
+        if watch
+            .checked_at
+            .is_some_and(|at| self.now.duration_since(at) < Duration::from_secs(1))
+        {
+            return;
+        }
+        watch.checked_at = Some(self.now);
+        let Some(count) = (self.count_descriptors)() else {
+            return;
+        };
+        let limit = (self.descriptor_limit)();
+        let due = match watch.logged {
+            None => true,
+            Some((logged, at)) => {
+                count >= logged + DESCRIPTOR_JUMP
+                    || self.now.duration_since(at) >= DESCRIPTOR_LOG_EVERY
+            }
+        };
+        if due {
+            watch.logged = Some((count, self.now));
+            let of = limit.map_or(String::new(), |limit| format!(" of {limit}"));
+            self.log.write(&format!("open files: {count}{of}"));
+        }
+        let Some(limit) = limit.filter(|limit| *limit > 0) else {
+            return;
+        };
+        if !self.descriptors.warned && count * 100 > limit * DESCRIPTOR_WARN_PERCENT {
+            self.descriptors.warned = true;
+            self.log.write(&format!(
+                "open files: {count} of {limit}: something in the tray is leaking them"
+            ));
+            (self.notify)(
+                "Folding@home tray is leaking open files",
+                &format!(
+                    "It has {count} files open, of the {limit} it may have. Restarting the tray \
+                     clears this: choose Close tray only, then start Folding@home Tray again \
+                     from the application launcher. Please report it, with the debug log \
+                     (Settings…, Debug log), at github.com/Monkeygamer2010/fah-cachyos/issues."
+                ),
+                "fah-tray-error",
+            );
+        }
+    }
+
+    /// For the debug log: an event kept the main loop busy for `time`, and
+    /// nothing else was heard meanwhile.
+    pub fn note_slow_pass(&self, event: &str, time: Duration) {
+        self.log.write(&format!(
+            "slow: the tray needed {:.1} s for one event ({event})",
+            time.as_secs_f64()
+        ));
     }
 
     /// Call when the main loop ends: closes the settings window, saves what
@@ -872,10 +986,11 @@ impl App {
         } else {
             "GPU readings off"
         });
-        match self.auto_pause.as_mut() {
-            // Readings stop: what was seen so far will be out of date.
-            Some(auto_pause) if !wanted => auto_pause.forget_readings(),
-            _ => {}
+        // What was seen before the gap is out of date.
+        self.last_reading.clear();
+        self.gpu_problem = None;
+        if let Some(auto_pause) = self.auto_pause.as_mut() {
+            auto_pause.forget_readings();
         }
     }
 
@@ -903,6 +1018,14 @@ impl App {
                     self.log.write(&format!("cannot read the GPU: {problem}"));
                 }
                 self.gpu_problem = Some(problem);
+                // Not "the GPU is free": without a pause to end, that would
+                // end your choice to fold while a game runs. (A pause does
+                // end after its delay, or it would last until NVML works.)
+                if let Some(auto_pause) = self.auto_pause.as_mut()
+                    && !auto_pause.holding_pause()
+                {
+                    return auto_pause.forget_readings();
+                }
                 Vec::new()
             }
         };
@@ -1156,6 +1279,7 @@ impl App {
                 window.stop = stop;
                 self.window = Some(window);
                 self.log.write("opening the settings window");
+                self.fans_are_watched(true);
             }
             Err(problem) => {
                 remove_window_files(&window.start);
@@ -1211,6 +1335,7 @@ impl App {
                 if let Some(window) = self.window.take() {
                     remove_window_files(&window.start);
                 }
+                self.fans_are_watched(false);
                 match problem {
                     None => self.log.write("settings window closed"),
                     Some(problem) => self.window_failed(&problem),
@@ -1268,8 +1393,16 @@ impl App {
         }
     }
 
+    /// Tells the fan thread whether the settings window, which shows what
+    /// the fans do, is open.
+    fn fans_are_watched(&self, watched: bool) {
+        if let Some(fans) = &self.fans {
+            let _ = fans.send(ToFans::Watched(watched));
+        }
+    }
+
     /// Tells the fan thread what the client does and which window is open,
-    /// once a second (or at once when that changed).
+    /// when that changed.
     fn feed_fans(&mut self) {
         let Some(fans) = &self.fans else { return };
         let window = if self.schedule_problem.is_some() {
@@ -1283,34 +1416,24 @@ impl App {
             })
         };
         let input = FanInput {
-            doing: self.client_now().map(|client| client.doing),
+            doing: self.summary().map(|summary| Doing::for_the_fans(&summary)),
             window,
             active: self.schedule_lock.is_some(),
         };
-        let changed = self
-            .fan_input_sent
-            .as_ref()
-            .is_none_or(|(sent, _)| *sent != input);
-        let due = changed
-            || self
-                .fan_input_sent
-                .as_ref()
-                .is_some_and(|(_, at)| self.now.duration_since(*at) >= Duration::from_secs(1));
-        if changed {
-            let clock = &self.clock;
-            let time = |moment: i64| {
-                let (_, minute) = localtime::local_day_and_minute(&LocalZone::now(), moment);
-                clock.show(minute)
-            };
-            self.log.write(&format!(
-                "fans: the tray tells the fan thread: {}",
-                input.words(&time)
-            ));
+        if self.fan_input_sent.as_ref() == Some(&input) {
+            return;
         }
-        if due {
-            let _ = fans.send(ToFans::Input(input.clone()));
-            self.fan_input_sent = Some((input, self.now));
-        }
+        let clock = &self.clock;
+        let time = |moment: i64| {
+            let (_, minute) = localtime::local_day_and_minute(&LocalZone::now(), moment);
+            clock.show(minute)
+        };
+        self.log.write(&format!(
+            "fans: the tray tells the fan thread: {}",
+            input.words(&time)
+        ));
+        let _ = fans.send(ToFans::Input(input.clone()));
+        self.fan_input_sent = Some(input);
     }
 
     /// What the fan thread reported.
@@ -1473,6 +1596,9 @@ impl App {
             self.log = DebugLog::new(self.paths.state_dir.clone(), self.config.debug);
             if self.config.debug {
                 self.log.write("debug log turned on");
+                if let Some(fans) = &self.fans {
+                    let _ = fans.send(ToFans::LogStarted);
+                }
             }
         }
         if old.fan_settings() != self.config.fan_settings()
@@ -1521,17 +1647,21 @@ impl App {
                 "fah-tray-error",
             );
         }
-        self.autostart = desktop::autostart_enabled(path);
         self.log.write(&format!(
             "start at login: {}",
-            if self.autostart { "on" } else { "off" }
+            if desktop::autostart_enabled(path) {
+                "on"
+            } else {
+                "off"
+            }
         ));
     }
 
     /// What the settings window shows.
     fn settings_view(&self) -> SettingsView {
         // The programs in the last reading that auto-pause does not ignore
-        // yet, busiest first, each name once.
+        // yet, each name once, by name: a row must not change places under
+        // the mouse.
         let mut using_gpu: Vec<(String, u32)> = Vec::new();
         for process in &self.last_reading {
             if autopause::is_ignored(&process.name, &self.config.ignore) {
@@ -1542,8 +1672,7 @@ impl App {
                 None => using_gpu.push((process.name.clone(), process.percent)),
             }
         }
-        // `Reverse` sorts from the biggest percentage down.
-        using_gpu.sort_by_key(|(_, percent)| std::cmp::Reverse(*percent));
+        using_gpu.sort();
 
         let auto_pause_unavailable = match self.gpu {
             GpuMonitor::NoNvidiaGpu => Some("no NVIDIA GPU found".to_string()),
@@ -1554,7 +1683,8 @@ impl App {
             auto_pause_unavailable,
             file_problem: self.config_problem.clone(),
             using_gpu,
-            autostart: self.autostart,
+            autostart: (self.paths.autostart_file.as_deref())
+                .is_some_and(desktop::autostart_enabled),
             boot_start: self.boot_start.clone(),
             fans: self.fan_view.clone(),
         }
@@ -1564,6 +1694,17 @@ impl App {
 
     /// A click in the Schedule menu.
     fn on_schedule_menu(&mut self, action: MenuAction) {
+        let edits = matches!(
+            action,
+            MenuAction::SchedulesOn(_)
+                | MenuAction::ScheduleOn { .. }
+                | MenuAction::DeleteSchedule { .. }
+                | MenuAction::AddPreset(_)
+                | MenuAction::IfMissed(_)
+        );
+        if edits && !self.may_save_schedules() {
+            return;
+        }
         let mut new = self.schedules.clone();
         match action {
             MenuAction::SchedulesOn(on) => new.on = on,
@@ -1586,15 +1727,23 @@ impl App {
                 if find(&mut new, index, &name).is_none() {
                     return;
                 }
-                new.list.remove(index);
+                self.delete_schedule(&mut new, index);
             }
             MenuAction::AddSchedule => {
                 return self.open_editor(Target::Add, editor::new_schedule());
             }
             MenuAction::AddPreset(preset) => {
-                let schedule = preset_schedule(preset);
-                // Clicked twice: once is enough.
-                if !new.list.contains(&schedule) {
+                let mut schedule = preset_schedule(preset);
+                // Clicked twice: once is enough, whatever name it has now.
+                let same = |old: &Schedule| {
+                    let name = schedule.name.clone();
+                    Schedule {
+                        name,
+                        ..old.clone()
+                    } == schedule
+                };
+                if !new.list.iter().any(same) {
+                    schedule.name = schedule::free_name(schedule.name, &new.list);
                     new.list.push(schedule);
                 }
                 new.on = true;
@@ -1621,6 +1770,7 @@ impl App {
             }
             MenuAction::ResetSchedules => {
                 self.schedule_problem = None;
+                self.memory.pending = None;
                 new = Schedules::default();
             }
             MenuAction::RunWhenLoggedOut(on) => {
@@ -1637,18 +1787,37 @@ impl App {
         self.use_schedules(new);
     }
 
+    /// Takes the schedule at `index` out of `new`, together with an end of it
+    /// that still waits.
+    fn delete_schedule(&mut self, new: &mut Schedules, index: usize) {
+        let (zone, _) = self.schedule_time();
+        scheduler::edited_in_the_tray(&mut self.memory, new, &*zone, index, None);
+        new.list.remove(index);
+    }
+
+    /// To ask before every change that is saved to the schedule file: reads
+    /// it again if you changed it by hand just now. False while it has a
+    /// mistake: saving would throw away what is in it. Then you are told.
+    fn may_save_schedules(&mut self) -> bool {
+        let (zone, now) = self.schedule_time();
+        self.reload_schedules_if_edited(&*zone, now);
+        let Some(problem) = &self.schedule_problem else {
+            return true;
+        };
+        self.log
+            .write("not changed: the schedule file has a mistake; fix it or start over");
+        (self.notify)(
+            "The schedule file has a mistake",
+            &format!("{problem}. Nothing was changed: fix the file first."),
+            "fah-tray-error",
+        );
+        false
+    }
+
     /// Starts using `new` schedules after an edit in the menu or editor,
-    /// and saves them. What they want now takes effect at once (see
-    /// scheduler::schedules_edited).
+    /// and saves them (see `may_save_schedules`). What they want now takes
+    /// effect at once (see scheduler::schedules_edited).
     fn use_schedules(&mut self, new: Schedules) {
-        // Saving would throw away what is in a file with a mistake; the
-        // menu offers nothing that edits then (only "Start over", which
-        // clears the problem first), so this is just a safety net.
-        if self.schedule_problem.is_some() {
-            self.log
-                .write("not changed: the schedule file has a mistake; fix it or start over");
-            return;
-        }
         let (zone, now) = self.schedule_time();
         scheduler::schedules_edited(&mut self.memory, &self.schedules, &new, &*zone, now);
         self.schedules = new;
@@ -1679,7 +1848,7 @@ impl App {
             .map(|(_, other)| other.clone())
             .collect();
         let (zone, now) = self.schedule_time();
-        let (today, now_minute) = editor::today_and_minute(&*zone, now);
+        let (today, now_minute) = localtime::local_day_and_minute(&*zone, now);
         let request = Request {
             target,
             schedule,
@@ -1719,7 +1888,7 @@ impl App {
                 self.schedule_modified = None;
             }
         }
-        let schedule = match result {
+        let mut schedule = match result {
             Ok(Some(schedule)) => schedule,
             Ok(None) => return self.log.write("schedule editor closed without saving"),
             Err(problem) => {
@@ -1732,26 +1901,45 @@ impl App {
             "schedule \"{}\" saved in the editor",
             schedule.name
         ));
+        if !self.may_save_schedules() {
+            return;
+        }
         let mut new = self.schedules.clone();
         match target {
             Target::Add => {
+                schedule.name = schedule::free_name(schedule.name, &new.list);
                 new.list.push(schedule);
                 new.on = true;
             }
             Target::Until => {
                 // Earlier "Fold until" schedules that have run are replaced,
                 // so they do not pile up in the menu.
-                new.list.retain(|old| {
-                    !(old.date.is_some() && !old.on && old.name.starts_with("Fold until "))
-                });
+                for index in (0..new.list.len()).rev() {
+                    let old = &new.list[index];
+                    if old.date.is_some() && !old.on && old.name.starts_with("Fold until ") {
+                        self.delete_schedule(&mut new, index);
+                    }
+                }
+                schedule.name = schedule::free_name(schedule.name, &new.list);
                 new.list.push(schedule);
                 new.on = true;
             }
-            Target::Edit { index, name } => match find(&mut new, index, &name) {
-                Some(old) => *old = schedule,
+            Target::Edit { index, name } => {
                 // Deleted or renamed meanwhile (by hand): keep the edit.
-                None => new.list.push(schedule),
-            },
+                let found = find(&mut new, index, &name).is_some();
+                let at = if found { index } else { new.list.len() };
+                if found {
+                    new.list.remove(index);
+                }
+                schedule.name = schedule::free_name(schedule.name, &new.list);
+                if found {
+                    let (zone, _) = self.schedule_time();
+                    let new_name = Some(schedule.name.as_str());
+                    let old = &self.schedules;
+                    scheduler::edited_in_the_tray(&mut self.memory, old, &*zone, index, new_name);
+                }
+                new.list.insert(at, schedule);
+            }
         }
         self.use_schedules(new);
     }
@@ -1762,7 +1950,7 @@ impl App {
             return;
         }
         let (zone, now) = self.schedule_time();
-        let client = self.client_now();
+        let client = self.client_for_schedules();
         let client_changed = client.is_some() != self.client_at_last_check;
         if self.memory.last_checked == Some(now) && !self.check_schedules_now && !client_changed {
             return;
@@ -1774,6 +1962,9 @@ impl App {
         // What the background runner did while you were logged out.
         for report in std::mem::take(&mut self.memory.reports) {
             (self.notify)("Missed schedule", &report, "fah-tray-folding");
+        }
+        if self.schedule_problem.is_some() {
+            return; // Everything waits until the mistake is fixed.
         }
         let situation = Situation {
             zone: &*zone,
@@ -1807,8 +1998,13 @@ impl App {
         self.schedule_lock = Some(lock);
         self.waiting_for_lock = false;
         if let Some(dir) = &self.paths.state_dir {
+            // An edit made while the runner was still at it counts.
+            let edited = self.memory.pending.take();
+            let linger = self.memory.linger_by_tray;
             self.memory = scheduler::load_memory(&dir.join(MEMORY_FILE));
             self.saved_memory = self.memory.clone();
+            self.memory.pending = edited.or(self.memory.pending.take());
+            self.memory.linger_by_tray |= linger;
         }
         // The runner may have changed the schedule file too.
         self.schedule_modified = None;
@@ -1847,24 +2043,26 @@ impl App {
         let Some(path) = self.paths.schedule_file.clone() else {
             return;
         };
-        let modified = schedule::modified(&path);
+        let modified = file_stamp(&path);
         if modified == self.schedule_modified {
             return;
         }
         self.schedule_modified = modified;
-        let (new, problem) = match schedule::load(&path, &self.causes) {
-            Ok(new) => (new, None),
-            Err(problem) => (not_used(), Some(problem)),
-        };
-        match &problem {
-            Some(problem) => self
-                .log
-                .write(&format!("the schedule file has a mistake: {problem}")),
-            None => self.log.write("the schedule file was changed: read again"),
+        match schedule::load(&path, &self.causes) {
+            Ok(new) => {
+                self.log.write("the schedule file was changed: read again");
+                scheduler::schedules_edited(&mut self.memory, &self.schedules, &new, zone, now);
+                self.schedules = new;
+                self.schedule_problem = None;
+            }
+            // Not used, but the last good schedules are kept to compare with
+            // once the mistake is fixed.
+            Err(problem) => {
+                self.log
+                    .write(&format!("the schedule file has a mistake: {problem}"));
+                self.schedule_problem = Some(problem);
+            }
         }
-        scheduler::schedules_edited(&mut self.memory, &self.schedules, &new, zone, now);
-        self.schedules = new;
-        self.schedule_problem = problem;
     }
 
     /// Carries out what a check (or an answer) decided.
@@ -1925,6 +2123,16 @@ impl App {
             Act::Fold if auto_paused => {
                 // A Finish from before no longer applies after the resume.
                 self.set_finishing_of_our_groups(false);
+                // The groups that auto-pause does not hold fold now.
+                for group in summary.groups {
+                    if !self
+                        .paused_groups
+                        .iter()
+                        .any(|ours| ours.name == group.name)
+                    {
+                        self.send(FoldState::Fold, Some(group.name));
+                    }
+                }
             }
             Act::Fold => {
                 if let Some(auto_pause) = self.auto_pause.as_mut()
@@ -1972,9 +2180,29 @@ impl App {
         }
     }
 
-    /// The client as the schedules see it; `None` while it is not running.
+    /// What the client does; `None` while it is not running.
     fn client_now(&self) -> Option<ClientNow> {
         self.summary().map(|summary| ClientNow {
+            doing: Doing::of(&summary),
+            cause: summary.cause.clone(),
+        })
+    }
+
+    /// The client as the schedules see it. The groups that auto-pause has
+    /// paused (or is resuming) count as folding, or finishing: they go on
+    /// once the game is done. The others count as what they are.
+    fn client_for_schedules(&self) -> Option<ClientNow> {
+        let mut summary = self.summary()?;
+        let resuming = self.resuming.iter().flat_map(|resuming| &resuming.groups);
+        for ours in self.paused_groups.iter().chain(resuming) {
+            for group in &mut summary.groups {
+                if group.name == ours.name {
+                    group.paused = false;
+                    group.finishing |= ours.finishing;
+                }
+            }
+        }
+        Some(ClientNow {
             doing: Doing::of(&summary),
             cause: summary.cause.clone(),
         })
@@ -2065,7 +2293,7 @@ impl App {
         match schedule::save(&self.schedules, &path) {
             Ok(()) => {
                 // Our own change, not one by hand.
-                self.schedule_modified = schedule::modified(&path);
+                self.schedule_modified = file_stamp(&path);
                 self.log.write("schedules saved");
             }
             Err(error) => {
@@ -2086,7 +2314,8 @@ impl App {
         let Some(dir) = &self.paths.state_dir else {
             return;
         };
-        if self.memory == self.saved_memory {
+        // Without the lock, the runner is the one that writes it.
+        if self.memory == self.saved_memory || self.schedule_lock.is_none() {
             return;
         }
         let mut without_the_time = self.memory.clone();
@@ -2208,7 +2437,8 @@ impl App {
         view
     }
 
-    /// The view without the config problem line.
+    /// The view without the lines about the fans and the settings file, and
+    /// without the Schedule menu.
     fn client_view(&self) -> View {
         let Some(summary) = self.summary() else {
             // The client package stopped it because the laptop is on battery.
@@ -2285,9 +2515,6 @@ impl App {
     }
 }
 
-/// Reads the schedule file, creating it (with no schedules) if it does not
-/// exist yet, so "Open schedule file" has something to open. On a mistake
-/// no schedule is used, and the mistake is returned for the menu.
 /// When a file was last changed, its size and its inode number. File times
 /// only move every few milliseconds, so a file saved twice in a row can
 /// keep its time; the size or the inode (a new one for each file an editor
@@ -2306,6 +2533,9 @@ fn remove_window_files(start: &Start) {
     let _ = fs::remove_file(&start.qml_file);
 }
 
+/// Reads the schedule file, creating it (with no schedules) if it does not
+/// exist yet, so "Open schedule file" has something to open. On a mistake
+/// no schedule is used, and the mistake is returned for the menu.
 fn load_schedules(path: Option<&Path>, causes: &[String]) -> (Schedules, Option<String>) {
     let Some(path) = path else {
         return (Schedules::default(), None);
@@ -2354,16 +2584,8 @@ fn preset_schedule(preset: Preset) -> Schedule {
     };
     Schedule {
         name: name.to_string(),
-        on: true,
         days: days.to_vec(),
-        date: None,
-        windows: vec![Window {
-            start: TimeOfDay(6 * 60),
-            end: TimeOfDay(23 * 60),
-        }],
-        end_action: EndAction::Finish,
-        cause: None,
-        fans: crate::fans::ScheduleFans::General,
+        ..editor::new_schedule()
     }
 }
 
@@ -2389,7 +2611,7 @@ fn change_words(kind: ChangeKind, cause: &Option<String>, when: String) -> Strin
         ChangeKind::Start => format!("start folding at {when}"),
         ChangeKind::Cause => format!("switch to {cause_name} at {when}"),
         ChangeKind::End(action) => format!("{} at {when}", action.name()),
-        ChangeKind::Released => format!("a change at {when}"),
+        ChangeKind::CauseOnly => format!("a change at {when}"),
     }
 }
 
@@ -2624,6 +2846,8 @@ mod tests {
         let mut app = App::new(config, commands, events, gpu, paths);
         app.notify = no_notification;
         app.open_window = record_window_open;
+        app.count_descriptors = || Some(20);
+        app.descriptor_limit = || Some(1024);
         app.read_boot = record_boot_read;
         app.change_boot = record_boot_change;
         app.open_editor = record_editor;
@@ -2880,6 +3104,55 @@ mod tests {
                 .lines
                 .contains(&"Auto-pause off: no NVIDIA GPU found".to_string())
         );
+    }
+
+    #[test]
+    fn a_failed_reading_is_not_a_free_gpu() {
+        // You choose to fold while a game runs: no new pause until the GPU
+        // was free once.
+        let dir = TempDir::new("failed-reading");
+        let (mut app, commands, _control) = app_with_files(Config::default(), &dir);
+        let start = Instant::now();
+        let game = || gpu(&[("hl2_linux", 60)]);
+        for second in [0, 2, 4, 6] {
+            app.handle_at(game(), start + secs(second));
+        }
+        pause_takes_effect(&mut app);
+        app.handle_at(Event::Menu(MenuAction::Fold), start + secs(8));
+        client_reports_paused(&mut app, false);
+        sent(&commands);
+
+        app.handle_at(Event::Gpu(Err("it hung".to_string())), start + secs(10));
+        for second in [12, 14, 16, 18, 20] {
+            app.handle_at(game(), start + secs(second));
+        }
+        assert_eq!(sent(&commands), vec![], "your choice still counts");
+        // Free once: from then on a game pauses again.
+        app.handle_at(gpu(&[]), start + secs(22));
+        for second in [24, 26, 28, 30] {
+            app.handle_at(game(), start + secs(second));
+        }
+        assert_eq!(sent(&commands), vec![command(FoldState::Pause, "")]);
+    }
+
+    #[test]
+    fn readings_from_before_a_gap_are_forgotten() {
+        let dir = TempDir::new("reading-gap");
+        let (mut app, commands, _control) = app_with_files(Config::default(), &dir);
+        let start = Instant::now();
+        app.handle_at(gpu(&[("firefox", 5)]), start);
+        app.handle_at(Event::Gpu(Err("it hung".to_string())), start + secs(2));
+        // The work unit ends: readings stop, and nothing old is shown.
+        change(&mut app, json!(["units", 0, "gpus", []]));
+        assert_eq!(app.settings_view().using_gpu, vec![]);
+        assert_eq!(auto_pause_line(&app), "");
+        // The reading that was under way comes in late: a browser is busy.
+        app.handle_at(gpu(&[("firefox", 20)]), start + secs(4));
+        // The next one starts an hour later. The browser being busy just
+        // then is one reading, not an hour: no pause.
+        move_unit_to_nvidia(&mut app);
+        app.handle_at(gpu(&[("firefox", 20)]), start + secs(3600));
+        assert_eq!(sent(&commands), vec![]);
     }
 
     #[test]
@@ -3184,6 +3457,572 @@ mod tests {
         assert_eq!(sent(&commands), vec![command(FoldState::Fold, "gpu")]);
     }
 
+    #[test]
+    fn schedules_see_a_group_that_folds_beside_an_auto_paused_one() {
+        // The group "gpu" finishes, and auto-pause has paused both. Then you
+        // fold the other one, without Finish: a missed Finish is not done yet.
+        let t = Instant::now();
+        let (mut app, _commands, _control) = app_with_gpu_control(1);
+        change(
+            &mut app,
+            json!(["groups", "gpu", {"config": {"paused": false, "finish": true}}]),
+        );
+        app.handle_at(gpu(&[("steam", 50)]), t);
+        change(&mut app, json!(["groups", "", "config", "paused", true]));
+        change(&mut app, json!(["groups", "gpu", "config", "paused", true]));
+        app.handle_at(gpu(&[("steam", 50)]), t + secs(2));
+        change(&mut app, json!(["groups", "", "config", "paused", false]));
+        app.handle_at(gpu(&[("steam", 50)]), t + secs(4));
+        let doing = |app: &App| app.client_for_schedules().unwrap().doing;
+        assert_eq!(doing(&app), Doing::Folding);
+        // Both finish now: that is one for all.
+        change(&mut app, json!(["groups", "", "config", "finish", true]));
+        assert_eq!(doing(&app), Doing::Finishing);
+    }
+
+    #[test]
+    fn an_edit_made_while_the_runner_holds_the_lock_counts() {
+        let dir = TempDir::new("brk-lock-edit");
+        let paths = paths_in(&dir);
+        schedule::save(
+            &Schedules::default(),
+            paths.schedule_file.as_deref().unwrap(),
+        )
+        .unwrap();
+        let (mut app, commands, _control) = new_app_with(quick_config(), paths);
+        app.take_schedule_lock = lock_taken;
+        app.test_time = Some(monday(10, 0));
+        let recording: serde_json::Value = serde_json::from_str(RECORDING).unwrap();
+        connect(&mut app, recording["initial"].clone()); // paused
+        sent(&commands);
+        // You add "Every day, 6 AM to 11 PM" just after logging in, while the
+        // runner still holds the lock (now up to 20 s for the fans).
+        app.handle(Event::Menu(MenuAction::AddPreset(Preset::EveryDay)));
+        tick_at(&mut app, monday(10, 0) + 1);
+        app.take_schedule_lock = ScheduleLock::for_tests;
+        tick_at(&mut app, monday(10, 0) + 2);
+        tick_at(&mut app, monday(10, 0) + 3);
+        assert_eq!(states(&commands), vec![to_all(FoldState::Fold)]);
+    }
+
+    #[test]
+    fn quitting_before_the_lock_keeps_what_the_runner_remembers() {
+        let dir = TempDir::new("brk-lock-quit");
+        let paths = paths_in(&dir);
+        schedule::save(&every_day(), paths.schedule_file.as_deref().unwrap()).unwrap();
+        let memory = Memory {
+            last_checked: Some(monday(9, 59)),
+            cause_before: Some("any".into()),
+            cause_set: Some("cancer".into()),
+            linger_by_tray: true,
+            reports: vec!["Missed the 6:00 AM start: folding now".into()],
+            ..Memory::default()
+        };
+        remembered(&dir, &memory);
+        let (mut app, _commands, _control) = new_app_with(quick_config(), paths.clone());
+        app.take_schedule_lock = lock_taken;
+        app.test_time = Some(monday(10, 0));
+        let recording: serde_json::Value = serde_json::from_str(RECORDING).unwrap();
+        connect(&mut app, recording["initial"].clone());
+        // An edit that covers now, then log out before the runner is done.
+        app.handle(Event::Menu(MenuAction::SchedulesOn(false)));
+        app.handle(Event::Menu(MenuAction::SchedulesOn(true)));
+        app.finish();
+        let after = scheduler::load_memory(&paths.state_dir.unwrap().join(MEMORY_FILE));
+        assert!(
+            after.linger_by_tray && after.cause_set.is_some() && !after.reports.is_empty(),
+            "{after:?}"
+        );
+    }
+
+    #[test]
+    fn a_mistake_for_a_moment_does_not_answer_a_question() {
+        let dir = TempDir::new("brk-mistake-ask");
+        let paths = paths_in(&dir);
+        schedule::save(&every_day(), paths.schedule_file.as_deref().unwrap()).unwrap();
+        remembered(
+            &dir,
+            &Memory {
+                last_checked: Some(monday(5, 0)),
+                ..Memory::default()
+            },
+        );
+        let (mut app, commands) = scheduled_app(&dir, &every_day(), monday(7, 0), PAUSED);
+        tick_at(&mut app, monday(7, 0) + 1);
+        assert_eq!(QUESTIONS.with(|list| list.take()).len(), 1);
+        // A typo in the file, put right a minute later. The question is open.
+        let file = paths.schedule_file.unwrap();
+        let good = std::fs::read_to_string(&file).unwrap();
+        std::fs::write(&file, format!("{good}\nx")).unwrap();
+        tick_at(&mut app, monday(7, 1));
+        std::fs::write(&file, good).unwrap();
+        tick_at(&mut app, monday(7, 2));
+        assert_eq!(states(&commands), vec![], "folds without your answer");
+    }
+
+    #[test]
+    fn a_mistake_for_a_moment_does_not_undo_your_pause() {
+        let dir = TempDir::new("brk-mistake-pause");
+        let (mut app, commands) = scheduled_app(&dir, &every_day(), monday(10, 0), PAUSED);
+        tick_at(&mut app, monday(10, 1));
+        assert_eq!(states(&commands), vec![]);
+        let file = paths_in(&dir).schedule_file.unwrap();
+        let good = std::fs::read_to_string(&file).unwrap();
+        std::fs::write(&file, format!("{good}\nx")).unwrap();
+        tick_at(&mut app, monday(10, 2));
+        std::fs::write(&file, good).unwrap();
+        tick_at(&mut app, monday(10, 3));
+        assert_eq!(states(&commands), vec![], "folds although you paused");
+    }
+
+    #[test]
+    fn an_end_during_a_mistake_is_missed_not_lost() {
+        let dir = TempDir::new("brk-mistake-end");
+        let (mut app, commands) = scheduled_app(&dir, &every_day(), monday(22, 50), FOLDING);
+        tick_at(&mut app, monday(22, 51));
+        let file = paths_in(&dir).schedule_file.unwrap();
+        let good = std::fs::read_to_string(&file).unwrap();
+        std::fs::write(&file, format!("{good}\nx")).unwrap();
+        tick_at(&mut app, monday(22, 58));
+        tick_at(&mut app, monday(23, 0));
+        std::fs::write(&file, good).unwrap();
+        tick_at(&mut app, monday(23, 3));
+        tick_at(&mut app, monday(23, 4));
+        // Made, or asked about as missed: but not nothing at all.
+        let asked = QUESTIONS.with(|list| list.take()).len();
+        assert_eq!(states(&commands).len() + asked, 1);
+    }
+
+    #[test]
+    fn switching_a_schedule_off_does_not_undo_your_pause() {
+        let dir = TempDir::new("brk-off-folds");
+        let mut all = every_day();
+        let mut b = repeating("Cancer", &Weekday::ALL, &[window("12:00", "18:00")]);
+        b.cause = Some("cancer".into());
+        all.list.push(b);
+        let (mut app, commands) = scheduled_app(&dir, &all, monday(13, 0), PAUSED);
+        tick_at(&mut app, monday(13, 1));
+        assert_eq!(states(&commands), vec![]);
+        app.handle(Event::Menu(MenuAction::ScheduleOn {
+            index: 1,
+            name: "Cancer".into(),
+            on: false,
+        }));
+        tick_at(&mut app, monday(13, 2));
+        assert_eq!(states(&commands), vec![], "folds although you paused");
+    }
+
+    fn two_groups_one_held(default_paused: bool) -> (App, Receiver<Command>, Instant) {
+        let t = Instant::now();
+        let (mut app, commands, _control) = app_with_gpu_control(1);
+        if default_paused {
+            change(&mut app, json!(["groups", "", "config", "paused", true]));
+        }
+        change(
+            &mut app,
+            json!(["groups", "gpu", {"config": {"paused": false, "finish": false}}]),
+        );
+        app.handle_at(gpu(&[]), t);
+        app.handle_at(gpu(&[("steam", 50)]), t);
+        if !default_paused {
+            change(&mut app, json!(["groups", "", "config", "paused", true]));
+        }
+        change(&mut app, json!(["groups", "gpu", "config", "paused", true]));
+        app.handle_at(gpu(&[("steam", 50)]), t + secs(2));
+        (app, commands, t)
+    }
+
+    #[test]
+    fn a_finish_set_during_our_pause_counts_for_the_schedules() {
+        let (mut app, _commands, t) = two_groups_one_held(true);
+        // Finish, in Web Control, while the game runs: resume() keeps it.
+        change(&mut app, json!(["groups", "gpu", "config", "finish", true]));
+        app.handle_at(gpu(&[("steam", 50)]), t + secs(4));
+        assert_eq!(app.client_for_schedules().unwrap().doing, Doing::Finishing);
+    }
+
+    #[test]
+    fn a_window_start_folds_the_groups_auto_pause_does_not_hold() {
+        let (mut app, commands, t) = two_groups_one_held(true);
+        sent(&commands);
+        app.scheduled(Act::Fold); // a window starts while the game runs
+        app.handle_at(gpu(&[]), t + secs(6));
+        let sent = sent(&commands);
+        assert!(
+            sent.contains(&command(FoldState::Fold, "")) || sent.contains(&to_all(FoldState::Fold)),
+            "{sent:?}"
+        );
+    }
+
+    #[test]
+    fn schedules_see_a_deleted_group_a_resume_and_your_pause() {
+        let (mut app, _commands, t) = two_groups_one_held(false);
+        let doing = |app: &App| app.client_for_schedules().unwrap().doing;
+        assert_eq!(doing(&app), Doing::Folding);
+        // "gpu" is deleted: the default group is still ours.
+        change(&mut app, json!(["groups", "gpu", null]));
+        assert_eq!(doing(&app), Doing::Folding);
+        // The game ends; the client does not follow at once.
+        app.handle_at(gpu(&[]), t + secs(6));
+        assert_eq!(doing(&app), Doing::Folding, "resuming");
+        app.handle_at(ping(), t + secs(20));
+        assert_eq!(doing(&app), Doing::Folding, "second try");
+        app.handle_at(Event::Menu(MenuAction::Pause), t + secs(21));
+        assert_eq!(doing(&app), Doing::Paused, "you paused");
+    }
+
+    #[test]
+    fn a_finishing_group_we_hold_or_resume_counts_as_finishing() {
+        let t = Instant::now();
+        let (mut app, _commands, _control) = app_with_gpu_control(1);
+        let doing = |app: &App| app.client_for_schedules().unwrap().doing;
+        change(&mut app, json!(["groups", "", "config", "finish", true]));
+        app.handle_at(gpu(&[("steam", 50)]), t);
+        // Our pause arrives; the client forgets the Finish, the tray does not.
+        change(&mut app, json!(["groups", "", "config", "finish", false]));
+        change(&mut app, json!(["groups", "", "config", "paused", true]));
+        assert_eq!(doing(&app), Doing::Finishing, "held");
+        app.handle_at(gpu(&[]), t + secs(6));
+        assert_eq!(doing(&app), Doing::Finishing, "resuming, not folding yet");
+        app.handle_at(ping(), t + secs(20));
+        assert_eq!(doing(&app), Doing::Finishing, "second try");
+    }
+
+    #[test]
+    fn a_mistake_for_a_moment_does_not_lose_your_answer() {
+        let dir = TempDir::new("mistake-answer");
+        let last = Memory {
+            last_checked: Some(monday(22, 0)),
+            ..Memory::default()
+        };
+        remembered(&dir, &last);
+        let (mut app, commands) = scheduled_app(&dir, &every_day(), monday(23, 30), FOLDING);
+        tick_at(&mut app, monday(23, 30) + 1);
+        let questions = QUESTIONS.with(|list| list.take());
+        assert_eq!(questions.len(), 1);
+        let file = paths_in(&dir).schedule_file.unwrap();
+        let good = fs::read_to_string(&file).unwrap();
+        fs::write(&file, format!("{good}\nx")).unwrap();
+        tick_at(&mut app, monday(23, 31));
+        fs::write(&file, good).unwrap();
+        tick_at(&mut app, monday(23, 32));
+        // The question is still on the screen; you choose Apply.
+        bodies();
+        app.handle(Event::MissedAnswer {
+            at: questions[0].at,
+            act: questions[0].act,
+            choice: Some(IfMissed::Apply),
+        });
+        assert_eq!(
+            (states(&commands), bodies().len()),
+            (vec![to_all(FoldState::Finish)], 1)
+        );
+    }
+
+    /// The evenings' Finish is missed (the computer slept), and the tray
+    /// asks: returns the app and the question's moment.
+    fn asked_about_a_missed_end(
+        dir: &TempDir,
+        schedules: &Schedules,
+    ) -> (App, Receiver<Command>, i64) {
+        let last = Memory {
+            last_checked: Some(monday(22, 0)),
+            ..Memory::default()
+        };
+        remembered(dir, &last);
+        let (mut app, commands) = scheduled_app(dir, schedules, monday(23, 30), FOLDING);
+        tick_at(&mut app, monday(23, 30) + 1);
+        let questions = QUESTIONS.with(|list| list.take());
+        assert_eq!(questions.len(), 1);
+        bodies();
+        (app, commands, questions[0].at)
+    }
+
+    #[test]
+    fn nothing_is_saved_over_a_schedule_file_with_a_mistake() {
+        // 7 December, once.
+        let date = Date::parse("2026-12-07").unwrap();
+        let once = only(once("Once", date, &[window("18:00", "23:00")]));
+        type Do = fn(&mut App, i64);
+        let ways: [(&str, Do); 4] = [
+            ("Skip", |app, at| {
+                app.handle(Event::MissedAnswer {
+                    at,
+                    act: Act::Finish,
+                    choice: Some(IfMissed::Skip),
+                });
+            }),
+            ("the menu", |app, _| {
+                app.handle(Event::Menu(MenuAction::SchedulesOn(false)));
+            }),
+            ("a ready-made one", |app, _| {
+                app.handle(Event::Menu(MenuAction::AddPreset(Preset::EveryDay)));
+            }),
+            ("the editor", |app, _| {
+                app.handle(Event::EditorDone {
+                    target: Target::Add,
+                    result: Ok(Some(evenings())),
+                    causes: vec![],
+                });
+            }),
+        ];
+        for (what, act) in ways {
+            // Seen by a check already, or broken just now.
+            for seen in [true, false] {
+                let dir = TempDir::new(&format!("mistake-{}-{seen}", what.replace(' ', "-")));
+                let (mut app, _commands, at) = asked_about_a_missed_end(&dir, &once);
+                let file = paths_in(&dir).schedule_file.unwrap();
+                let broken = format!("{}\nx", fs::read_to_string(&file).unwrap());
+                fs::write(&file, &broken).unwrap();
+                if seen {
+                    tick_at(&mut app, monday(23, 31));
+                }
+                bodies();
+                act(&mut app, at);
+                let kept = fs::read_to_string(&file).unwrap() == broken;
+                assert!(kept, "{what}, seen {seen}: the file was replaced");
+                assert_eq!(bodies().len(), 1, "{what}, seen {seen}: and you are told");
+                // Once it is repaired, the question comes again.
+                fs::write(&file, broken.trim_end_matches("\nx")).unwrap();
+                tick_at(&mut app, monday(23, 32));
+                let again = QUESTIONS.with(|list| list.take()).len();
+                assert_eq!(again, usize::from(what == "Skip"), "{what}, seen {seen}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_button_never_does_something_else_than_it_says() {
+        let dir = TempDir::new("other-action");
+        let mut schedule = evenings();
+        schedule.end_action = EndAction::Pause;
+        let (mut app, commands, at) = asked_about_a_missed_end(&dir, &only(schedule.clone()));
+        // The button says "Apply (pause)"; then the schedule is changed.
+        schedule.end_action = EndAction::Finish;
+        let target = Target::Edit {
+            index: 0,
+            name: schedule.name.clone(),
+        };
+        app.handle(Event::EditorDone {
+            target,
+            result: Ok(Some(schedule)),
+            causes: vec![],
+        });
+        tick_at(&mut app, monday(23, 31));
+        let apply = |act| Event::MissedAnswer {
+            at,
+            act,
+            choice: Some(IfMissed::Apply),
+        };
+        app.handle(apply(Act::Pause));
+        tick_at(&mut app, monday(23, 32));
+        assert_eq!(states(&commands), vec![], "not what the button said");
+        let questions = QUESTIONS.with(|list| list.take());
+        assert_eq!(questions.len(), 1, "asked again");
+        assert_eq!(questions[0].act, Act::Finish);
+        app.handle(apply(Act::Finish));
+        assert_eq!(states(&commands), vec![to_all(FoldState::Finish)]);
+    }
+
+    #[test]
+    fn a_waiting_end_follows_its_schedule_through_edits_in_the_tray() {
+        type Edit = fn(&mut App);
+        let edit = |schedule: Schedule| Event::EditorDone {
+            target: Target::Edit {
+                index: 0,
+                name: "Evenings".to_string(),
+            },
+            result: Ok(Some(schedule)),
+            causes: vec![],
+        };
+        fn add(app: &mut App, name: &str) {
+            let mut schedule = evenings();
+            schedule.name = name.to_string();
+            schedule.windows = vec![window("06:00", "07:00")];
+            app.handle(Event::EditorDone {
+                target: Target::Add,
+                result: Ok(Some(schedule)),
+                causes: vec![],
+            });
+        }
+        fn delete(app: &mut App) {
+            app.handle(Event::Menu(MenuAction::DeleteSchedule {
+                index: 0,
+                name: "Evenings".to_string(),
+            }));
+        }
+        let cases: [(&str, Edit, bool); 4] = [
+            ("new name and times at once", |_| {}, true),
+            ("deleted", delete, false),
+            (
+                "deleted, and a new one with its name",
+                |app| {
+                    delete(app);
+                    add(app, "Evenings");
+                },
+                false,
+            ),
+            ("another one added", |app| add(app, "Mornings"), true),
+        ];
+        for (what, change, counts) in cases {
+            for crash in [false, true] {
+                let dir = TempDir::new(&format!("follows-{}-{crash}", what.replace(' ', "-")));
+                let schedules = only(evenings());
+                let (mut app, _commands) = scheduled_app(&dir, &schedules, monday(22, 58), FOLDING);
+                tick_at(&mut app, monday(22, 59));
+                let client = app.state.to_json();
+                app.handle(Event::ClientDisconnected); // on battery, say
+                tick_at(&mut app, monday(23, 0));
+                tick_at(&mut app, monday(23, 5));
+                if what.starts_with("new name") {
+                    let mut new = evenings();
+                    new.name = "Nights".to_string();
+                    new.windows = vec![window("18:00", "22:30")];
+                    app.handle(edit(new));
+                }
+                change(&mut app);
+                let (mut app, commands) = if crash {
+                    drop(app);
+                    let schedules = saved_schedules(&dir);
+                    scheduled_app(&dir, &schedules, monday(23, 30), FOLDING)
+                } else {
+                    connect(&mut app, client);
+                    (app, _commands)
+                };
+                tick_at(&mut app, monday(23, 31));
+                let expected = if counts {
+                    vec![to_all(FoldState::Finish)]
+                } else {
+                    vec![]
+                };
+                assert_eq!(states(&commands), expected, "{what}, crash {crash}");
+            }
+        }
+    }
+
+    /// Everything in `schedules` ends at 23:00 while the client is away: that
+    /// end waits. Returns the client's state too, to connect it again.
+    fn an_end_waits(
+        dir: &TempDir,
+        schedules: &Schedules,
+    ) -> (App, Receiver<Command>, serde_json::Value) {
+        let (mut app, commands) = scheduled_app(dir, schedules, monday(22, 58), FOLDING);
+        tick_at(&mut app, monday(22, 59));
+        let client = app.state.to_json();
+        app.handle(Event::ClientDisconnected);
+        tick_at(&mut app, monday(23, 0));
+        tick_at(&mut app, monday(23, 5));
+        states(&commands);
+        (app, commands, client)
+    }
+
+    #[test]
+    fn a_deleted_schedule_s_end_does_not_go_to_a_new_one() {
+        // The new one ends at the same time of day, as every ready-made one.
+        let dir = TempDir::new("deleted-new-one");
+        let (mut app, commands, client) = an_end_waits(&dir, &every_day());
+        app.handle(Event::Menu(MenuAction::DeleteSchedule {
+            index: 0,
+            name: "Every day".to_string(),
+        }));
+        tick_at(&mut app, monday(23, 6));
+        app.handle(Event::Menu(MenuAction::AddPreset(Preset::Weekdays)));
+        connect(&mut app, client);
+        tick_at(&mut app, monday(23, 30));
+        assert_eq!(states(&commands), vec![], "its end was dropped");
+    }
+
+    #[test]
+    fn a_waiting_end_stays_with_its_own_schedule_beside_another_one() {
+        // Both end at 23:00; the first one's Finish counts.
+        let mut late = repeating("Late", &Weekday::ALL, &[window("20:00", "23:00")]);
+        late.end_action = EndAction::Pause;
+        let mut schedules = only(evenings());
+        schedules.list.push(late);
+        let edit_first = |app: &mut App| {
+            let mut new = evenings();
+            new.windows = vec![window("18:00", "22:30")];
+            app.handle(Event::EditorDone {
+                target: Target::Edit {
+                    index: 0,
+                    name: "Evenings".to_string(),
+                },
+                result: Ok(Some(new)),
+                causes: vec![],
+            });
+        };
+        let delete = |app: &mut App, index: usize, name: &str| {
+            let name = name.to_string();
+            app.handle(Event::Menu(MenuAction::DeleteSchedule { index, name }));
+        };
+        for what in ["new times", "new times, other deleted", "deleted"] {
+            let dir = TempDir::new(&format!("two-ends-{}", what.replace(' ', "-")));
+            let (mut app, commands, client) = an_end_waits(&dir, &schedules);
+            match what {
+                "deleted" => delete(&mut app, 0, "Evenings"),
+                _ => edit_first(&mut app),
+            }
+            if what.ends_with("other deleted") {
+                delete(&mut app, 1, "Late");
+            }
+            connect(&mut app, client);
+            tick_at(&mut app, monday(23, 30));
+            // With the first one deleted, the other one's end is still due.
+            let expected = match what {
+                "deleted" => FoldState::Pause,
+                _ => FoldState::Finish,
+            };
+            assert_eq!(states(&commands), vec![to_all(expected)], "{what}");
+        }
+    }
+
+    #[test]
+    fn an_answer_while_the_client_is_stopped_is_not_lost() {
+        let dir = TempDir::new("answer-stopped");
+        let last = Memory {
+            last_checked: Some(monday(22, 0)),
+            ..Memory::default()
+        };
+        remembered(&dir, &last);
+        let (mut app, commands) = scheduled_app(&dir, &every_day(), monday(23, 30), FOLDING);
+        tick_at(&mut app, monday(23, 30) + 1);
+        let at = QUESTIONS.with(|list| list.take())[0].at;
+        let client = app.state.to_json();
+        app.handle(Event::ClientDisconnected); // on battery, say
+        bodies();
+        app.handle(Event::MissedAnswer {
+            at,
+            act: Act::Finish,
+            choice: Some(IfMissed::Apply),
+        });
+        connect(&mut app, client);
+        tick_at(&mut app, monday(23, 32));
+        // Finished now, or asked again: but not nothing at all.
+        let asked = QUESTIONS.with(|list| list.take()).len();
+        assert_eq!(states(&commands).len() + bodies().len() + asked, 1);
+    }
+
+    #[test]
+    fn another_cause_in_the_editor_does_not_undo_your_pause() {
+        let dir = TempDir::new("cause-edit");
+        let (mut app, commands) = scheduled_app(&dir, &every_day(), monday(10, 0), PAUSED);
+        tick_at(&mut app, monday(10, 1));
+        sent(&commands);
+        let mut schedule = every_day().list.remove(0);
+        let target = Target::Edit {
+            index: 0,
+            name: schedule.name.clone(),
+        };
+        schedule.cause = Some("cancer".to_string());
+        app.handle(Event::EditorDone {
+            target,
+            result: Ok(Some(schedule)),
+            causes: vec![],
+        });
+        tick_at(&mut app, monday(10, 2));
+        assert_eq!(states(&commands), vec![], "folds although you paused");
+    }
+
     // --- The pause file and asking again -------------------------------------
 
     /// What the pause file in `dir` holds, if anything.
@@ -3447,8 +4286,8 @@ mod tests {
             "pause file written",
             "the client shows our pause",
             "GPU above 10%: steamwebhelper 20%",
-            // The readings of the last 10 s: app_in's free one, then 0, 2, 4, 6 s.
-            "not counted: steamwebhelper 20% (above the threshold in only 1 of the last 5 readings)",
+            // The readings of the last 10 s: at 0, 2, 4 and 6 s.
+            "not counted: steamwebhelper 20% (above the threshold in only 1 of the last 4 readings)",
             "the GPU is free: folding again in 6 s unless it gets busy",
             "the GPU was free for 6 s: resuming",
             "sent Fold to the default group (try 1 of 3)",
@@ -3568,15 +4407,15 @@ mod tests {
     fn ignoring_the_program_that_holds_the_pause() {
         let dir = TempDir::new("ignore");
         let (mut app, commands, _control) = app_with_files(quick_config(), &dir);
-        app.handle(gpu(&[("steam", 50), ("vlc", 3)]));
+        app.handle(gpu(&[("steam", 50), ("mpv", 3)]));
         pause_takes_effect(&mut app);
-        // "Add a program using the GPU now" lists the last reading.
+        // "Programs using the GPU now" lists the last reading, by name.
         assert_eq!(
             app.settings_view().using_gpu,
-            vec![("steam".to_string(), 50), ("vlc".to_string(), 3)]
+            vec![("mpv".to_string(), 3), ("steam".to_string(), 50)]
         );
         app.handle(setting(Change::AddIgnored("steam".to_string())));
-        assert_eq!(app.settings_view().using_gpu, vec![("vlc".to_string(), 3)]);
+        assert_eq!(app.settings_view().using_gpu, vec![("mpv".to_string(), 3)]);
         app.handle(gpu(&[("steam", 50)]));
         assert_eq!(
             sent(&commands),
@@ -3706,6 +4545,9 @@ mod tests {
         app.handle(setting(Change::Switch(Switch::Autostart, true)));
         assert!(app.settings_view().autostart);
         assert!(!autostart.exists());
+        // Turned off in System Settings meanwhile: the window says so too.
+        std::fs::write(&autostart, "[Desktop Entry]\nHidden=true\n").unwrap();
+        assert!(!app.settings_view().autostart);
     }
 
     #[test]
@@ -3895,11 +4737,7 @@ mod tests {
         shown();
         BROWSED.with(|browsed| browsed.take());
         fn no_qml6(_start: &Start, _events: Sender<Event>) -> Result<Stop, String> {
-            Err(
-                "cannot run qml6 (No such file or directory (os error 2)); install the \
-                 qt6-declarative package"
-                    .to_string(),
-            )
+            Err("qml6 is not installed (install the qt6-declarative package)".to_string())
         }
         app.open_window = no_qml6;
         app.handle(Event::Menu(MenuAction::OpenSettingsWindow));
@@ -3910,7 +4748,7 @@ mod tests {
             [settings_file.as_str()]
         );
         let said = bodies();
-        assert!(said[0].starts_with("cannot run qml6"), "{said:?}");
+        assert!(said[0].starts_with("qml6 is not installed"), "{said:?}");
         assert!(said[0].contains("The settings file opens instead."));
         assert!(!dir.0.join("run").join(settings_window::STATE_FILE).exists());
 
@@ -4139,6 +4977,262 @@ mod tests {
         assert!(state_files(&dir).contains(&"notes.txt".to_string()));
     }
 
+    thread_local! {
+        /// What `counted_descriptors` answers.
+        static DESCRIPTORS: std::cell::Cell<usize> = const { std::cell::Cell::new(20) };
+    }
+
+    fn counted_descriptors() -> Option<usize> {
+        Some(DESCRIPTORS.with(std::cell::Cell::get))
+    }
+
+    #[test]
+    fn the_open_files_go_to_the_debug_log_and_a_leak_is_told_once() {
+        let dir = TempDir::new("open-files-log");
+        let config = Config {
+            debug: true,
+            ..quick_config()
+        };
+        let (mut app, _commands, _control) = app_with_files(config, &dir);
+        app.notify = record_notification;
+        app.count_descriptors = counted_descriptors;
+        shown();
+        let log = || {
+            std::fs::read_to_string(dir.0.join("state/debug.log"))
+                .unwrap()
+                .lines()
+                .filter(|line| line.contains("open files"))
+                .map(|line| line.split("  ").last().unwrap().to_string())
+                .collect::<Vec<_>>()
+        };
+        // The first event wrote the count (20 in the test App).
+        assert_eq!(log(), ["open files: 20 of 1024"]);
+        let start = Instant::now() + secs(5);
+        let at = |seconds: u64| start + secs(seconds);
+        let lines = log().len();
+        // A little more, a few minutes later: no new line.
+        DESCRIPTORS.with(|count| count.set(60));
+        app.handle_at(Event::Tick, at(120));
+        assert_eq!(log().len(), lines);
+        // Ten minutes after the last line: a new one.
+        app.handle_at(Event::Tick, at(601));
+        assert_eq!(log().last().unwrap(), "open files: 60 of 1024");
+        // 100 more than the last line: at once.
+        DESCRIPTORS.with(|count| count.set(160));
+        app.handle_at(Event::Tick, at(605));
+        assert_eq!(log().last().unwrap(), "open files: 160 of 1024");
+        assert!(shown().is_empty());
+        // Past 80% of the limit: told once, with how to clear it.
+        DESCRIPTORS.with(|count| count.set(830));
+        app.handle_at(Event::Tick, at(610));
+        DESCRIPTORS.with(|count| count.set(940));
+        app.handle_at(Event::Tick, at(620));
+        let said = BODIES.with(|bodies| bodies.take());
+        assert_eq!(
+            SHOWN.with(|shown| shown.take()),
+            ["Folding@home tray is leaking open files"]
+        );
+        assert!(
+            said[0].starts_with("It has 830 files open, of the 1024"),
+            "{said:?}"
+        );
+        assert!(
+            said[0].contains("Restarting the tray clears this"),
+            "{said:?}"
+        );
+        assert!(said[0].contains("debug log"), "{said:?}");
+        assert!(log().contains(
+            &"open files: 830 of 1024: something in the tray is leaking them".to_string()
+        ));
+    }
+
+    // --- Open files ----------------------------------------------------------
+
+    /// Set for the second run of this test program, which counts its open
+    /// files in a process of its own (other tests open and close files at
+    /// the same time in this one).
+    const OPEN_FILES_HELPER: &str = "FAH_TRAY_OPEN_FILES_HELPER";
+
+    /// The open files now, once threads that are ending have closed theirs
+    /// (a fake DAMX daemon's, say): waits up to 3 s for at most `target`.
+    fn open_files_settled(target: Option<usize>) -> usize {
+        let deadline = Instant::now() + secs(3);
+        loop {
+            let now = open_descriptors().unwrap();
+            if target.is_none_or(|target| now <= target) || Instant::now() > deadline {
+                return now;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Runs `each` a few times to warm up, then `runs` times, and prints the
+    /// open files before and after for the parent test.
+    fn count_open_files(name: &str, runs: usize, mut each: impl FnMut()) {
+        for _ in 0..3 {
+            each();
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        let before = open_files_settled(None);
+        for _ in 0..runs {
+            each();
+        }
+        let after = open_files_settled(Some(before));
+        println!("OPEN-FILES {name}: {before} {after}");
+    }
+
+    /// The stand-in for qml6 in the open-files test: says it is open, then
+    /// closes at once, as if you closed the window.
+    static FAKE_QML6: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+    fn open_fake_window(start: &Start, events: Sender<Event>) -> Result<Stop, String> {
+        settings_window::open_with(FAKE_QML6.get().unwrap(), start, events)
+    }
+
+    /// Run by `every_regular_path_keeps_its_open_files_flat` in a process
+    /// of its own; does nothing in a normal run of the ignored tests.
+    #[test]
+    #[ignore = "runs only as a helper of every_regular_path_keeps_its_open_files_flat"]
+    fn open_files_helper() {
+        use crate::fans::FanApp;
+        use crate::fans::commands::{Commands, RealCommands};
+        if std::env::var_os(OPEN_FILES_HELPER).is_none() {
+            return;
+        }
+        let dir = TempDir::new("open-files");
+
+        // The control: a leak in the tray's own process adds up. (This is
+        // what NVIDIA's library did when NVML ran in the tray.)
+        count_open_files("a leak in the tray itself", 10, || {
+            gpu::tests::leak_eventfds(5)
+        });
+
+        // The GPU check, through a helper that leaks just as much.
+        let sysfs = gpu::tests::fake_sysfs("open-files", &[("0x10de", "0x030000", "active")]);
+        let helper = gpu::Helper {
+            program: std::env::current_exe().unwrap().display().to_string(),
+            args: [
+                "--exact",
+                "gpu::tests::leaky_helper",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ]
+            .map(String::from)
+            .to_vec(),
+            limit: secs(30),
+        };
+        count_open_files("the GPU check through its helper", 20, || {
+            let reading = gpu::read_with(&sysfs, &helper).unwrap();
+            assert_eq!(reading[0].name, "game");
+        });
+
+        // DAMX reads, from a fake daemon.
+        let daemon = crate::fans::damx::tests::FakeDaemon::start();
+        let mut damx = crate::fans::damx::Damx::new(daemon.socket.clone());
+        count_open_files("DAMX reads", 50, || {
+            damx.read().unwrap();
+        });
+
+        // Fan speed (hwmon) reads.
+        let hwmon = dir.0.join("hwmon");
+        crate::fans::rpm::tests::fake_hwmon(&hwmon, &[("acer", &[(1, 2000), (2, 1900)])]);
+        count_open_files("fan speed (hwmon) reads", 200, || {
+            let sensors = crate::fans::rpm::find_sensors(&hwmon);
+            assert_eq!(crate::fans::rpm::read_rpm(&hwmon, &sensors).len(), 2);
+        });
+
+        // The command runner: a program that prints, and one stopped for
+        // taking too long.
+        count_open_files("the command runner", 50, || {
+            let args = ["-c", "echo out; echo err >&2"].map(String::from);
+            RealCommands::default()
+                .run("sh", &args, Some("in"))
+                .unwrap();
+        });
+        count_open_files("the command runner, stopped programs", 5, || {
+            let runner = RealCommands::stopping_after(Duration::from_millis(200));
+            assert!(runner.run("sleep", &["30".to_string()], None).is_err());
+        });
+
+        // The settings file watcher: the file saved by hand, then read again.
+        let (mut app, _commands, events) =
+            test_app(quick_config(), GpuMonitor::NoNvidiaGpu, paths_in(&dir));
+        app.handle(Event::Tick);
+        let file = paths_in(&dir).config_file.unwrap();
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let mut sustain = 5;
+        count_open_files("the settings file watcher", 50, || {
+            sustain = if sustain == 5 { 10 } else { 5 };
+            std::fs::write(&file, format!("sustain_seconds = {sustain}\n")).unwrap();
+            app.handle(Event::Tick);
+            assert_eq!(app.settings_view().config.sustain_seconds, sustain);
+        });
+
+        // Opening and closing the settings window, with a stand-in for qml6.
+        let fake = dir.0.join("fake-qml6");
+        std::fs::write(&fake, "#!/bin/sh\necho FAH-TRAY-READY >&2\nsleep 0.05\n").unwrap();
+        std::fs::set_permissions(&fake, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+        FAKE_QML6.set(fake.display().to_string()).unwrap();
+        app.open_window = open_fake_window;
+        count_open_files("opening and closing the settings window", 30, || {
+            app.handle(Event::Menu(MenuAction::OpenSettingsWindow));
+            loop {
+                let event = events.recv_timeout(secs(10)).unwrap();
+                let closed = matches!(
+                    event,
+                    Event::SettingsWindow {
+                        what: WindowEvent::Closed(_),
+                        ..
+                    }
+                );
+                app.handle(event);
+                if closed {
+                    break;
+                }
+            }
+            assert!(app.window.is_none());
+        });
+        println!("OPEN-FILES done");
+    }
+
+    #[test]
+    fn every_regular_path_keeps_its_open_files_flat() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "app::tests::open_files_helper",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(OPEN_FILES_HELPER, "1")
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&output.stdout).to_string()
+            + &String::from_utf8_lossy(&output.stderr);
+        assert!(text.contains("OPEN-FILES done"), "{text}");
+        let counts: Vec<(String, usize, usize)> = text
+            .lines()
+            .filter_map(|line| line.split_once("OPEN-FILES ").map(|(_, rest)| rest))
+            .filter_map(|rest| {
+                let (name, numbers) = rest.rsplit_once(": ")?;
+                let (before, after) = numbers.split_once(' ')?;
+                Some((name.to_string(), before.parse().ok()?, after.parse().ok()?))
+            })
+            .collect();
+        assert_eq!(counts.len(), 8, "{text}");
+        for (name, before, after) in counts {
+            if name == "a leak in the tray itself" {
+                // The test sees a leak where there is one.
+                assert_eq!(after, before + 50, "{name}");
+            } else {
+                assert_eq!(after, before, "{name} left files open");
+            }
+        }
+    }
+
     #[test]
     fn the_settings_menu_works_without_a_client_or_a_gpu() {
         let (mut app, _commands, _events) =
@@ -4197,8 +5291,8 @@ mod tests {
     // --- Schedules -------------------------------------------------------------
 
     use crate::localtime::{Date, utc_of};
-    use crate::schedule::IfMissed;
     use crate::schedule::tests::{once, repeating, window};
+    use crate::schedule::{EndAction, IfMissed};
 
     thread_local! {
         /// What `record_question`, `record_editor` and `record_confirm` were
@@ -4362,6 +5456,43 @@ mod tests {
     }
 
     #[test]
+    fn a_window_that_ends_while_you_play_and_the_laptop_sleeps_still_ends() {
+        for (end_action, if_missed) in [
+            (EndAction::Finish, IfMissed::Apply),
+            (EndAction::Finish, IfMissed::Ask),
+            (EndAction::Pause, IfMissed::Apply),
+        ] {
+            let dir = TempDir::new("asleep-in-a-game");
+            let mut schedules = only(evenings());
+            schedules.list[0].end_action = end_action;
+            schedules.if_missed = if_missed;
+            let (mut app, commands) = scheduled_app(&dir, &schedules, monday(22, 40), FOLDING);
+            app.handle(gpu(&[("steam", 50)]));
+            pause_takes_effect(&mut app);
+            sent(&commands);
+            // The lid was closed over 11 PM; the game is still open.
+            tick_at(&mut app, monday(23, 30));
+            for question in QUESTIONS.with(|list| list.take()) {
+                assert_eq!(if_missed, IfMissed::Ask);
+                app.handle(Event::MissedAnswer {
+                    at: question.at,
+                    act: question.act,
+                    choice: Some(IfMissed::Apply),
+                });
+            }
+            sent(&commands);
+            app.handle(gpu(&[]));
+            let expected = match end_action {
+                EndAction::Finish => {
+                    vec![command(FoldState::Fold, ""), command(FoldState::Finish, "")]
+                }
+                EndAction::Pause => vec![],
+            };
+            assert_eq!(sent(&commands), expected, "{end_action:?}, {if_missed:?}");
+        }
+    }
+
+    #[test]
     fn the_cause_is_set_for_the_window_and_switched_back() {
         let dir = TempDir::new("cause");
         let mut schedule = evenings();
@@ -4445,6 +5576,7 @@ mod tests {
         bodies();
         app.handle(Event::MissedAnswer {
             at: questions[0].at,
+            act: questions[0].act,
             choice: Some(IfMissed::Apply),
         });
         assert_eq!(sent(&commands), vec![to_all(FoldState::Fold)]);
@@ -4506,6 +5638,23 @@ mod tests {
         let memory = scheduler::load_memory(&file);
         assert_eq!(memory.reports, Vec::<String>::new());
         assert_eq!(memory.last_checked, Some(monday(7, 0) + 5));
+    }
+
+    #[test]
+    fn a_preset_is_added_once_also_when_its_name_was_taken() {
+        let dir = TempDir::new("preset-name-taken");
+        let mut yours = evenings();
+        yours.name = "Every day".to_string();
+        let (mut app, _commands) = scheduled_app(&dir, &only(yours), monday(10, 0), PAUSED);
+        for _ in 0..3 {
+            app.handle(Event::Menu(MenuAction::AddPreset(Preset::EveryDay)));
+        }
+        let names: Vec<String> = saved_schedules(&dir)
+            .list
+            .into_iter()
+            .map(|schedule| schedule.name)
+            .collect();
+        assert_eq!(names, ["Every day", "Every day (2)"]);
     }
 
     #[test]
@@ -4726,6 +5875,12 @@ mod tests {
         assert_eq!(app.view().schedules.list.len(), 1);
         // It wants folding now: that takes effect at once.
         assert_eq!(states(&commands), vec![to_all(FoldState::Fold)]);
+        // Saved again so soon after that the file still has the same time.
+        let time = fs::metadata(&file).unwrap().modified().unwrap();
+        schedule::save(&Schedules::default(), &file).unwrap();
+        fs::File::open(&file).unwrap().set_modified(time).unwrap();
+        tick_at(&mut app, monday(10, 2));
+        assert_eq!(app.view().schedules.list.len(), 0);
     }
 
     /// The schedule lock, held by someone else (the background runner).
@@ -4852,11 +6007,34 @@ mod tests {
         assert_eq!(window.until, Some(monday(17, 0)));
         assert_eq!(window.schedule, "Work");
 
+        // Told once: nothing changes for a while.
+        for second in 2..6 {
+            tick_at(&mut app, monday(9, 0) + second);
+        }
+        assert_eq!(fan_inputs(), vec![]);
+
         // After the window: none, and the client still reported.
         tick_at(&mut app, monday(17, 30));
         let input = fan_inputs().pop().expect("an input");
         assert_eq!(input.window, None);
         assert_eq!(input.doing, Some(Doing::Folding));
+    }
+
+    #[test]
+    fn the_fan_thread_hears_when_the_debug_log_is_turned_on() {
+        let dir = TempDir::new("fan-log");
+        let (mut app, _commands) =
+            scheduled_app(&dir, &Schedules::default(), monday(9, 0), FOLDING);
+        let mut told = |change: Change| {
+            fan_messages();
+            app.handle(setting(change));
+            let messages = fan_messages();
+            let started = |message: &&ToFans| matches!(message, ToFans::LogStarted);
+            messages.iter().filter(started).count()
+        };
+        assert_eq!(told(Change::Switch(Switch::Debug, true)), 1);
+        assert_eq!(told(Change::Switch(Switch::Notifications, false)), 0);
+        assert_eq!(told(Change::Switch(Switch::Debug, false)), 0);
     }
 
     #[test]
@@ -4916,6 +6094,7 @@ mod tests {
                 goal: Goal::Max,
                 app: "DAMX".to_string(),
                 until: None,
+                rpm: vec![6100, 5900],
             },
             notice: Some(Notice {
                 title: "Fans not put back".to_string(),
@@ -4928,7 +6107,7 @@ mod tests {
         let view = app.view();
         assert!(
             view.lines
-                .contains(&"Fans: Max (DAMX) while folding".to_string()),
+                .contains(&"Fans: Max (DAMX) while folding: 6,100 and 5,900 RPM".to_string()),
             "{:?}",
             view.lines
         );
@@ -5012,7 +6191,7 @@ mod tests {
         );
         assert!(inputs[1].starts_with(" folds; no schedule window"), "{log}");
         assert!(
-            inputs[2].starts_with(" is paused; no schedule window"),
+            inputs[2].starts_with(" computes nothing now; no schedule window"),
             "{log}"
         );
         assert!(

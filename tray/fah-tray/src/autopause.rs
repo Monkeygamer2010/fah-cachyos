@@ -3,7 +3,7 @@
 //!
 //! The rules:
 //! - A program "needs the GPU" once it has kept the GPU busier than the
-//!   threshold (10%) for the sustain time (10 s) without a break. Programs
+//!   threshold (8%) for the sustain time (5 s) without a break. Programs
 //!   are not known in advance: anything counts except the folding core, the
 //!   desktop and the ignore list. The desktop is ignored by name because on
 //!   a hybrid laptop with an external monitor it can run on the NVIDIA GPU.
